@@ -1,0 +1,455 @@
+import json
+import os
+from contextlib import asynccontextmanager
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import cloudinary
+import cloudinary.uploader
+from dotenv import load_dotenv
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from pydantic import BaseModel
+
+from ai_engine import generate_ai_reply
+from auth import LoginPayload, RegisterPayload, TokenResponse, decode_access_token, get_current_client, login_client, register_client
+from chat_memory import (
+    append_message,
+    delete_cache_value,
+    get_human_mode,
+    list_active_sessions,
+    register_active_session,
+    set_cache_value,
+    set_current_page,
+    set_human_mode,
+    unregister_active_session,
+    close_redis_connection,
+)
+from database import (
+    close_database_resources,
+    get_client_by_id,
+    init_db,
+    list_lead_counts_for_last_7_days,
+    list_client_leads,
+    update_client_profile,
+    update_crm_webhook,
+    update_persona_settings,
+    update_widget_settings,
+)
+from payment import router as payment_router
+from scraper import scrape_website_to_knowledge
+from security import rate_limit_request, rate_limit_websocket_message, sanitize_text
+from vector_store import close_vector_resources, embed_knowledge
+from whatsapp import router as whatsapp_router
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+CACHE_TTL_SECONDS = 60 * 60 * 24
+
+
+def _safe_widget_color(value: str | None) -> str:
+    candidate = (value or "").strip()
+    if len(candidate) == 7 and candidate.startswith("#") and all(character in "0123456789abcdefABCDEF" for character in candidate[1:]):
+        return candidate
+    return "#007bff"
+
+cloudinary.config(
+    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.getenv("CLOUDINARY_API_KEY"),
+    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    secure=True,
+)
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    init_db()
+    yield
+    await close_redis_connection()
+    await close_database_resources()
+    await close_vector_resources()
+
+
+app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(GZipMiddleware, minimum_size=1000)
+app.include_router(payment_router)
+app.include_router(whatsapp_router)
+
+VISITOR_CONNECTIONS: dict[str, WebSocket] = {}
+VISITOR_CLIENTS: dict[str, str] = {}
+ADMIN_CONNECTIONS: dict[str, set[WebSocket]] = defaultdict(set)
+
+
+class SettingsPayload(BaseModel):
+    business_name: str
+    phone: str | None = None
+    telegram_chat_id: str | None = None
+
+
+class PersonaPayload(BaseModel):
+    system_prompt: str
+    tone: str = "professional"
+    guardrails: str | None = None
+
+
+class IntegrationPayload(BaseModel):
+    crm_webhook_url: str | None = None
+
+
+class WidgetSettingsPayload(BaseModel):
+    widget_color: str = "#007bff"
+    widget_welcome_msg: str | None = None
+
+
+class ScrapePayload(BaseModel):
+    url: str
+
+
+class SessionPayload(BaseModel):
+    session_id: str
+
+
+def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "client_id": client["client_id"],
+        "business_name": sanitize_text(client["business_name"], max_length=200),
+        "email": client["email"],
+        "phone": sanitize_text(client.get("phone"), max_length=40) or None,
+        "telegram_chat_id": sanitize_text(client.get("telegram_chat_id"), max_length=100) or None,
+        "system_prompt": sanitize_text(client.get("system_prompt"), max_length=4000),
+        "subscription_status": client.get("subscription_status"),
+        "crm_webhook_url": client.get("crm_webhook_url"),
+        "widget_color": _safe_widget_color(client.get("widget_color")),
+        "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or None,
+        "tone": sanitize_text(client.get("tone"), max_length=50),
+        "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
+    }
+
+
+async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
+    try:
+        await websocket.send_json(payload)
+    except Exception:  # noqa: BLE001
+        return
+
+
+async def _send_session_snapshot(client_id: str) -> None:
+    sessions = await list_active_sessions(client_id)
+    stale_connections = set()
+    for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
+        try:
+            await admin_socket.send_json({"type": "session_list", "sessions": sessions})
+        except Exception:  # noqa: BLE001
+            stale_connections.add(admin_socket)
+    for socket in stale_connections:
+        ADMIN_CONNECTIONS[client_id].discard(socket)
+
+
+async def _broadcast_to_admins(client_id: str, payload: dict[str, Any]) -> None:
+    stale_connections = set()
+    for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
+        try:
+            await admin_socket.send_json(payload)
+        except Exception:  # noqa: BLE001
+            stale_connections.add(admin_socket)
+    for socket in stale_connections:
+        ADMIN_CONNECTIONS[client_id].discard(socket)
+
+
+async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
+    socket = VISITOR_CONNECTIONS.get(session_id)
+    if socket:
+        await _safe_send(socket, payload)
+
+
+@app.exception_handler(Exception)
+async def global_exception_handler(_: Request, __: Exception):
+    return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def register(payload: RegisterPayload) -> dict[str, str]:
+    return register_client(payload)
+
+
+@app.post("/api/auth/login", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def login(payload: LoginPayload) -> dict[str, str]:
+    return login_client(payload)
+
+
+@app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
+async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
+    return _serialize_client(current_client)
+
+
+@app.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
+async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    updated_client = update_client_profile(
+        client_id=current_client["client_id"],
+        business_name=payload.business_name,
+        phone=payload.phone,
+        telegram_chat_id=payload.telegram_chat_id,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    return _serialize_client(updated_client)
+
+
+@app.put("/api/client/persona", dependencies=[Depends(rate_limit_request)])
+async def save_persona(payload: PersonaPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    updated_client = update_persona_settings(
+        client_id=current_client["client_id"],
+        system_prompt=payload.system_prompt,
+        tone=payload.tone,
+        guardrails=payload.guardrails,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    cache_key = f"system_prompt_{current_client['client_id']}"
+    if updated_client.get("system_prompt"):
+        await set_cache_value(cache_key, updated_client["system_prompt"], CACHE_TTL_SECONDS)
+    else:
+        await delete_cache_value(cache_key)
+    return _serialize_client(updated_client)
+
+
+@app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
+async def save_integrations(payload: IntegrationPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    updated_client = update_crm_webhook(current_client["client_id"], payload.crm_webhook_url)
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    return _serialize_client(updated_client)
+
+
+@app.put("/api/client/widget-settings", dependencies=[Depends(rate_limit_request)])
+async def save_widget_config(payload: WidgetSettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    updated_client = update_widget_settings(
+        client_id=current_client["client_id"],
+        widget_color=payload.widget_color,
+        widget_welcome_msg=payload.widget_welcome_msg,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    return _serialize_client(updated_client)
+
+
+@app.get("/api/client/leads", dependencies=[Depends(rate_limit_request)])
+async def get_leads(current_client: dict = Depends(get_current_client)) -> dict:
+    return {"items": list_client_leads(current_client["client_id"])}
+
+
+@app.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])
+async def get_analytics(current_client: dict = Depends(get_current_client)) -> dict:
+    return {"items": list_lead_counts_for_last_7_days(current_client["client_id"])}
+
+
+@app.get("/api/client/live-chat/sessions", dependencies=[Depends(rate_limit_request)])
+async def get_live_chat_sessions(current_client: dict = Depends(get_current_client)) -> dict:
+    return {"items": await list_active_sessions(current_client["client_id"])}
+
+
+@app.post("/api/client/live-chat/takeover", dependencies=[Depends(rate_limit_request)])
+async def takeover_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await set_human_mode(payload.session_id, True)
+    await _notify_visitor(payload.session_id, {"type": "system", "content": "An agent has joined the chat."})
+    await _send_session_snapshot(current_client["client_id"])
+    return {"status": "ok"}
+
+
+@app.post("/api/client/live-chat/release", dependencies=[Depends(rate_limit_request)])
+async def release_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await set_human_mode(payload.session_id, False)
+    await _notify_visitor(payload.session_id, {"type": "system", "content": "The AI assistant has resumed the chat."})
+    await _send_session_snapshot(current_client["client_id"])
+    return {"status": "ok"}
+
+
+@app.get("/api/public/widget/{client_id}", dependencies=[Depends(rate_limit_request)])
+async def get_widget_config(client_id: str) -> dict:
+    client = get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    safe_business_name = sanitize_text(client["business_name"], max_length=200) or "Business"
+    return {
+        "widget_color": _safe_widget_color(client.get("widget_color")),
+        "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or f"Hi, welcome to {safe_business_name}. How can I help you today?",
+        "business_name": safe_business_name,
+    }
+
+
+@app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
+async def upload_knowledge(
+    current_client: dict = Depends(get_current_client),
+    file: UploadFile | None = File(default=None),
+    text: str | None = Form(default=None),
+    source_url: str | None = Form(default=None),
+) -> dict:
+    asset_url = source_url or ""
+    extracted_text = sanitize_text(text or "", max_length=20000)
+
+    if file is not None:
+        file_bytes = await file.read()
+        upload_result = cloudinary.uploader.upload(
+            file_bytes,
+            resource_type="auto",
+            folder=f"ai-agent/{current_client['client_id']}",
+            public_id=Path(file.filename or "knowledge").stem,
+            overwrite=True,
+        )
+        asset_url = upload_result.get("secure_url", asset_url)
+        if not extracted_text:
+            try:
+                extracted_text = file_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                extracted_text = (
+                    f"Knowledge asset uploaded for {current_client['business_name']}. "
+                    f"Original file: {file.filename}. Asset URL: {asset_url}"
+                )
+
+    if not extracted_text and asset_url:
+        extracted_text = f"Knowledge reference URL: {asset_url}"
+    if not extracted_text:
+        raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
+
+    result = await embed_knowledge(
+        client_id=current_client["client_id"],
+        text=extracted_text,
+        source=asset_url or "manual-entry",
+    )
+    return {
+        "status": "indexed",
+        "asset_url": asset_url or None,
+        "indexed_chunks": result.get("indexed_chunks", 0),
+    }
+
+
+@app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
+async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    return await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+
+
+@app.websocket("/ws/chat/{client_id}/{session_id}")
+async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
+    await websocket.accept()
+    VISITOR_CONNECTIONS[session_id] = websocket
+    VISITOR_CLIENTS[session_id] = client_id
+    await register_active_session(client_id, session_id, "widget")
+    await _send_session_snapshot(client_id)
+    await websocket.send_json({"type": "system", "content": "Connected to AI agent.", "sessionId": session_id})
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            try:
+                payload = json.loads(raw_message)
+            except json.JSONDecodeError:
+                payload = {"type": "message", "message": raw_message}
+
+            message_type = payload.get("type", "message")
+            if message_type == "page_view":
+                await set_current_page(session_id, payload.get("pageUrl", ""))
+                await _send_session_snapshot(client_id)
+                continue
+
+            user_message = sanitize_text(payload.get("message"), max_length=4000)
+            if not user_message:
+                continue
+            if not await rate_limit_websocket_message(websocket, session_id):
+                continue
+
+            await _broadcast_to_admins(
+                client_id,
+                {
+                    "type": "visitor_message",
+                    "sessionId": session_id,
+                    "content": user_message,
+                    "pageUrl": payload.get("pageUrl"),
+                },
+            )
+
+            if await get_human_mode(session_id):
+                await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
+                if not ADMIN_CONNECTIONS.get(client_id):
+                    await websocket.send_json({"type": "system", "content": "A human agent will join the chat shortly."})
+                continue
+
+            result = await generate_ai_reply(
+                client_id=client_id,
+                session_id=session_id,
+                user_message=user_message,
+                page_url=payload.get("pageUrl"),
+            )
+            await websocket.send_json(
+                {
+                    "type": "assistant",
+                    "content": result["reply"],
+                    "leadCaptured": result["lead_captured"],
+                }
+            )
+            await _send_session_snapshot(client_id)
+    except WebSocketDisconnect:
+        VISITOR_CONNECTIONS.pop(session_id, None)
+        VISITOR_CLIENTS.pop(session_id, None)
+        await unregister_active_session(client_id, session_id)
+        await _send_session_snapshot(client_id)
+
+
+@app.websocket("/ws/admin/{client_id}")
+async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(default="")) -> None:
+    try:
+        client = decode_access_token(token)
+        if client["client_id"] != client_id:
+            raise HTTPException(status_code=403, detail="Client mismatch.")
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    ADMIN_CONNECTIONS[client_id].add(websocket)
+    await _send_session_snapshot(client_id)
+    await websocket.send_json({"type": "system", "content": "Admin live chat connected."})
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            if not await rate_limit_websocket_message(websocket, f"admin:{client_id}"):
+                continue
+            try:
+                payload = json.loads(raw_message)
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "system", "content": "Invalid admin payload."})
+                continue
+            message_type = payload.get("type")
+            session_id = payload.get("sessionId")
+
+            if message_type == "takeover" and session_id:
+                await set_human_mode(session_id, True)
+                await _notify_visitor(session_id, {"type": "system", "content": "An agent has joined the chat."})
+                await _send_session_snapshot(client_id)
+            elif message_type == "release" and session_id:
+                await set_human_mode(session_id, False)
+                await _notify_visitor(session_id, {"type": "system", "content": "The AI assistant has resumed the chat."})
+                await _send_session_snapshot(client_id)
+            elif message_type == "admin_message" and session_id:
+                message = sanitize_text(payload.get("message"), max_length=4000)
+                if not message:
+                    continue
+                await append_message(session_id, "assistant", message, {"channel": "human-admin"})
+                await _notify_visitor(session_id, {"type": "assistant", "content": message, "human": True})
+                await _broadcast_to_admins(client_id, {"type": "admin_message", "sessionId": session_id, "content": message})
+                await _send_session_snapshot(client_id)
+    except WebSocketDisconnect:
+        ADMIN_CONNECTIONS[client_id].discard(websocket)

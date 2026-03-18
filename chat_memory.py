@@ -1,0 +1,179 @@
+import json
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from upstash_redis.asyncio import Redis
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+redis = None
+if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN"):
+    redis = Redis(
+        url=os.getenv("UPSTASH_REDIS_REST_URL"),
+        token=os.getenv("UPSTASH_REDIS_REST_TOKEN"),
+    )
+
+MAX_MESSAGES = 10
+
+
+def _messages_key(session_id: str) -> str:
+    return f"chat:{session_id}:messages"
+
+
+def _meta_key(session_id: str) -> str:
+    return f"chat:{session_id}:meta"
+
+
+def _sessions_key(client_id: str) -> str:
+    return f"client:{client_id}:sessions"
+
+
+def _human_mode_key(session_id: str) -> str:
+    return f"human_mode_{session_id}"
+
+
+def _normalize_value(value: Any) -> Any:
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return value
+
+
+async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
+    if redis is None:
+        return []
+    entries = await redis.lrange(_messages_key(session_id), 0, -1)
+    messages: list[dict[str, Any]] = []
+    for entry in entries or []:
+        entry = _normalize_value(entry)
+        if isinstance(entry, str):
+            messages.append(json.loads(entry))
+    return messages[-MAX_MESSAGES:]
+
+
+async def append_message(
+    session_id: str,
+    role: str,
+    content: str,
+    metadata: dict[str, Any] | None = None,
+) -> None:
+    if redis is None:
+        return
+    payload = json.dumps({"role": role, "content": content, "metadata": metadata or {}}, ensure_ascii=True)
+    await redis.rpush(_messages_key(session_id), payload)
+    await redis.ltrim(_messages_key(session_id), -MAX_MESSAGES, -1)
+    await redis.hset(
+        _meta_key(session_id),
+        {
+            "last_message": content,
+            "last_role": role,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def set_current_page(session_id: str, page_url: str) -> None:
+    if redis is None or not page_url:
+        return
+    await redis.hset(
+        _meta_key(session_id),
+        {
+            "current_page": page_url,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def get_current_page(session_id: str) -> str | None:
+    if redis is None:
+        return None
+    page_url = await redis.hget(_meta_key(session_id), "current_page")
+    page_url = _normalize_value(page_url)
+    return page_url if isinstance(page_url, str) else None
+
+
+async def register_active_session(client_id: str, session_id: str, channel: str = "widget") -> None:
+    if redis is None:
+        return
+    await redis.sadd(_sessions_key(client_id), session_id)
+    await redis.hset(
+        _meta_key(session_id),
+        {
+            "client_id": client_id,
+            "session_id": session_id,
+            "channel": channel,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+
+
+async def unregister_active_session(client_id: str, session_id: str) -> None:
+    if redis is None:
+        return
+    await redis.srem(_sessions_key(client_id), session_id)
+
+
+async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
+    if redis is None:
+        return []
+    session_ids = await redis.smembers(_sessions_key(client_id))
+    sessions: list[dict[str, Any]] = []
+    for raw_session_id in session_ids or []:
+        session_id = _normalize_value(raw_session_id)
+        if not isinstance(session_id, str):
+            continue
+        metadata = await redis.hgetall(_meta_key(session_id))
+        normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+        normalized["session_id"] = session_id
+        normalized["human_mode"] = await get_human_mode(session_id)
+        sessions.append(normalized)
+    sessions.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
+    return sessions
+
+
+async def set_human_mode(session_id: str, enabled: bool) -> None:
+    if redis is None:
+        return
+    await redis.set(_human_mode_key(session_id), "1" if enabled else "0")
+    await redis.hset(_meta_key(session_id), {"last_seen": datetime.now(timezone.utc).isoformat()})
+
+
+async def get_human_mode(session_id: str) -> bool:
+    if redis is None:
+        return False
+    value = await redis.get(_human_mode_key(session_id))
+    value = _normalize_value(value)
+    return str(value or "0") == "1"
+
+
+async def get_cache_value(key: str) -> str | None:
+    if redis is None:
+        return None
+    value = await redis.get(key)
+    value = _normalize_value(value)
+    return value if isinstance(value, str) else None
+
+
+async def set_cache_value(key: str, value: str, ttl_seconds: int) -> None:
+    if redis is None:
+        return
+    await redis.setex(key, ttl_seconds, value)
+
+
+async def delete_cache_value(key: str) -> None:
+    if redis is None:
+        return
+    await redis.delete(key)
+
+
+async def close_redis_connection() -> None:
+    if redis is None:
+        return
+    if hasattr(redis, "aclose"):
+        await redis.aclose()
+    elif hasattr(redis, "close"):
+        result = redis.close()
+        if hasattr(result, "__await__"):
+            await result

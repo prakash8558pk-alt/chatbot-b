@@ -1,0 +1,8 @@
+.env
+.venv/
+.tmp/
+__pycache__/
+*.pyc
+app.db
+.backend.log
+.backend.err.log

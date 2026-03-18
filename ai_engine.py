@@ -1,0 +1,253 @@
+import json
+import os
+import re
+from asyncio import gather
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from openai import AsyncOpenAI
+
+from chat_memory import append_message, get_cache_value, get_current_page, get_recent_messages, set_cache_value, set_current_page
+from crm_integration import send_crm_lead
+from database import get_client_by_id, get_lead_by_session, save_lead
+from security import sanitize_text
+from telegram import send_telegram_message
+from vector_store import query_knowledge
+
+load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+
+openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
+CACHE_TTL_SECONDS = 60 * 60 * 24
+
+LEAD_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "capture_lead",
+        "description": "Capture a lead when the visitor has shared a name or phone number, or when the lead is qualified enough to store.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "name": {"type": ["string", "null"], "description": "Visitor's full name if known."},
+                "phone": {"type": ["string", "null"], "description": "Visitor's phone number if known."},
+                "intent_summary": {"type": ["string", "null"], "description": "Short summary of what the lead wants."},
+            },
+            "required": ["name", "phone", "intent_summary"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _normalize_phone(raw_phone: str | None) -> str | None:
+    if not raw_phone:
+        return None
+    digits = re.sub(r"\D", "", raw_phone)
+    if len(digits) < 10:
+        return None
+    if len(digits) == 10:
+        return f"+1{digits}"
+    return f"+{digits}"
+
+
+async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> str:
+    cache_key = f"system_prompt_{client_id}"
+    cached_prompt = await get_cache_value(cache_key)
+    if cached_prompt:
+        return cached_prompt
+    system_prompt = client.get("system_prompt") or "You are a helpful AI assistant."
+    await set_cache_value(cache_key, system_prompt, CACHE_TTL_SECONDS)
+    return system_prompt
+
+
+def _build_system_prompt(system_prompt: str, client: dict[str, Any], current_page: str | None, context_chunks: list[str]) -> str:
+    tone = (client.get("tone") or "professional").strip().lower()
+    guardrails = (client.get("guardrails") or "Do not fabricate facts, prices, policies, or competitor claims.").strip()
+    context_block = "\n\n".join(context_chunks) if context_chunks else "No external knowledge found."
+    page_context = current_page or "Unknown page"
+    return (
+        f"{system_prompt}\n\n"
+        f"Preferred tone: {tone}.\n"
+        f"Guardrails: {guardrails}\n\n"
+        "Follow these operating rules:\n"
+        "1. Stay concise and business-focused.\n"
+        "2. Use the knowledge context when it helps.\n"
+        "3. If the lead shows intent, ask for or confirm their name and phone number.\n"
+        "4. Never invent unavailable business details.\n"
+        f"5. The current visitor page is: {page_context}\n\n"
+        f"Knowledge context:\n{context_block}"
+    )
+
+
+async def _capture_lead_if_available(
+    client: dict[str, Any],
+    session_id: str,
+    current_page: str | None,
+    history: list[dict[str, Any]],
+    tool_payload: dict[str, Any],
+) -> bool:
+    phone = _normalize_phone(tool_payload.get("phone"))
+    if not phone:
+        return False
+    sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
+    sanitized_summary = sanitize_text(tool_payload.get("intent_summary"), max_length=500) or "Intent not provided."
+
+    previous_lead = get_lead_by_session(client["client_id"], session_id)
+    saved_lead = save_lead(
+        client_id=client["client_id"],
+        session_id=session_id,
+        user_name=sanitized_name,
+        user_phone=phone,
+        chat_history_dump=history,
+    )
+    if not saved_lead:
+        return False
+
+    is_new_phone = not previous_lead or previous_lead.get("user_phone") != saved_lead.get("user_phone")
+    if not is_new_phone:
+        return False
+
+    await send_telegram_message(
+        "\n".join(
+            [
+                "New lead captured",
+                f"Business: {client['business_name']}",
+                f"Name: {saved_lead.get('user_name') or 'Unknown'}",
+                f"Phone: {saved_lead.get('user_phone')}",
+                f"Session: {session_id}",
+                f"Page: {current_page or 'Unknown'}",
+                f"Summary: {sanitized_summary}",
+            ]
+        ),
+        chat_id=client.get("telegram_chat_id"),
+    )
+    await send_crm_lead(
+        client=client,
+        lead={
+            "id": saved_lead.get("id"),
+            "client_id": client["client_id"],
+            "session_id": session_id,
+            "user_name": saved_lead.get("user_name"),
+            "user_phone": saved_lead.get("user_phone"),
+            "page_url": current_page,
+            "intent_summary": sanitized_summary,
+            "chat_history": history,
+        },
+    )
+    return True
+
+
+async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if openai_client is None:
+        return None
+    transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history)
+    completion = await openai_client.chat.completions.create(
+        model="gpt-4o-mini",
+        temperature=0,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Inspect the conversation transcript and call capture_lead with the best available lead data. "
+                    "If there is no reliable phone number, set phone to null."
+                ),
+            },
+            {"role": "user", "content": transcript},
+        ],
+        tools=[LEAD_TOOL],
+        tool_choice={"type": "function", "function": {"name": "capture_lead"}},
+    )
+    message = completion.choices[0].message
+    if not message.tool_calls:
+        return None
+    return json.loads(message.tool_calls[0].function.arguments)
+
+
+async def generate_ai_reply(
+    client_id: str,
+    session_id: str,
+    user_message: str,
+    page_url: str | None = None,
+) -> dict[str, Any]:
+    sanitized_user_message = sanitize_text(user_message)
+    client = get_client_by_id(client_id)
+    if not client:
+        return {"reply": "This assistant is not configured yet.", "lead_captured": False}
+    if openai_client is None:
+        fallback_reply = "The AI service is not configured yet. Add OPENAI_API_KEY in the root .env file to enable live responses."
+        await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
+        await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
+        return {"reply": fallback_reply, "lead_captured": False}
+
+    if page_url:
+        await set_current_page(session_id, page_url)
+    current_page = page_url or await get_current_page(session_id)
+
+    await append_message(session_id, "user", sanitized_user_message, {"page_url": current_page})
+    history, context_chunks, system_prompt = await gather(
+        get_recent_messages(session_id),
+        query_knowledge(client_id, sanitized_user_message),
+        _get_cached_system_prompt(client_id, client),
+    )
+    messages: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt(system_prompt, client, current_page, context_chunks)}]
+    for item in history:
+        messages.append({"role": item["role"], "content": item["content"]})
+
+    first_completion = await openai_client.chat.completions.create(
+        model="gpt-4o-mini",
+        messages=messages,
+        tools=[LEAD_TOOL],
+        temperature=0.4,
+    )
+    assistant_message = first_completion.choices[0].message
+    lead_captured = False
+
+    if assistant_message.tool_calls:
+        messages.append(
+            {
+                "role": "assistant",
+                "content": assistant_message.content or "",
+                "tool_calls": [
+                    {
+                        "id": tool_call.id,
+                        "type": "function",
+                        "function": {
+                            "name": tool_call.function.name,
+                            "arguments": tool_call.function.arguments,
+                        },
+                    }
+                    for tool_call in assistant_message.tool_calls
+                ],
+            }
+        )
+        for tool_call in assistant_message.tool_calls:
+            if tool_call.function.name != "capture_lead":
+                continue
+            tool_payload = json.loads(tool_call.function.arguments)
+            updated_history = history + ([{"role": "assistant", "content": assistant_message.content or ""}] if assistant_message.content else [])
+            lead_captured = await _capture_lead_if_available(client, session_id, current_page, updated_history, tool_payload) or lead_captured
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tool_call.id,
+                    "content": json.dumps({"saved": bool(tool_payload.get("phone"))}),
+                }
+            )
+
+        final_completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages,
+            temperature=0.4,
+        )
+        reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
+    else:
+        reply = (assistant_message.content or "").strip()
+
+    await append_message(session_id, "assistant", reply)
+    updated_history = await get_recent_messages(session_id)
+    if not lead_captured:
+        extracted = await _extract_lead_with_tool(updated_history)
+        if extracted:
+            lead_captured = await _capture_lead_if_available(client, session_id, current_page, updated_history, extracted)
+
+    return {"reply": reply, "lead_captured": lead_captured}

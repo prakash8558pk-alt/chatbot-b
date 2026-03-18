@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-dotenv
+libsql-client
+python-jose[cryptography]
+passlib[bcrypt]
+email-validator
+openai
+upstash-redis
+upstash-vector
+httpx
+cloudinary
+python-multipart
+beautifulsoup4
+stripe
