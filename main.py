@@ -15,7 +15,19 @@ from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 
 from ai_engine import generate_ai_reply
-from auth import LoginPayload, RegisterPayload, TokenResponse, decode_access_token, get_current_client, login_client, register_client
+from auth import (
+    CheckPhonePayload,
+    LoginMPINPayload,
+    RegisterPayload,
+    ResetMPINPayload,
+    TokenResponse,
+    check_phone_exists,
+    decode_access_token,
+    get_current_client,
+    login_client_with_m_pin,
+    register_client,
+    reset_client_m_pin,
+)
 from chat_memory import (
     append_message,
     delete_cache_value,
@@ -180,14 +192,24 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
+async def check_phone(payload: CheckPhonePayload) -> dict[str, bool]:
+    return check_phone_exists(payload)
+
+
+@app.post("/api/auth/login-mpin", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def login(payload: LoginMPINPayload) -> dict[str, str]:
+    return login_client_with_m_pin(payload)
+
+
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
 async def register(payload: RegisterPayload) -> dict[str, str]:
     return register_client(payload)
 
 
-@app.post("/api/auth/login", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
-async def login(payload: LoginPayload) -> dict[str, str]:
-    return login_client(payload)
+@app.post("/api/auth/reset-mpin", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def reset_mpin(payload: ResetMPINPayload) -> dict[str, str]:
+    return reset_client_m_pin(payload)
 
 
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])

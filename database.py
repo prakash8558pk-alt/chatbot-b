@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from dotenv import load_dotenv
+
 from security import sanitize_text
 
 try:
@@ -141,6 +142,99 @@ def _ensure_column(table_name: str, column_name: str) -> None:
             raise
 
 
+def _safe_table_name(table_name: str) -> str:
+    if table_name not in {"clients", "leads", "clients_new"}:
+        raise ValueError("Unsupported table name.")
+    return table_name
+
+
+def _get_table_columns(connection: Any, table_name: str) -> set[str]:
+    safe_table_name = _safe_table_name(table_name)
+    cursor = connection.execute(f"PRAGMA table_info({safe_table_name})")
+    rows = cursor.fetchall()
+    return {str(row[1]) for row in rows}
+
+
+def _clients_select_expression(columns: set[str], column_name: str, fallback: str) -> str:
+    return column_name if column_name in columns else fallback
+
+
+def _migrate_clients_schema() -> None:
+    with DB_LOCK:
+        connection = get_connection()
+        _sync_if_needed(connection)
+        columns = _get_table_columns(connection, "clients")
+        if not columns:
+            connection.close()
+            return
+        if "m_pin_hash" in columns and "password_hash" not in columns:
+            connection.close()
+            return
+
+        hash_source = "m_pin_hash" if "m_pin_hash" in columns else "password_hash" if "password_hash" in columns else "''"
+        phone_source = _clients_select_expression(columns, "phone", "NULL")
+        telegram_source = _clients_select_expression(columns, "telegram_chat_id", "NULL")
+        prompt_source = _clients_select_expression(columns, "system_prompt", "'You are a helpful AI assistant.'")
+        subscription_source = _clients_select_expression(columns, "subscription_status", "'trial'")
+        crm_source = _clients_select_expression(columns, "crm_webhook_url", "NULL")
+        widget_color_source = _clients_select_expression(columns, "widget_color", "'#007bff'")
+        welcome_source = _clients_select_expression(columns, "widget_welcome_msg", "NULL")
+        tone_source = _clients_select_expression(columns, "tone", "'professional'")
+        guardrails_source = _clients_select_expression(columns, "guardrails", "NULL")
+
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("DROP TABLE IF EXISTS clients_new")
+        connection.execute(
+            """
+            CREATE TABLE clients_new (
+                client_id TEXT PRIMARY KEY,
+                business_name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                m_pin_hash TEXT NOT NULL,
+                phone TEXT,
+                telegram_chat_id TEXT,
+                system_prompt TEXT NOT NULL,
+                subscription_status TEXT NOT NULL DEFAULT 'trial',
+                crm_webhook_url TEXT,
+                widget_color TEXT NOT NULL DEFAULT '#007bff',
+                widget_welcome_msg TEXT,
+                tone TEXT NOT NULL DEFAULT 'professional',
+                guardrails TEXT
+            )
+            """
+        )
+        connection.execute(
+            f"""
+            INSERT INTO clients_new (
+                client_id, business_name, email, m_pin_hash, phone, telegram_chat_id,
+                system_prompt, subscription_status, crm_webhook_url, widget_color,
+                widget_welcome_msg, tone, guardrails
+            )
+            SELECT
+                client_id,
+                business_name,
+                email,
+                {hash_source},
+                {phone_source},
+                {telegram_source},
+                {prompt_source},
+                {subscription_source},
+                {crm_source},
+                {widget_color_source},
+                {welcome_source},
+                {tone_source},
+                {guardrails_source}
+            FROM clients
+            """
+        )
+        connection.execute("DROP TABLE clients")
+        connection.execute("ALTER TABLE clients_new RENAME TO clients")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.commit()
+        _sync_if_needed(connection)
+        connection.close()
+
+
 def init_db() -> None:
     execute(
         """
@@ -148,7 +242,7 @@ def init_db() -> None:
             client_id TEXT PRIMARY KEY,
             business_name TEXT NOT NULL,
             email TEXT NOT NULL UNIQUE,
-            password_hash TEXT NOT NULL,
+            m_pin_hash TEXT NOT NULL,
             phone TEXT,
             telegram_chat_id TEXT,
             system_prompt TEXT NOT NULL,
@@ -176,6 +270,7 @@ def init_db() -> None:
         )
         """
     )
+    _migrate_clients_schema()
     _ensure_column("clients", "subscription_status")
     _ensure_column("clients", "crm_webhook_url")
     _ensure_column("clients", "widget_color")
@@ -186,6 +281,19 @@ def init_db() -> None:
 
 def _digits_only(value: str | None) -> str:
     return "".join(character for character in (value or "") if character.isdigit())
+
+
+def normalize_phone_number(value: str | None) -> str | None:
+    digits = _digits_only(value)
+    if not digits:
+        return None
+    if len(digits) == 10:
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
+    if str(value or "").strip().startswith("+"):
+        return f"+{digits}"
+    return f"+{digits}"
 
 
 def _normalize_business_name(value: str) -> str:
@@ -214,8 +322,8 @@ def _normalize_widget_color(value: str | None) -> str:
 def create_client(
     business_name: str,
     email: str,
-    password_hash: str,
-    phone: str | None = None,
+    m_pin_hash: str,
+    phone_number: str | None = None,
     telegram_chat_id: str | None = None,
 ) -> dict[str, Any]:
     client_id = str(uuid.uuid4())
@@ -228,7 +336,7 @@ def create_client(
     execute(
         """
         INSERT INTO clients (
-            client_id, business_name, email, password_hash, phone, telegram_chat_id,
+            client_id, business_name, email, m_pin_hash, phone, telegram_chat_id,
             system_prompt, subscription_status, widget_color, widget_welcome_msg, tone, guardrails
         )
         VALUES (?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
@@ -237,8 +345,8 @@ def create_client(
             client_id,
             normalized_business_name,
             email.strip().lower(),
-            password_hash,
-            _normalize_text(phone, max_length=40),
+            m_pin_hash,
+            normalize_phone_number(phone_number),
             _normalize_text(telegram_chat_id, max_length=100),
             default_prompt,
             f"Hi, welcome to {normalized_business_name}. How can I help you today?",
@@ -252,6 +360,20 @@ def get_client_by_email(email: str) -> dict[str, Any] | None:
     return fetch_one("SELECT * FROM clients WHERE email = ?", (email.strip().lower(),))
 
 
+def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None:
+    normalized = normalize_phone_number(phone_number)
+    if not normalized:
+        return None
+    direct_match = fetch_one("SELECT * FROM clients WHERE phone = ?", (normalized,))
+    if direct_match:
+        return direct_match
+    normalized_digits = _digits_only(normalized)
+    for client in fetch_all("SELECT * FROM clients WHERE phone IS NOT NULL AND phone != ''"):
+        if _digits_only(client.get("phone")) == normalized_digits:
+            return client
+    return None
+
+
 def get_client_by_id(client_id: str) -> dict[str, Any] | None:
     return fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
 
@@ -259,11 +381,7 @@ def get_client_by_id(client_id: str) -> dict[str, Any] | None:
 def find_client_by_phone(phone: str | None) -> dict[str, Any] | None:
     if not phone:
         return None
-    normalized = _digits_only(phone)
-    for client in fetch_all("SELECT * FROM clients WHERE phone IS NOT NULL AND phone != ''"):
-        if _digits_only(client.get("phone")) == normalized:
-            return client
-    return None
+    return get_client_by_phone_number(phone)
 
 
 def get_system_prompt(client_id: str) -> str:
@@ -287,7 +405,7 @@ def update_client_profile(
         """,
         (
             _normalize_business_name(business_name),
-            _normalize_text(phone, max_length=40),
+            normalize_phone_number(phone),
             _normalize_text(telegram_chat_id, max_length=100),
             client_id,
         ),
@@ -349,6 +467,14 @@ def update_subscription_status(client_id: str, subscription_status: str) -> dict
     execute(
         "UPDATE clients SET subscription_status = ? WHERE client_id = ?",
         (sanitize_text(subscription_status, max_length=50) or "trial", client_id),
+    )
+    return get_client_by_id(client_id)
+
+
+def update_client_m_pin(client_id: str, m_pin_hash: str) -> dict[str, Any] | None:
+    execute(
+        "UPDATE clients SET m_pin_hash = ? WHERE client_id = ?",
+        (m_pin_hash, client_id),
     )
     return get_client_by_id(client_id)
 
