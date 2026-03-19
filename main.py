@@ -49,11 +49,18 @@ from database import (
     count_client_leads,
     count_knowledge_sources,
     close_database_resources,
+    create_knowledge_crawl_job,
+    delete_knowledge_chunk,
     get_client_by_id,
+    get_knowledge_chunk,
     init_db,
+    list_knowledge_chunks,
+    list_knowledge_crawl_jobs,
     list_lead_counts_for_last_7_days,
     list_client_leads,
     record_knowledge_source,
+    update_knowledge_chunk,
+    update_knowledge_crawl_job,
     update_client_profile,
     update_crm_webhook,
     update_persona_settings,
@@ -62,7 +69,7 @@ from database import (
 from payment import router as payment_router
 from scraper import scrape_website_to_knowledge
 from security import rate_limit_request, rate_limit_websocket_message, sanitize_text
-from vector_store import close_vector_resources, embed_knowledge
+from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
@@ -140,6 +147,11 @@ class SessionPayload(BaseModel):
     session_id: str
 
 
+class KnowledgeChunkPayload(BaseModel):
+    source_url: str | None = None
+    chunk_text: str
+
+
 class DashboardOverviewPayload(BaseModel):
     total_leads: int
     active_sessions: int
@@ -168,6 +180,14 @@ def _cache_key_widget_config(client_id: str) -> str:
     return f"client:{client_id}:widget-config"
 
 
+def _cache_key_knowledge_chunks(client_id: str, page: int, per_page: int) -> str:
+    return f"client:{client_id}:knowledge-chunks:{page}:{per_page}"
+
+
+def _cache_key_knowledge_jobs(client_id: str) -> str:
+    return f"client:{client_id}:knowledge-jobs"
+
+
 async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
     cached_value = await get_json_cache(key)
     if cached_value is not None:
@@ -190,7 +210,11 @@ async def _invalidate_client_read_caches(
         _cache_key_client_leads(client_id),
         _cache_key_client_analytics(client_id),
         _cache_key_client_dashboard(client_id),
+        _cache_key_knowledge_jobs(client_id),
     ]
+    for page in range(1, 11):
+        for per_page in (25, 50, 100):
+            keys.append(_cache_key_knowledge_chunks(client_id, page, per_page))
     if include_widget:
         keys.append(_cache_key_widget_config(client_id))
     await delete_cache_values(keys)
@@ -222,6 +246,14 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
         "conversion_rate": conversion_rate,
         "recent_leads": recent_leads[:4],
     }
+
+
+async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> dict[str, Any]:
+    return await list_knowledge_chunks(client_id, page=page, per_page=per_page)
+
+
+async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
+    return {"items": await list_knowledge_crawl_jobs(client_id)}
 
 
 def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
@@ -491,6 +523,7 @@ async def upload_knowledge(
         client_id=current_client["client_id"],
         text=extracted_text,
         source=asset_url or "manual-entry",
+        source_type="file" if file is not None else "url" if asset_url else "text",
     )
     if result.get("indexed_chunks", 0):
         source_type = "file" if file is not None else "url" if asset_url else "text"
@@ -505,11 +538,91 @@ async def upload_knowledge(
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
 async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
-    result = await scrape_website_to_knowledge(current_client["client_id"], payload.url)
-    if result.get("indexed_chunks", 0):
-        await record_knowledge_source(current_client["client_id"], "scrape", payload.url)
-        await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    return result
+    try:
+        job = await create_knowledge_crawl_job(current_client["client_id"], payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        result = await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+        if result.get("indexed_chunks", 0):
+            await record_knowledge_source(current_client["client_id"], "scrape", payload.url)
+            await update_knowledge_crawl_job(
+                job["id"],
+                status="success",
+                summary=f"Indexed {result['indexed_chunks']} high-signal chunk(s).",
+            )
+            await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+        else:
+            await update_knowledge_crawl_job(job["id"], status="skipped", summary="No useful knowledge chunks were extracted.")
+        return {"job_id": job["id"], **result}
+    except HTTPException as exc:
+        await update_knowledge_crawl_job(
+            job["id"],
+            status="skipped" if exc.status_code < 500 else "failed",
+            summary=str(exc.detail),
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        await update_knowledge_crawl_job(job["id"], status="failed", summary="Crawler failed unexpectedly.")
+        raise HTTPException(status_code=500, detail="Unable to complete crawl job.") from exc
+
+
+@app.get("/api/client/knowledge/jobs", dependencies=[Depends(rate_limit_request)])
+async def get_knowledge_jobs(current_client: dict = Depends(get_current_client)) -> dict:
+    return await _get_or_set_json_cache(
+        _cache_key_knowledge_jobs(current_client["client_id"]),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_knowledge_jobs(current_client["client_id"]),
+    )
+
+
+@app.get("/api/client/knowledge/chunks", dependencies=[Depends(rate_limit_request)])
+async def get_knowledge_chunks(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=25, ge=1, le=100),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    return await _get_or_set_json_cache(
+        _cache_key_knowledge_chunks(current_client["client_id"], page, per_page),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_knowledge_chunks(current_client["client_id"], page, per_page),
+    )
+
+
+@app.put("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def save_knowledge_chunk(
+    chunk_id: str,
+    payload: KnowledgeChunkPayload,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    chunk = await get_knowledge_chunk(chunk_id)
+    if not chunk or chunk.get("client_id") != current_client["client_id"]:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    try:
+        updated_chunk = await update_knowledge_chunk(
+            chunk_id,
+            source_url=payload.source_url,
+            chunk_text=payload.chunk_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated_chunk:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    vector_synced = await update_knowledge_record(updated_chunk)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": updated_chunk, "vector_synced": vector_synced}
+
+
+@app.delete("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    chunk = await get_knowledge_chunk(chunk_id)
+    if not chunk or chunk.get("client_id") != current_client["client_id"]:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    vector_deleted = await delete_knowledge_record(chunk_id)
+    await delete_knowledge_chunk(chunk_id)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"status": "deleted", "vector_deleted": vector_deleted}
 
 
 @app.websocket("/ws/chat/{client_id}/{session_id}")

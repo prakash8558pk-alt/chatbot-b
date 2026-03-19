@@ -1,19 +1,19 @@
 import os
-import uuid
-from asyncio import to_thread
 from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
-from upstash_vector import Index
+from upstash_vector import AsyncIndex
+
+from database import create_knowledge_chunks
 
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 vector_index = None
 if os.getenv("UPSTASH_VECTOR_REST_URL") and os.getenv("UPSTASH_VECTOR_REST_TOKEN"):
-    vector_index = Index(
+    vector_index = AsyncIndex(
         url=os.getenv("UPSTASH_VECTOR_REST_URL"),
         token=os.getenv("UPSTASH_VECTOR_REST_TOKEN"),
     )
@@ -64,34 +64,75 @@ def _normalize_results(raw_result: Any) -> list[Any]:
     return []
 
 
-async def embed_knowledge(client_id: str, text: str, source: str) -> dict[str, Any]:
-    if not text.strip():
-        return {"indexed_chunks": 0, "source": source}
-    if openai_client is None:
-        return {"indexed_chunks": 0, "source": source, "warning": "OpenAI is not configured."}
-    if vector_index is None:
-        return {"indexed_chunks": 0, "source": source, "warning": "Vector index is not configured."}
+async def upsert_knowledge_records(chunks: list[dict[str, Any]]) -> int:
+    if not chunks:
+        return 0
+    if openai_client is None or vector_index is None:
+        return 0
 
-    chunks = chunk_text(text)
-    vectors: list[tuple[str, list[float], dict[str, Any]]] = []
+    vectors: list[dict[str, Any]] = []
     for chunk in chunks:
-        embedding = await create_embedding(chunk)
+        chunk_text = str(chunk.get("chunk_text") or "").strip()
+        if not chunk_text:
+            continue
+        embedding = await create_embedding(chunk_text)
         vectors.append(
-            (
-                str(uuid.uuid4()),
-                embedding,
-                {
-                    "client_id": client_id,
-                    "source": source,
-                    "text": chunk,
+            {
+                "id": chunk["id"],
+                "vector": embedding,
+                "metadata": {
+                    "client_id": chunk["client_id"],
+                    "source": chunk.get("source_url"),
+                    "source_type": chunk.get("source_type"),
+                    "text": chunk_text,
                 },
-            )
+            }
         )
 
     if vectors:
-        await to_thread(vector_index.upsert, vectors=vectors)
+        await vector_index.upsert(vectors=vectors)
+    return len(vectors)
 
-    return {"indexed_chunks": len(vectors), "source": source}
+
+async def update_knowledge_record(chunk: dict[str, Any]) -> bool:
+    if openai_client is None or vector_index is None:
+        return False
+    chunk_text = str(chunk.get("chunk_text") or "").strip()
+    if not chunk_text:
+        return False
+    embedding = await create_embedding(chunk_text)
+    return await vector_index.update(
+        id=chunk["id"],
+        vector=embedding,
+        metadata={
+            "client_id": chunk["client_id"],
+            "source": chunk.get("source_url"),
+            "source_type": chunk.get("source_type"),
+            "text": chunk_text,
+        },
+    )
+
+
+async def delete_knowledge_record(chunk_id: str) -> bool:
+    if vector_index is None:
+        return False
+    result = await vector_index.delete(ids=chunk_id)
+    return bool(getattr(result, "deleted", 0))
+
+
+async def embed_knowledge(client_id: str, text: str, source: str, source_type: str = "manual") -> dict[str, Any]:
+    if not text.strip():
+        return {"indexed_chunks": 0, "source": source}
+
+    chunks = chunk_text(text)
+    created_chunks = await create_knowledge_chunks(client_id, source, source_type, chunks)
+    indexed_chunks = await upsert_knowledge_records(created_chunks)
+    response: dict[str, Any] = {"indexed_chunks": len(created_chunks), "vector_synced": indexed_chunks, "source": source}
+    if openai_client is None:
+        response["warning"] = "OpenAI is not configured."
+    elif vector_index is None:
+        response["warning"] = "Vector index is not configured."
+    return response
 
 
 async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list[str]:
@@ -99,8 +140,7 @@ async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list
         return []
 
     embedding = await create_embedding(question)
-    results = await to_thread(
-        vector_index.query,
+    results = await vector_index.query(
         vector=embedding,
         top_k=top_k,
         include_metadata=True,
@@ -118,4 +158,6 @@ async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list
 
 
 async def close_vector_resources() -> None:
+    if vector_index is not None and hasattr(vector_index, "_client"):
+        await vector_index._client.aclose()
     return None

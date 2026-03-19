@@ -39,7 +39,7 @@ CLIENT_COLUMN_MIGRATIONS = {
 
 
 def _safe_table_name(table_name: str) -> str:
-    if table_name not in {"clients", "leads", "clients_new", "knowledge_sources"}:
+    if table_name not in {"clients", "leads", "clients_new", "knowledge_sources", "knowledge_chunks", "knowledge_crawl_jobs"}:
         raise ValueError("Unsupported table name.")
     return table_name
 
@@ -303,6 +303,34 @@ async def init_db() -> None:
         )
         """
     )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_chunks (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            source_url TEXT,
+            source_type TEXT NOT NULL DEFAULT 'manual',
+            chunk_text TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_crawl_jobs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            source_url TEXT NOT NULL,
+            status TEXT NOT NULL,
+            summary TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
 
 
 async def create_client(
@@ -507,6 +535,142 @@ async def record_knowledge_source(client_id: str, source_type: str, source_label
 async def count_knowledge_sources(client_id: str) -> int:
     row = await fetch_one("SELECT COUNT(*) AS total FROM knowledge_sources WHERE client_id = ?", (client_id,))
     return int(row["total"]) if row and row.get("total") is not None else 0
+
+
+async def create_knowledge_chunks(
+    client_id: str,
+    source_url: str | None,
+    source_type: str,
+    chunk_texts: list[str],
+) -> list[dict[str, Any]]:
+    normalized_source_url = _normalize_text(source_url, max_length=1000)
+    normalized_source_type = sanitize_text(source_type, max_length=50) or "manual"
+    created_chunks: list[dict[str, Any]] = []
+    for chunk_text in chunk_texts:
+        normalized_chunk_text = sanitize_text(chunk_text, max_length=6000)
+        if not normalized_chunk_text:
+            continue
+        chunk_id = str(uuid.uuid4())
+        await execute(
+            """
+            INSERT INTO knowledge_chunks (id, client_id, source_url, source_type, chunk_text)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (chunk_id, client_id, normalized_source_url, normalized_source_type, normalized_chunk_text),
+        )
+        created_chunks.append(
+            {
+                "id": chunk_id,
+                "client_id": client_id,
+                "source_url": normalized_source_url,
+                "source_type": normalized_source_type,
+                "chunk_text": normalized_chunk_text,
+            }
+        )
+    return created_chunks
+
+
+async def list_knowledge_chunks(client_id: str, page: int = 1, per_page: int = 25) -> dict[str, Any]:
+    safe_page = max(page, 1)
+    safe_per_page = min(max(per_page, 1), 100)
+    offset = (safe_page - 1) * safe_per_page
+    rows = await fetch_all(
+        """
+        SELECT *
+        FROM knowledge_chunks
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (client_id, safe_per_page, offset),
+    )
+    total_row = await fetch_one("SELECT COUNT(*) AS total FROM knowledge_chunks WHERE client_id = ?", (client_id,))
+    total = int(total_row["total"]) if total_row and total_row.get("total") is not None else 0
+    return {
+        "items": rows,
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total": total,
+    }
+
+
+async def get_knowledge_chunk(chunk_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def update_knowledge_chunk(
+    chunk_id: str,
+    *,
+    source_url: str | None,
+    chunk_text: str,
+) -> dict[str, Any] | None:
+    normalized_chunk_text = sanitize_text(chunk_text, max_length=6000)
+    if not normalized_chunk_text:
+        raise ValueError("Chunk text is required.")
+    await execute(
+        """
+        UPDATE knowledge_chunks
+        SET source_url = ?, chunk_text = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (_normalize_text(source_url, max_length=1000), normalized_chunk_text, chunk_id),
+    )
+    return await get_knowledge_chunk(chunk_id)
+
+
+async def delete_knowledge_chunk(chunk_id: str) -> None:
+    await execute("DELETE FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def create_knowledge_crawl_job(client_id: str, source_url: str) -> dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    normalized_source_url = _normalize_text(source_url, max_length=1000)
+    if not normalized_source_url:
+        raise ValueError("Source URL is required.")
+    await execute(
+        """
+        INSERT INTO knowledge_crawl_jobs (id, client_id, source_url, status, summary)
+        VALUES (?, ?, ?, 'pending', ?)
+        """,
+        (job_id, client_id, normalized_source_url, "Crawler queued."),
+    )
+    row = await fetch_one("SELECT * FROM knowledge_crawl_jobs WHERE id = ?", (job_id,))
+    if row is None:
+        raise ValueError("Unable to create crawl job.")
+    return row
+
+
+async def update_knowledge_crawl_job(
+    job_id: str,
+    *,
+    status: str,
+    summary: str | None,
+) -> dict[str, Any] | None:
+    normalized_status = sanitize_text(status, max_length=30) or "pending"
+    normalized_summary = _normalize_text(summary, max_length=500)
+    await execute(
+        """
+        UPDATE knowledge_crawl_jobs
+        SET status = ?, summary = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (normalized_status, normalized_summary, job_id),
+    )
+    return await fetch_one("SELECT * FROM knowledge_crawl_jobs WHERE id = ?", (job_id,))
+
+
+async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    safe_limit = min(max(limit, 1), 100)
+    return await fetch_all(
+        """
+        SELECT *
+        FROM knowledge_crawl_jobs
+        WHERE client_id = ?
+        ORDER BY datetime(updated_at) DESC, updated_at DESC
+        LIMIT ?
+        """,
+        (client_id, safe_limit),
+    )
 
 
 async def list_lead_counts_for_last_7_days(client_id: str) -> list[dict[str, Any]]:
