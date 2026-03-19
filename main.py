@@ -30,6 +30,7 @@ from chat_memory import (
     append_message,
     delete_cache_value,
     get_human_mode,
+    get_recent_messages,
     list_active_sessions,
     register_active_session,
     set_cache_value,
@@ -39,11 +40,14 @@ from chat_memory import (
     close_redis_connection,
 )
 from database import (
+    count_client_leads,
+    count_knowledge_sources,
     close_database_resources,
     get_client_by_id,
     init_db,
     list_lead_counts_for_last_7_days,
     list_client_leads,
+    record_knowledge_source,
     update_client_profile,
     update_crm_webhook,
     update_persona_settings,
@@ -125,6 +129,14 @@ class ScrapePayload(BaseModel):
 
 class SessionPayload(BaseModel):
     session_id: str
+
+
+class DashboardOverviewPayload(BaseModel):
+    total_leads: int
+    active_sessions: int
+    knowledge_sources: int
+    conversion_rate: int
+    recent_leads: list[dict[str, Any]]
 
 
 def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
@@ -274,15 +286,44 @@ async def get_analytics(current_client: dict = Depends(get_current_client)) -> d
     return {"items": list_lead_counts_for_last_7_days(current_client["client_id"])}
 
 
+@app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])
+async def get_dashboard_overview(current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
+    client_id = current_client["client_id"]
+    total_leads = count_client_leads(client_id)
+    active_sessions = len(await list_active_sessions(client_id))
+    knowledge_sources = count_knowledge_sources(client_id)
+    denominator = max(total_leads + (active_sessions * 3), 1)
+    conversion_rate = min(100, round((total_leads / denominator) * 100)) if total_leads else 0
+    recent_leads = list_client_leads(client_id)[:4]
+    return DashboardOverviewPayload(
+        total_leads=total_leads,
+        active_sessions=active_sessions,
+        knowledge_sources=knowledge_sources,
+        conversion_rate=conversion_rate,
+        recent_leads=recent_leads,
+    )
+
+
 @app.get("/api/client/live-chat/sessions", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_sessions(current_client: dict = Depends(get_current_client)) -> dict:
     return {"items": await list_active_sessions(current_client["client_id"])}
 
 
+@app.get("/api/client/live-chat/history", dependencies=[Depends(rate_limit_request)])
+async def get_live_chat_history(session_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    sessions = await list_active_sessions(current_client["client_id"])
+    if not any(session.get("session_id") == session_id for session in sessions):
+        raise HTTPException(status_code=404, detail="Session not found.")
+    return {"items": await get_recent_messages(session_id)}
+
+
 @app.post("/api/client/live-chat/takeover", dependencies=[Depends(rate_limit_request)])
 async def takeover_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
     await set_human_mode(payload.session_id, True)
-    await _notify_visitor(payload.session_id, {"type": "system", "content": "An agent has joined the chat."})
+    system_message = "An agent has joined the chat."
+    await append_message(payload.session_id, "system", system_message, {"channel": "system"})
+    await _notify_visitor(payload.session_id, {"type": "system", "content": system_message})
+    await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _send_session_snapshot(current_client["client_id"])
     return {"status": "ok"}
 
@@ -290,7 +331,10 @@ async def takeover_session(payload: SessionPayload, current_client: dict = Depen
 @app.post("/api/client/live-chat/release", dependencies=[Depends(rate_limit_request)])
 async def release_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
     await set_human_mode(payload.session_id, False)
-    await _notify_visitor(payload.session_id, {"type": "system", "content": "The AI assistant has resumed the chat."})
+    system_message = "The AI assistant has resumed the chat."
+    await append_message(payload.session_id, "system", system_message, {"channel": "system"})
+    await _notify_visitor(payload.session_id, {"type": "system", "content": system_message})
+    await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _send_session_snapshot(current_client["client_id"])
     return {"status": "ok"}
 
@@ -347,6 +391,9 @@ async def upload_knowledge(
         text=extracted_text,
         source=asset_url or "manual-entry",
     )
+    if result.get("indexed_chunks", 0):
+        source_type = "file" if file is not None else "url" if asset_url else "text"
+        record_knowledge_source(current_client["client_id"], source_type, asset_url or file.filename or "manual-entry")
     return {
         "status": "indexed",
         "asset_url": asset_url or None,
@@ -356,7 +403,10 @@ async def upload_knowledge(
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
 async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
-    return await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+    result = await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+    if result.get("indexed_chunks", 0):
+        record_knowledge_source(current_client["client_id"], "scrape", payload.url)
+    return result
 
 
 @app.websocket("/ws/chat/{client_id}/{session_id}")
@@ -366,7 +416,9 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
     VISITOR_CLIENTS[session_id] = client_id
     await register_active_session(client_id, session_id, "widget")
     await _send_session_snapshot(client_id)
+    await append_message(session_id, "system", "Connected to AI agent.", {"channel": "system"})
     await websocket.send_json({"type": "system", "content": "Connected to AI agent.", "sessionId": session_id})
+    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": "Connected to AI agent."})
 
     try:
         while True:
@@ -401,7 +453,10 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
             if await get_human_mode(session_id):
                 await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
                 if not ADMIN_CONNECTIONS.get(client_id):
-                    await websocket.send_json({"type": "system", "content": "A human agent will join the chat shortly."})
+                    system_message = "A human agent will join the chat shortly."
+                    await append_message(session_id, "system", system_message, {"channel": "system"})
+                    await websocket.send_json({"type": "system", "content": system_message})
+                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
                 continue
 
             result = await generate_ai_reply(
@@ -416,6 +471,15 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     "content": result["reply"],
                     "leadCaptured": result["lead_captured"],
                 }
+            )
+            await _broadcast_to_admins(
+                client_id,
+                {
+                    "type": "assistant_message",
+                    "sessionId": session_id,
+                    "content": result["reply"],
+                    "leadCaptured": result["lead_captured"],
+                },
             )
             await _send_session_snapshot(client_id)
     except WebSocketDisconnect:
@@ -455,11 +519,17 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
 
             if message_type == "takeover" and session_id:
                 await set_human_mode(session_id, True)
-                await _notify_visitor(session_id, {"type": "system", "content": "An agent has joined the chat."})
+                system_message = "An agent has joined the chat."
+                await append_message(session_id, "system", system_message, {"channel": "system"})
+                await _notify_visitor(session_id, {"type": "system", "content": system_message})
+                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
                 await _send_session_snapshot(client_id)
             elif message_type == "release" and session_id:
                 await set_human_mode(session_id, False)
-                await _notify_visitor(session_id, {"type": "system", "content": "The AI assistant has resumed the chat."})
+                system_message = "The AI assistant has resumed the chat."
+                await append_message(session_id, "system", system_message, {"channel": "system"})
+                await _notify_visitor(session_id, {"type": "system", "content": system_message})
+                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
                 await _send_session_snapshot(client_id)
             elif message_type == "admin_message" and session_id:
                 message = sanitize_text(payload.get("message"), max_length=4000)

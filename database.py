@@ -346,6 +346,18 @@ def init_db() -> None:
         )
         """
     )
+    execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_sources (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_label TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
 
 
 def create_client(
@@ -522,6 +534,30 @@ def list_client_leads(client_id: str) -> list[dict[str, Any]]:
         "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(created_at) DESC",
         (client_id,),
     )
+
+
+def count_client_leads(client_id: str) -> int:
+    row = fetch_one("SELECT COUNT(*) AS total FROM leads WHERE client_id = ?", (client_id,))
+    return int(row["total"]) if row and row.get("total") is not None else 0
+
+
+def record_knowledge_source(client_id: str, source_type: str, source_label: str) -> dict[str, Any] | None:
+    normalized_type = sanitize_text(source_type, max_length=50) or "manual"
+    normalized_label = sanitize_text(source_label, max_length=500) or "manual-entry"
+    source_id = str(uuid.uuid4())
+    execute(
+        """
+        INSERT INTO knowledge_sources (id, client_id, source_type, source_label)
+        VALUES (?, ?, ?, ?)
+        """,
+        (source_id, client_id, normalized_type, normalized_label),
+    )
+    return fetch_one("SELECT * FROM knowledge_sources WHERE id = ?", (source_id,))
+
+
+def count_knowledge_sources(client_id: str) -> int:
+    row = fetch_one("SELECT COUNT(*) AS total FROM knowledge_sources WHERE client_id = ?", (client_id,))
+    return int(row["total"]) if row and row.get("total") is not None else 0
 
 
 def list_lead_counts_for_last_7_days(client_id: str) -> list[dict[str, Any]]:
