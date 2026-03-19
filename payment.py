@@ -32,13 +32,12 @@ async def create_checkout_session(payload: CheckoutPayload, request: Request, cu
     success_url = payload.success_url or f"{base_origin}/dashboard/billing?status=success"
     cancel_url = payload.cancel_url or f"{base_origin}/dashboard/billing?status=cancelled"
 
-    session = stripe.checkout.Session.create(
-        mode="subscription",
-        success_url=success_url,
-        cancel_url=cancel_url,
-        client_reference_id=current_client["client_id"],
-        customer_email=current_client["email"],
-        line_items=[
+    session_kwargs = {
+        "mode": "subscription",
+        "success_url": success_url,
+        "cancel_url": cancel_url,
+        "client_reference_id": current_client["client_id"],
+        "line_items": [
             {
                 "price_data": {
                     "currency": "inr",
@@ -49,9 +48,13 @@ async def create_checkout_session(payload: CheckoutPayload, request: Request, cu
                 "quantity": 1,
             }
         ],
-        subscription_data={"metadata": {"client_id": current_client["client_id"]}},
-        metadata={"client_id": current_client["client_id"]},
-    )
+        "subscription_data": {"metadata": {"client_id": current_client["client_id"]}},
+        "metadata": {"client_id": current_client["client_id"]},
+    }
+    if current_client.get("email"):
+        session_kwargs["customer_email"] = current_client["email"]
+
+    session = stripe.checkout.Session.create(**session_kwargs)
     return {"url": session.url, "id": session.id}
 
 

@@ -28,7 +28,10 @@ TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
 CLIENT_COLUMN_MIGRATIONS = {
+    ("clients", "name"): "ALTER TABLE clients ADD COLUMN name TEXT",
+    ("clients", "email"): "ALTER TABLE clients ADD COLUMN email TEXT",
     ("clients", "phone_number"): "ALTER TABLE clients ADD COLUMN phone_number TEXT",
+    ("clients", "m_pin_hash"): "ALTER TABLE clients ADD COLUMN m_pin_hash TEXT",
     ("clients", "subscription_status"): "ALTER TABLE clients ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'trial'",
     ("clients", "crm_webhook_url"): "ALTER TABLE clients ADD COLUMN crm_webhook_url TEXT",
     ("clients", "widget_color"): "ALTER TABLE clients ADD COLUMN widget_color TEXT NOT NULL DEFAULT '#007bff'",
@@ -162,8 +165,25 @@ def _ensure_column(table_name: str, column_name: str) -> None:
         connection.close()
 
 
+def normalize_phone_number(value: str | None) -> str | None:
+    digits = "".join(character for character in (value or "") if character.isdigit())
+    if not digits:
+        return None
+    if len(digits) == 10:
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
+    if len(digits) >= 11:
+        return f"+{digits}"
+    return None
+
+
 def _normalize_business_name(value: str) -> str:
     return sanitize_text(value, max_length=200) or "Business"
+
+
+def _normalize_name(value: str | None) -> str:
+    return sanitize_text(value, max_length=120) or "User"
 
 
 def _normalize_text(value: str | None, *, max_length: int) -> str | None:
@@ -185,17 +205,6 @@ def _normalize_widget_color(value: str | None) -> str:
     return "#007bff"
 
 
-def normalize_phone_number(value: str | None) -> str | None:
-    digits = "".join(character for character in (value or "") if character.isdigit())
-    if not digits:
-        return None
-    if len(digits) == 10:
-        return f"+91{digits}"
-    if len(digits) == 12 and digits.startswith("91"):
-        return f"+{digits}"
-    return f"+{digits}"
-
-
 def _migrate_clients_schema() -> None:
     with DB_LOCK:
         connection = get_connection()
@@ -205,14 +214,16 @@ def _migrate_clients_schema() -> None:
             connection.close()
             return
 
-        if {"email", "client_id", "business_name", "phone_number"}.issubset(columns) and "m_pin_hash" not in columns and "phone" not in columns:
+        if {"phone_number", "client_id", "business_name", "name", "m_pin_hash"}.issubset(columns) and "phone" not in columns:
             connection.close()
             return
 
-        email_source = "email" if "email" in columns else "''"
+        phone_source = "phone_number" if "phone_number" in columns else "phone" if "phone" in columns else "NULL"
         client_id_source = "client_id" if "client_id" in columns else "''"
         business_name_source = "business_name" if "business_name" in columns else "'Business'"
-        phone_source = "phone_number" if "phone_number" in columns else "phone" if "phone" in columns else "NULL"
+        name_source = "name" if "name" in columns else "'User'"
+        m_pin_source = "m_pin_hash" if "m_pin_hash" in columns else "''"
+        email_source = "email" if "email" in columns else "NULL"
         telegram_source = "telegram_chat_id" if "telegram_chat_id" in columns else "NULL"
         prompt_source = "system_prompt" if "system_prompt" in columns else "'You are a helpful AI assistant.'"
         subscription_source = "subscription_status" if "subscription_status" in columns else "'trial'"
@@ -227,10 +238,12 @@ def _migrate_clients_schema() -> None:
         connection.execute(
             """
             CREATE TABLE clients_new (
-                email TEXT PRIMARY KEY,
+                phone_number TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
                 business_name TEXT NOT NULL,
-                phone_number TEXT,
+                m_pin_hash TEXT NOT NULL,
+                email TEXT,
                 telegram_chat_id TEXT,
                 system_prompt TEXT NOT NULL,
                 subscription_status TEXT NOT NULL DEFAULT 'trial',
@@ -245,10 +258,12 @@ def _migrate_clients_schema() -> None:
         connection.execute(
             f"""
             INSERT INTO clients_new (
-                email,
-                client_id,
-                business_name,
                 phone_number,
+                client_id,
+                name,
+                business_name,
+                m_pin_hash,
+                email,
                 telegram_chat_id,
                 system_prompt,
                 subscription_status,
@@ -259,10 +274,12 @@ def _migrate_clients_schema() -> None:
                 guardrails
             )
             SELECT
-                {email_source},
+                COALESCE(NULLIF({phone_source}, ''), 'migrated_' || client_id),
                 {client_id_source},
+                COALESCE(NULLIF({name_source}, ''), 'User'),
                 {business_name_source},
-                {phone_source},
+                COALESCE({m_pin_source}, ''),
+                {email_source},
                 {telegram_source},
                 {prompt_source},
                 {subscription_source},
@@ -286,10 +303,12 @@ def init_db() -> None:
     execute(
         """
         CREATE TABLE IF NOT EXISTS clients (
-            email TEXT PRIMARY KEY,
+            phone_number TEXT PRIMARY KEY,
             client_id TEXT NOT NULL UNIQUE,
+            name TEXT NOT NULL,
             business_name TEXT NOT NULL,
-            phone_number TEXT,
+            m_pin_hash TEXT NOT NULL,
+            email TEXT,
             telegram_chat_id TEXT,
             system_prompt TEXT NOT NULL,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
@@ -302,7 +321,10 @@ def init_db() -> None:
         """
     )
     _migrate_clients_schema()
+    _ensure_column("clients", "name")
+    _ensure_column("clients", "email")
     _ensure_column("clients", "phone_number")
+    _ensure_column("clients", "m_pin_hash")
     _ensure_column("clients", "subscription_status")
     _ensure_column("clients", "crm_webhook_url")
     _ensure_column("clients", "widget_color")
@@ -327,14 +349,19 @@ def init_db() -> None:
 
 
 def create_client(
+    phone_number: str,
     business_name: str,
-    email: str,
-    phone_number: str | None = None,
+    name: str,
+    m_pin_hash: str,
+    email: str | None = None,
     telegram_chat_id: str | None = None,
 ) -> dict[str, Any]:
+    normalized_phone_number = normalize_phone_number(phone_number)
+    if not normalized_phone_number:
+        raise ValueError("Phone number is required.")
     client_id = str(uuid.uuid4())
     normalized_business_name = _normalize_business_name(business_name)
-    normalized_email = (email or "").strip().lower()
+    normalized_name = _normalize_name(name)
     default_prompt = (
         f"You are the AI sales assistant for {normalized_business_name}. "
         "Answer clearly, stay helpful, and try to collect the visitor's name and phone number "
@@ -343,10 +370,12 @@ def create_client(
     execute(
         """
         INSERT INTO clients (
-            email,
-            client_id,
-            business_name,
             phone_number,
+            client_id,
+            name,
+            business_name,
+            m_pin_hash,
+            email,
             telegram_chat_id,
             system_prompt,
             subscription_status,
@@ -355,43 +384,40 @@ def create_client(
             tone,
             guardrails
         )
-        VALUES (?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
         """,
         (
-            normalized_email,
+            normalized_phone_number,
             client_id,
+            normalized_name,
             normalized_business_name,
-            normalize_phone_number(phone_number),
+            m_pin_hash,
+            _normalize_text(email, max_length=255),
             _normalize_text(telegram_chat_id, max_length=100),
             default_prompt,
             f"Hi, welcome to {normalized_business_name}. How can I help you today?",
             "Do not fabricate pricing, policies, or competitor claims.",
         ),
     )
-    return get_client_by_email(normalized_email)
-
-
-def get_client_by_email(email: str) -> dict[str, Any] | None:
-    return fetch_one("SELECT * FROM clients WHERE email = ?", ((email or "").strip().lower(),))
-
-
-def get_client_by_id(client_id: str) -> dict[str, Any] | None:
-    return fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
+    return get_client_by_phone_number(normalized_phone_number)
 
 
 def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None:
     normalized = normalize_phone_number(phone_number)
     if not normalized:
         return None
-    direct_match = fetch_one("SELECT * FROM clients WHERE phone_number = ?", (normalized,))
-    if direct_match:
-        return direct_match
-    normalized_digits = "".join(character for character in normalized if character.isdigit())
-    for client in fetch_all("SELECT * FROM clients WHERE phone_number IS NOT NULL AND phone_number != ''"):
-        client_digits = "".join(character for character in str(client.get("phone_number") or "") if character.isdigit())
-        if client_digits == normalized_digits:
-            return client
-    return None
+    return fetch_one("SELECT * FROM clients WHERE phone_number = ?", (normalized,))
+
+
+def get_client_by_id(client_id: str) -> dict[str, Any] | None:
+    return fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
+
+
+def get_client_by_email(email: str | None) -> dict[str, Any] | None:
+    candidate = _normalize_text(email, max_length=255)
+    if not candidate:
+        return None
+    return fetch_one("SELECT * FROM clients WHERE email = ?", (candidate,))
 
 
 def find_client_by_phone(phone: str | None) -> dict[str, Any] | None:
@@ -413,6 +439,10 @@ def update_client_profile(
     phone: str | None,
     telegram_chat_id: str | None,
 ) -> dict[str, Any] | None:
+    current_client = get_client_by_id(client_id)
+    if not current_client:
+        return None
+    normalized_phone = normalize_phone_number(phone) or current_client["phone_number"]
     execute(
         """
         UPDATE clients
@@ -421,7 +451,7 @@ def update_client_profile(
         """,
         (
             _normalize_business_name(business_name),
-            normalize_phone_number(phone),
+            normalized_phone,
             _normalize_text(telegram_chat_id, max_length=100),
             client_id,
         ),

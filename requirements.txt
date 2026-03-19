@@ -4,7 +4,8 @@ python-dotenv
 libsql-client
 python-jose[cryptography]
 email-validator
-firebase-admin
+passlib[bcrypt]
+bcrypt==4.0.1
 openai
 upstash-redis
 upstash-vector
