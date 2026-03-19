@@ -28,6 +28,7 @@ TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
 CLIENT_COLUMN_MIGRATIONS = {
+    ("clients", "phone_number"): "ALTER TABLE clients ADD COLUMN phone_number TEXT",
     ("clients", "subscription_status"): "ALTER TABLE clients ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'trial'",
     ("clients", "crm_webhook_url"): "ALTER TABLE clients ADD COLUMN crm_webhook_url TEXT",
     ("clients", "widget_color"): "ALTER TABLE clients ADD COLUMN widget_color TEXT NOT NULL DEFAULT '#007bff'",
@@ -131,28 +132,6 @@ def execute(query: str, params: Sequence[Any] = ()) -> int:
         return last_row_id
 
 
-def _ensure_column(table_name: str, column_name: str) -> None:
-    statement = CLIENT_COLUMN_MIGRATIONS.get((table_name, column_name))
-    if statement is None:
-        raise ValueError(f"Unsupported migration target: {table_name}.{column_name}")
-    with DB_LOCK:
-        connection = get_connection()
-        _sync_if_needed(connection)
-        existing_columns = _get_table_columns(connection, table_name)
-        if column_name in existing_columns:
-            connection.close()
-            return
-        try:
-            connection.execute(statement)
-            connection.commit()
-            _sync_if_needed(connection)
-        except Exception as exc:  # noqa: BLE001
-            if "duplicate column name" not in str(exc).lower():
-                raise
-        finally:
-            connection.close()
-
-
 def _safe_table_name(table_name: str) -> str:
     if table_name not in {"clients", "leads", "clients_new"}:
         raise ValueError("Unsupported table name.")
@@ -166,145 +145,21 @@ def _get_table_columns(connection: Any, table_name: str) -> set[str]:
     return {str(row[1]) for row in rows}
 
 
-def _clients_select_expression(columns: set[str], column_name: str, fallback: str) -> str:
-    return column_name if column_name in columns else fallback
-
-
-def _migrate_clients_schema() -> None:
+def _ensure_column(table_name: str, column_name: str) -> None:
+    statement = CLIENT_COLUMN_MIGRATIONS.get((table_name, column_name))
+    if statement is None:
+        raise ValueError(f"Unsupported migration target: {table_name}.{column_name}")
     with DB_LOCK:
         connection = get_connection()
         _sync_if_needed(connection)
-        columns = _get_table_columns(connection, "clients")
-        if not columns:
+        existing_columns = _get_table_columns(connection, table_name)
+        if column_name in existing_columns:
             connection.close()
             return
-        if "m_pin_hash" in columns and "password_hash" not in columns:
-            connection.close()
-            return
-
-        hash_source = "m_pin_hash" if "m_pin_hash" in columns else "password_hash" if "password_hash" in columns else "''"
-        phone_source = _clients_select_expression(columns, "phone", "NULL")
-        telegram_source = _clients_select_expression(columns, "telegram_chat_id", "NULL")
-        prompt_source = _clients_select_expression(columns, "system_prompt", "'You are a helpful AI assistant.'")
-        subscription_source = _clients_select_expression(columns, "subscription_status", "'trial'")
-        crm_source = _clients_select_expression(columns, "crm_webhook_url", "NULL")
-        widget_color_source = _clients_select_expression(columns, "widget_color", "'#007bff'")
-        welcome_source = _clients_select_expression(columns, "widget_welcome_msg", "NULL")
-        tone_source = _clients_select_expression(columns, "tone", "'professional'")
-        guardrails_source = _clients_select_expression(columns, "guardrails", "NULL")
-
-        connection.execute("PRAGMA foreign_keys=OFF")
-        connection.execute("DROP TABLE IF EXISTS clients_new")
-        connection.execute(
-            """
-            CREATE TABLE clients_new (
-                client_id TEXT PRIMARY KEY,
-                business_name TEXT NOT NULL,
-                email TEXT NOT NULL UNIQUE,
-                m_pin_hash TEXT NOT NULL,
-                phone TEXT,
-                telegram_chat_id TEXT,
-                system_prompt TEXT NOT NULL,
-                subscription_status TEXT NOT NULL DEFAULT 'trial',
-                crm_webhook_url TEXT,
-                widget_color TEXT NOT NULL DEFAULT '#007bff',
-                widget_welcome_msg TEXT,
-                tone TEXT NOT NULL DEFAULT 'professional',
-                guardrails TEXT
-            )
-            """
-        )
-        connection.execute(
-            f"""
-            INSERT INTO clients_new (
-                client_id, business_name, email, m_pin_hash, phone, telegram_chat_id,
-                system_prompt, subscription_status, crm_webhook_url, widget_color,
-                widget_welcome_msg, tone, guardrails
-            )
-            SELECT
-                client_id,
-                business_name,
-                email,
-                {hash_source},
-                {phone_source},
-                {telegram_source},
-                {prompt_source},
-                {subscription_source},
-                {crm_source},
-                {widget_color_source},
-                {welcome_source},
-                {tone_source},
-                {guardrails_source}
-            FROM clients
-            """
-        )
-        connection.execute("DROP TABLE clients")
-        connection.execute("ALTER TABLE clients_new RENAME TO clients")
-        connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute(statement)
         connection.commit()
         _sync_if_needed(connection)
         connection.close()
-
-
-def init_db() -> None:
-    execute(
-        """
-        CREATE TABLE IF NOT EXISTS clients (
-            client_id TEXT PRIMARY KEY,
-            business_name TEXT NOT NULL,
-            email TEXT NOT NULL UNIQUE,
-            m_pin_hash TEXT NOT NULL,
-            phone TEXT,
-            telegram_chat_id TEXT,
-            system_prompt TEXT NOT NULL,
-            subscription_status TEXT NOT NULL DEFAULT 'trial',
-            crm_webhook_url TEXT,
-            widget_color TEXT NOT NULL DEFAULT '#007bff',
-            widget_welcome_msg TEXT,
-            tone TEXT NOT NULL DEFAULT 'professional',
-            guardrails TEXT
-        )
-        """
-    )
-    execute(
-        """
-        CREATE TABLE IF NOT EXISTS leads (
-            id TEXT PRIMARY KEY,
-            client_id TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            user_name TEXT,
-            user_phone TEXT,
-            chat_history_dump TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            UNIQUE(client_id, session_id),
-            FOREIGN KEY (client_id) REFERENCES clients (client_id)
-        )
-        """
-    )
-    _migrate_clients_schema()
-    _ensure_column("clients", "subscription_status")
-    _ensure_column("clients", "crm_webhook_url")
-    _ensure_column("clients", "widget_color")
-    _ensure_column("clients", "widget_welcome_msg")
-    _ensure_column("clients", "tone")
-    _ensure_column("clients", "guardrails")
-
-
-def _digits_only(value: str | None) -> str:
-    return "".join(character for character in (value or "") if character.isdigit())
-
-
-def normalize_phone_number(value: str | None) -> str | None:
-    digits = _digits_only(value)
-    if not digits:
-        return None
-    if len(digits) == 10:
-        return f"+91{digits}"
-    if len(digits) == 12 and digits.startswith("91"):
-        return f"+{digits}"
-    if str(value or "").strip().startswith("+"):
-        return f"+{digits}"
-    return f"+{digits}"
 
 
 def _normalize_business_name(value: str) -> str:
@@ -330,15 +185,156 @@ def _normalize_widget_color(value: str | None) -> str:
     return "#007bff"
 
 
+def normalize_phone_number(value: str | None) -> str | None:
+    digits = "".join(character for character in (value or "") if character.isdigit())
+    if not digits:
+        return None
+    if len(digits) == 10:
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
+    return f"+{digits}"
+
+
+def _migrate_clients_schema() -> None:
+    with DB_LOCK:
+        connection = get_connection()
+        _sync_if_needed(connection)
+        columns = _get_table_columns(connection, "clients")
+        if not columns:
+            connection.close()
+            return
+
+        if {"email", "client_id", "business_name", "phone_number"}.issubset(columns) and "m_pin_hash" not in columns and "phone" not in columns:
+            connection.close()
+            return
+
+        email_source = "email" if "email" in columns else "''"
+        client_id_source = "client_id" if "client_id" in columns else "''"
+        business_name_source = "business_name" if "business_name" in columns else "'Business'"
+        phone_source = "phone_number" if "phone_number" in columns else "phone" if "phone" in columns else "NULL"
+        telegram_source = "telegram_chat_id" if "telegram_chat_id" in columns else "NULL"
+        prompt_source = "system_prompt" if "system_prompt" in columns else "'You are a helpful AI assistant.'"
+        subscription_source = "subscription_status" if "subscription_status" in columns else "'trial'"
+        crm_source = "crm_webhook_url" if "crm_webhook_url" in columns else "NULL"
+        widget_color_source = "widget_color" if "widget_color" in columns else "'#007bff'"
+        welcome_source = "widget_welcome_msg" if "widget_welcome_msg" in columns else "NULL"
+        tone_source = "tone" if "tone" in columns else "'professional'"
+        guardrails_source = "guardrails" if "guardrails" in columns else "NULL"
+
+        connection.execute("PRAGMA foreign_keys=OFF")
+        connection.execute("DROP TABLE IF EXISTS clients_new")
+        connection.execute(
+            """
+            CREATE TABLE clients_new (
+                email TEXT PRIMARY KEY,
+                client_id TEXT NOT NULL UNIQUE,
+                business_name TEXT NOT NULL,
+                phone_number TEXT,
+                telegram_chat_id TEXT,
+                system_prompt TEXT NOT NULL,
+                subscription_status TEXT NOT NULL DEFAULT 'trial',
+                crm_webhook_url TEXT,
+                widget_color TEXT NOT NULL DEFAULT '#007bff',
+                widget_welcome_msg TEXT,
+                tone TEXT NOT NULL DEFAULT 'professional',
+                guardrails TEXT
+            )
+            """
+        )
+        connection.execute(
+            f"""
+            INSERT INTO clients_new (
+                email,
+                client_id,
+                business_name,
+                phone_number,
+                telegram_chat_id,
+                system_prompt,
+                subscription_status,
+                crm_webhook_url,
+                widget_color,
+                widget_welcome_msg,
+                tone,
+                guardrails
+            )
+            SELECT
+                {email_source},
+                {client_id_source},
+                {business_name_source},
+                {phone_source},
+                {telegram_source},
+                {prompt_source},
+                {subscription_source},
+                {crm_source},
+                {widget_color_source},
+                {welcome_source},
+                {tone_source},
+                {guardrails_source}
+            FROM clients
+            """
+        )
+        connection.execute("DROP TABLE clients")
+        connection.execute("ALTER TABLE clients_new RENAME TO clients")
+        connection.execute("PRAGMA foreign_keys=ON")
+        connection.commit()
+        _sync_if_needed(connection)
+        connection.close()
+
+
+def init_db() -> None:
+    execute(
+        """
+        CREATE TABLE IF NOT EXISTS clients (
+            email TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL UNIQUE,
+            business_name TEXT NOT NULL,
+            phone_number TEXT,
+            telegram_chat_id TEXT,
+            system_prompt TEXT NOT NULL,
+            subscription_status TEXT NOT NULL DEFAULT 'trial',
+            crm_webhook_url TEXT,
+            widget_color TEXT NOT NULL DEFAULT '#007bff',
+            widget_welcome_msg TEXT,
+            tone TEXT NOT NULL DEFAULT 'professional',
+            guardrails TEXT
+        )
+        """
+    )
+    _migrate_clients_schema()
+    _ensure_column("clients", "phone_number")
+    _ensure_column("clients", "subscription_status")
+    _ensure_column("clients", "crm_webhook_url")
+    _ensure_column("clients", "widget_color")
+    _ensure_column("clients", "widget_welcome_msg")
+    _ensure_column("clients", "tone")
+    _ensure_column("clients", "guardrails")
+    execute(
+        """
+        CREATE TABLE IF NOT EXISTS leads (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            user_name TEXT,
+            user_phone TEXT,
+            chat_history_dump TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(client_id, session_id),
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+
+
 def create_client(
     business_name: str,
     email: str,
-    m_pin_hash: str,
     phone_number: str | None = None,
     telegram_chat_id: str | None = None,
 ) -> dict[str, Any]:
     client_id = str(uuid.uuid4())
     normalized_business_name = _normalize_business_name(business_name)
+    normalized_email = (email or "").strip().lower()
     default_prompt = (
         f"You are the AI sales assistant for {normalized_business_name}. "
         "Answer clearly, stay helpful, and try to collect the visitor's name and phone number "
@@ -347,16 +343,24 @@ def create_client(
     execute(
         """
         INSERT INTO clients (
-            client_id, business_name, email, m_pin_hash, phone, telegram_chat_id,
-            system_prompt, subscription_status, widget_color, widget_welcome_msg, tone, guardrails
+            email,
+            client_id,
+            business_name,
+            phone_number,
+            telegram_chat_id,
+            system_prompt,
+            subscription_status,
+            widget_color,
+            widget_welcome_msg,
+            tone,
+            guardrails
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
+        VALUES (?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
         """,
         (
+            normalized_email,
             client_id,
             normalized_business_name,
-            email.strip().lower(),
-            m_pin_hash,
             normalize_phone_number(phone_number),
             _normalize_text(telegram_chat_id, max_length=100),
             default_prompt,
@@ -364,29 +368,30 @@ def create_client(
             "Do not fabricate pricing, policies, or competitor claims.",
         ),
     )
-    return get_client_by_id(client_id)
+    return get_client_by_email(normalized_email)
 
 
 def get_client_by_email(email: str) -> dict[str, Any] | None:
-    return fetch_one("SELECT * FROM clients WHERE email = ?", (email.strip().lower(),))
+    return fetch_one("SELECT * FROM clients WHERE email = ?", ((email or "").strip().lower(),))
+
+
+def get_client_by_id(client_id: str) -> dict[str, Any] | None:
+    return fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
 
 
 def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None:
     normalized = normalize_phone_number(phone_number)
     if not normalized:
         return None
-    direct_match = fetch_one("SELECT * FROM clients WHERE phone = ?", (normalized,))
+    direct_match = fetch_one("SELECT * FROM clients WHERE phone_number = ?", (normalized,))
     if direct_match:
         return direct_match
-    normalized_digits = _digits_only(normalized)
-    for client in fetch_all("SELECT * FROM clients WHERE phone IS NOT NULL AND phone != ''"):
-        if _digits_only(client.get("phone")) == normalized_digits:
+    normalized_digits = "".join(character for character in normalized if character.isdigit())
+    for client in fetch_all("SELECT * FROM clients WHERE phone_number IS NOT NULL AND phone_number != ''"):
+        client_digits = "".join(character for character in str(client.get("phone_number") or "") if character.isdigit())
+        if client_digits == normalized_digits:
             return client
     return None
-
-
-def get_client_by_id(client_id: str) -> dict[str, Any] | None:
-    return fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
 
 
 def find_client_by_phone(phone: str | None) -> dict[str, Any] | None:
@@ -411,7 +416,7 @@ def update_client_profile(
     execute(
         """
         UPDATE clients
-        SET business_name = ?, phone = ?, telegram_chat_id = ?
+        SET business_name = ?, phone_number = ?, telegram_chat_id = ?
         WHERE client_id = ?
         """,
         (
@@ -478,14 +483,6 @@ def update_subscription_status(client_id: str, subscription_status: str) -> dict
     execute(
         "UPDATE clients SET subscription_status = ? WHERE client_id = ?",
         (sanitize_text(subscription_status, max_length=50) or "trial", client_id),
-    )
-    return get_client_by_id(client_id)
-
-
-def update_client_m_pin(client_id: str, m_pin_hash: str) -> dict[str, Any] | None:
-    execute(
-        "UPDATE clients SET m_pin_hash = ? WHERE client_id = ?",
-        (m_pin_hash, client_id),
     )
     return get_client_by_id(client_id)
 

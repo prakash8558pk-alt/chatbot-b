@@ -16,17 +16,14 @@ from pydantic import BaseModel
 
 from ai_engine import generate_ai_reply
 from auth import (
-    CheckPhonePayload,
-    LoginMPINPayload,
-    RegisterPayload,
-    ResetMPINPayload,
+    GoogleAuthResponse,
+    GoogleRegistrationPayload,
+    GoogleTokenPayload,
     TokenResponse,
-    check_phone_exists,
+    authenticate_google_user,
     decode_access_token,
     get_current_client,
-    login_client_with_m_pin,
-    register_client,
-    reset_client_m_pin,
+    register_google_client,
 )
 from chat_memory import (
     append_message,
@@ -130,11 +127,13 @@ class SessionPayload(BaseModel):
 
 
 def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
+    phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
     return {
         "client_id": client["client_id"],
         "business_name": sanitize_text(client["business_name"], max_length=200),
         "email": client["email"],
-        "phone": sanitize_text(client.get("phone"), max_length=40) or None,
+        "phone": phone_number,
+        "phone_number": phone_number,
         "telegram_chat_id": sanitize_text(client.get("telegram_chat_id"), max_length=100) or None,
         "system_prompt": sanitize_text(client.get("system_prompt"), max_length=4000),
         "subscription_status": client.get("subscription_status"),
@@ -192,24 +191,14 @@ async def health_check() -> dict[str, str]:
     return {"status": "ok"}
 
 
-@app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
-async def check_phone(payload: CheckPhonePayload) -> dict[str, bool]:
-    return check_phone_exists(payload)
+@app.post("/api/auth/google", response_model=GoogleAuthResponse, dependencies=[Depends(rate_limit_request)])
+async def google_authenticate(payload: GoogleTokenPayload) -> dict[str, Any]:
+    return authenticate_google_user(payload)
 
 
-@app.post("/api/auth/login-mpin", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
-async def login(payload: LoginMPINPayload) -> dict[str, str]:
-    return login_client_with_m_pin(payload)
-
-
-@app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
-async def register(payload: RegisterPayload) -> dict[str, str]:
-    return register_client(payload)
-
-
-@app.post("/api/auth/reset-mpin", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
-async def reset_mpin(payload: ResetMPINPayload) -> dict[str, str]:
-    return reset_client_m_pin(payload)
+@app.post("/api/auth/register-google", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def register_google(payload: GoogleRegistrationPayload) -> dict[str, str]:
+    return register_google_client(payload)
 
 
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
