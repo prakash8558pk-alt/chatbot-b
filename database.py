@@ -135,11 +135,22 @@ def _ensure_column(table_name: str, column_name: str) -> None:
     statement = CLIENT_COLUMN_MIGRATIONS.get((table_name, column_name))
     if statement is None:
         raise ValueError(f"Unsupported migration target: {table_name}.{column_name}")
-    try:
-        execute(statement)
-    except Exception as exc:  # noqa: BLE001
-        if "duplicate column name" not in str(exc).lower():
-            raise
+    with DB_LOCK:
+        connection = get_connection()
+        _sync_if_needed(connection)
+        existing_columns = _get_table_columns(connection, table_name)
+        if column_name in existing_columns:
+            connection.close()
+            return
+        try:
+            connection.execute(statement)
+            connection.commit()
+            _sync_if_needed(connection)
+        except Exception as exc:  # noqa: BLE001
+            if "duplicate column name" not in str(exc).lower():
+                raise
+        finally:
+            connection.close()
 
 
 def _safe_table_name(table_name: str) -> str:
