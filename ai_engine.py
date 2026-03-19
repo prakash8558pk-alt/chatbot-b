@@ -8,7 +8,14 @@ from typing import Any
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
-from chat_memory import append_message, get_cache_value, get_current_page, get_recent_messages, set_cache_value, set_current_page
+from chat_memory import (
+    append_message,
+    get_cache_value,
+    get_current_page,
+    get_recent_messages,
+    set_cache_value,
+    set_current_page,
+)
 from crm_integration import send_crm_lead
 from database import get_client_by_id, get_lead_by_session, save_lead
 from security import sanitize_text
@@ -42,11 +49,17 @@ LEAD_TOOL = {
 def _normalize_phone(raw_phone: str | None) -> str | None:
     if not raw_phone:
         return None
-    digits = re.sub(r"\D", "", raw_phone)
+
+    candidate = raw_phone.strip()
+    digits = re.sub(r"\D", "", candidate)
     if len(digits) < 10:
         return None
+    if candidate.startswith("+"):
+        return f"+{digits}"
     if len(digits) == 10:
-        return f"+1{digits}"
+        return f"+91{digits}"
+    if len(digits) == 12 and digits.startswith("91"):
+        return f"+{digits}"
     return f"+{digits}"
 
 
@@ -55,12 +68,18 @@ async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> s
     cached_prompt = await get_cache_value(cache_key)
     if cached_prompt:
         return cached_prompt
+
     system_prompt = client.get("system_prompt") or "You are a helpful AI assistant."
     await set_cache_value(cache_key, system_prompt, CACHE_TTL_SECONDS)
     return system_prompt
 
 
-def _build_system_prompt(system_prompt: str, client: dict[str, Any], current_page: str | None, context_chunks: list[str]) -> str:
+def _build_system_prompt(
+    system_prompt: str,
+    client: dict[str, Any],
+    current_page: str | None,
+    context_chunks: list[str],
+) -> str:
     tone = (client.get("tone") or "professional").strip().lower()
     guardrails = (client.get("guardrails") or "Do not fabricate facts, prices, policies, or competitor claims.").strip()
     context_block = "\n\n".join(context_chunks) if context_chunks else "No external knowledge found."
@@ -89,6 +108,7 @@ async def _capture_lead_if_available(
     phone = _normalize_phone(tool_payload.get("phone"))
     if not phone:
         return False
+
     sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
     sanitized_summary = sanitize_text(tool_payload.get("intent_summary"), max_length=500) or "Intent not provided."
 
@@ -140,7 +160,8 @@ async def _capture_lead_if_available(
 async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, Any] | None:
     if openai_client is None:
         return None
-    transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history)
+
+    transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history[-10:])
     completion = await openai_client.chat.completions.create(
         model="gpt-4o-mini",
         temperature=0,
@@ -160,7 +181,11 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
     message = completion.choices[0].message
     if not message.tool_calls:
         return None
-    return json.loads(message.tool_calls[0].function.arguments)
+
+    try:
+        return json.loads(message.tool_calls[0].function.arguments)
+    except json.JSONDecodeError:
+        return None
 
 
 async def generate_ai_reply(
@@ -173,6 +198,7 @@ async def generate_ai_reply(
     client = get_client_by_id(client_id)
     if not client:
         return {"reply": "This assistant is not configured yet.", "lead_captured": False}
+
     if openai_client is None:
         fallback_reply = "The AI service is not configured yet. Add OPENAI_API_KEY in the root .env file to enable live responses."
         await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
@@ -189,8 +215,11 @@ async def generate_ai_reply(
         query_knowledge(client_id, sanitized_user_message),
         _get_cached_system_prompt(client_id, client),
     )
-    messages: list[dict[str, Any]] = [{"role": "system", "content": _build_system_prompt(system_prompt, client, current_page, context_chunks)}]
-    for item in history:
+
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": _build_system_prompt(system_prompt, client, current_page, context_chunks)}
+    ]
+    for item in history[-10:]:
         messages.append({"role": item["role"], "content": item["content"]})
 
     first_completion = await openai_client.chat.completions.create(
@@ -223,9 +252,19 @@ async def generate_ai_reply(
         for tool_call in assistant_message.tool_calls:
             if tool_call.function.name != "capture_lead":
                 continue
-            tool_payload = json.loads(tool_call.function.arguments)
-            updated_history = history + ([{"role": "assistant", "content": assistant_message.content or ""}] if assistant_message.content else [])
-            lead_captured = await _capture_lead_if_available(client, session_id, current_page, updated_history, tool_payload) or lead_captured
+
+            try:
+                tool_payload = json.loads(tool_call.function.arguments)
+            except json.JSONDecodeError:
+                continue
+
+            updated_history = history[-10:] + (
+                [{"role": "assistant", "content": assistant_message.content or ""}] if assistant_message.content else []
+            )
+            lead_captured = (
+                await _capture_lead_if_available(client, session_id, current_page, updated_history, tool_payload)
+                or lead_captured
+            )
             messages.append(
                 {
                     "role": "tool",
