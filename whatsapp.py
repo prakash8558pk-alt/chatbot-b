@@ -52,7 +52,7 @@ async def receive_whatsapp_webhook(request: Request) -> dict:
             metadata = value.get("metadata", {})
             phone_number_id = metadata.get("phone_number_id")
             display_phone_number = metadata.get("display_phone_number")
-            client = find_client_by_phone(display_phone_number)
+            client = await find_client_by_phone(display_phone_number)
             if not client:
                 continue
 

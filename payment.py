@@ -1,4 +1,5 @@
 import os
+import asyncio
 from pathlib import Path
 
 import stripe
@@ -6,7 +7,8 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from auth import get_current_client
+from auth import get_current_client, invalidate_client_auth_cache
+from chat_memory import delete_cache_values
 from database import update_subscription_status
 from security import rate_limit_request
 
@@ -15,6 +17,10 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 
 router = APIRouter()
+CACHE_KEYS_TEMPLATE = [
+    "client:{client_id}:me",
+    "client:{client_id}:dashboard-overview",
+]
 
 
 class CheckoutPayload(BaseModel):
@@ -54,7 +60,7 @@ async def create_checkout_session(payload: CheckoutPayload, request: Request, cu
     if current_client.get("email"):
         session_kwargs["customer_email"] = current_client["email"]
 
-    session = stripe.checkout.Session.create(**session_kwargs)
+    session = await asyncio.to_thread(stripe.checkout.Session.create, **session_kwargs)
     return {"url": session.url, "id": session.id}
 
 
@@ -80,9 +86,14 @@ async def stripe_webhook(request: Request) -> dict:
         or event_object.get("subscription_details", {}).get("metadata", {}).get("client_id")
     )
     if client_id:
+        cache_keys = [key.format(client_id=client_id) for key in CACHE_KEYS_TEMPLATE]
         if event_type in {"checkout.session.completed", "customer.subscription.created", "customer.subscription.updated"}:
             status_value = event_object.get("status") or "active"
-            update_subscription_status(client_id, status_value)
+            updated_client = await update_subscription_status(client_id, status_value)
+            await delete_cache_values(cache_keys)
+            await invalidate_client_auth_cache(client_id, updated_client.get("phone_number") if updated_client else None)
         elif event_type in {"customer.subscription.deleted", "customer.subscription.paused"}:
-            update_subscription_status(client_id, "canceled")
+            updated_client = await update_subscription_status(client_id, "canceled")
+            await delete_cache_values(cache_keys)
+            await invalidate_client_auth_cache(client_id, updated_client.get("phone_number") if updated_client else None)
     return {"received": True}

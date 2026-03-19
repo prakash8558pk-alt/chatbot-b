@@ -10,6 +10,7 @@ from openai import AsyncOpenAI
 
 from chat_memory import (
     append_message,
+    delete_cache_values,
     get_cache_value,
     get_current_page,
     get_recent_messages,
@@ -26,6 +27,7 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 CACHE_TTL_SECONDS = 60 * 60 * 24
+READ_CACHE_TTL_SECONDS = 180
 
 LEAD_TOOL = {
     "type": "function",
@@ -44,6 +46,15 @@ LEAD_TOOL = {
         },
     },
 }
+
+
+def _client_cache_keys(client_id: str) -> list[str]:
+    return [
+        f"client:{client_id}:me",
+        f"client:{client_id}:leads",
+        f"client:{client_id}:analytics",
+        f"client:{client_id}:dashboard-overview",
+    ]
 
 
 def _normalize_phone(raw_phone: str | None) -> str | None:
@@ -112,8 +123,8 @@ async def _capture_lead_if_available(
     sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
     sanitized_summary = sanitize_text(tool_payload.get("intent_summary"), max_length=500) or "Intent not provided."
 
-    previous_lead = get_lead_by_session(client["client_id"], session_id)
-    saved_lead = save_lead(
+    previous_lead = await get_lead_by_session(client["client_id"], session_id)
+    saved_lead = await save_lead(
         client_id=client["client_id"],
         session_id=session_id,
         user_name=sanitized_name,
@@ -126,6 +137,8 @@ async def _capture_lead_if_available(
     is_new_phone = not previous_lead or previous_lead.get("user_phone") != saved_lead.get("user_phone")
     if not is_new_phone:
         return False
+
+    await delete_cache_values(_client_cache_keys(client["client_id"]))
 
     await send_telegram_message(
         "\n".join(
@@ -195,7 +208,7 @@ async def generate_ai_reply(
     page_url: str | None = None,
 ) -> dict[str, Any]:
     sanitized_user_message = sanitize_text(user_message)
-    client = get_client_by_id(client_id)
+    client = await get_client_by_id(client_id)
     if not client:
         return {"reply": "This assistant is not configured yet.", "lead_captured": False}
 

@@ -156,16 +156,36 @@ async def get_cache_value(key: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+async def get_json_cache(key: str) -> Any | None:
+    value = await get_cache_value(key)
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return None
+
+
 async def set_cache_value(key: str, value: str, ttl_seconds: int) -> None:
     if redis is None:
         return
     await redis.setex(key, ttl_seconds, value)
 
 
+async def set_json_cache(key: str, value: Any, ttl_seconds: int) -> None:
+    await set_cache_value(key, json.dumps(value, ensure_ascii=True, default=str), ttl_seconds)
+
+
 async def delete_cache_value(key: str) -> None:
     if redis is None:
         return
     await redis.delete(key)
+
+
+async def delete_cache_values(keys: list[str]) -> None:
+    if redis is None or not keys:
+        return
+    await redis.delete(*keys)
 
 
 async def close_redis_connection() -> None:
