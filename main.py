@@ -472,6 +472,7 @@ async def get_widget_config(client_id: str) -> dict:
             raise HTTPException(status_code=404, detail="Client not found.")
         safe_business_name = sanitize_text(client["business_name"], max_length=200) or "Business"
         return {
+            "primary_color": _safe_widget_color(client.get("widget_color")),
             "widget_color": _safe_widget_color(client.get("widget_color")),
             "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or f"Hi, welcome to {safe_business_name}. How can I help you today?",
             "business_name": safe_business_name,
@@ -666,6 +667,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     "pageUrl": payload.get("pageUrl"),
                 },
             )
+            await _send_session_snapshot(client_id)
 
             if await get_human_mode(session_id):
                 await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
