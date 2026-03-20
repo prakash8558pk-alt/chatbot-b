@@ -642,9 +642,10 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
 @app.websocket("/ws/chat/{client_id}/{session_id}")
 async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
     await websocket.accept()
+    client_ip = websocket.client.host if websocket.client else "unknown"
     VISITOR_CONNECTIONS[session_id] = websocket
     VISITOR_CLIENTS[session_id] = client_id
-    await register_active_session(client_id, session_id, "widget")
+    await register_active_session(client_id, session_id, "widget", client_ip=client_ip)
     await delete_cache_values([_cache_key_client_dashboard(client_id)])
     await _send_session_snapshot(client_id)
     await append_message(session_id, "system", "Connected to AI agent.", {"channel": "system"})
@@ -678,6 +679,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     "sessionId": session_id,
                     "content": user_message,
                     "pageUrl": payload.get("pageUrl"),
+                    "clientIp": client_ip,
                 },
             )
             await _send_session_snapshot(client_id)

@@ -94,7 +94,12 @@ async def get_current_page(session_id: str) -> str | None:
     return page_url if isinstance(page_url, str) else None
 
 
-async def register_active_session(client_id: str, session_id: str, channel: str = "widget") -> None:
+async def register_active_session(
+    client_id: str,
+    session_id: str,
+    channel: str = "widget",
+    client_ip: str | None = None,
+) -> None:
     if redis is None:
         return
     await redis.sadd(_sessions_key(client_id), session_id)
@@ -104,6 +109,7 @@ async def register_active_session(client_id: str, session_id: str, channel: str 
             "client_id": client_id,
             "session_id": session_id,
             "channel": channel,
+            "client_ip": client_ip or "unknown",
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
     )
