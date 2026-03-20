@@ -5,6 +5,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from collections import defaultdict
+from pathlib import Path
 from typing import Any
 
 import cloudinary
