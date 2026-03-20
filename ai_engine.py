@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_TTL_SECONDS = 180
+KNOWLEDGE_TIMEOUT_SECONDS = 8
+AI_TIMEOUT_SECONDS = 20
 
 LEAD_TOOL = {
     "type": "function",
@@ -172,13 +175,19 @@ async def _capture_lead_if_available(
     return True
 
 
+async def _create_chat_completion(**kwargs):
+    if openai_client is None:
+        raise RuntimeError("OpenAI client is not configured.")
+    return await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
+
+
 async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, Any] | None:
     if openai_client is None:
         return None
 
     transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history[-10:])
     try:
-        completion = await openai_client.chat.completions.create(
+        completion = await _create_chat_completion(
             model="gpt-4o-mini",
             temperature=0,
             messages=[
@@ -194,9 +203,13 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
             tools=[LEAD_TOOL],
             tool_choice={"type": "function", "function": {"name": "capture_lead"}},
         )
+    except asyncio.TimeoutError:
+        logger.warning("Lead extraction tool call timed out.")
+        return None
     except Exception:  # noqa: BLE001
         logger.exception("Lead extraction tool call failed.")
         return None
+
     message = completion.choices[0].message
     if not message.tool_calls:
         return None
@@ -209,7 +222,10 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
 
 async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
     try:
-        return await query_knowledge(client_id, user_message)
+        return await asyncio.wait_for(query_knowledge(client_id, user_message), timeout=KNOWLEDGE_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Knowledge query timed out for client %s.", client_id)
+        return []
     except Exception:  # noqa: BLE001
         logger.exception("Knowledge query failed for client %s.", client_id)
         return []
@@ -227,7 +243,7 @@ async def generate_ai_reply(
         return {"reply": "This assistant is not configured yet.", "lead_captured": False}
 
     if openai_client is None:
-        fallback_reply = "The AI service is not configured yet. Add OPENAI_API_KEY in the root .env file to enable live responses."
+        fallback_reply = "The AI service is not configured yet. Please add OPENAI_API_KEY to enable live responses."
         await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
         await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
         return {"reply": fallback_reply, "lead_captured": False}
@@ -255,15 +271,20 @@ async def generate_ai_reply(
         messages.append({"role": item["role"], "content": item["content"]})
 
     try:
-        first_completion = await openai_client.chat.completions.create(
+        first_completion = await _create_chat_completion(
             model="gpt-4o-mini",
             messages=messages,
             tools=[LEAD_TOOL],
             temperature=0.4,
         )
+    except asyncio.TimeoutError:
+        logger.warning("Primary AI completion timed out for client %s session %s.", client_id, session_id)
+        fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
+        await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
+        return {"reply": fallback_reply, "lead_captured": False}
     except Exception:  # noqa: BLE001
         logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
-        fallback_reply = "I’m having trouble responding right now. Please try again in a moment."
+        fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
         return {"reply": fallback_reply, "lead_captured": False}
 
@@ -313,12 +334,15 @@ async def generate_ai_reply(
             )
 
         try:
-            final_completion = await openai_client.chat.completions.create(
+            final_completion = await _create_chat_completion(
                 model="gpt-4o-mini",
                 messages=messages,
                 temperature=0.4,
             )
             reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
+        except asyncio.TimeoutError:
+            logger.warning("Final AI completion timed out for client %s session %s.", client_id, session_id)
+            reply = (assistant_message.content or "").strip()
         except Exception:  # noqa: BLE001
             logger.exception("Final AI completion failed for client %s session %s.", client_id, session_id)
             reply = (assistant_message.content or "").strip()
@@ -326,7 +350,7 @@ async def generate_ai_reply(
         reply = (assistant_message.content or "").strip()
 
     if not reply:
-        reply = "I’m here and listening, but I couldn’t generate a full answer just now. Please send that once more."
+        reply = "I'm here and listening, but I couldn't generate a full answer just now. Please send that once more."
 
     await append_message(session_id, "assistant", reply)
     updated_history = await get_recent_messages(session_id)
