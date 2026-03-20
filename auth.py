@@ -1,10 +1,8 @@
 import os
 import re
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Annotated, Any
 
-from dotenv import load_dotenv
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -13,8 +11,9 @@ from pydantic import BaseModel
 
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import create_client, get_client_by_id, get_client_by_phone_number, normalize_phone_number
+from env_loader import load_backend_env
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production")
 JWT_ALGORITHM = "HS256"

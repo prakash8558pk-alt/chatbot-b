@@ -1,16 +1,15 @@
 import os
-from pathlib import Path
 
 import httpx
-from dotenv import load_dotenv
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import PlainTextResponse
 
 from ai_engine import generate_ai_reply
 from database import find_client_by_phone
+from env_loader import load_backend_env
 from security import rate_limit_session
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 router = APIRouter()
 

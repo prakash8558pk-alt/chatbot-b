@@ -1,11 +1,10 @@
 import json
+import logging
 import os
 import re
 from asyncio import gather
-from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 from chat_memory import (
@@ -19,11 +18,14 @@ from chat_memory import (
 )
 from crm_integration import send_crm_lead
 from database import get_client_by_id, get_lead_by_session, save_lead
+from env_loader import load_backend_env
 from security import sanitize_text
 from telegram import send_telegram_message
 from vector_store import query_knowledge
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
+
+logger = logging.getLogger(__name__)
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 CACHE_TTL_SECONDS = 60 * 60 * 24
@@ -175,22 +177,26 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
         return None
 
     transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history[-10:])
-    completion = await openai_client.chat.completions.create(
-        model="gpt-4o-mini",
-        temperature=0,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "Inspect the conversation transcript and call capture_lead with the best available lead data. "
-                    "If there is no reliable phone number, set phone to null."
-                ),
-            },
-            {"role": "user", "content": transcript},
-        ],
-        tools=[LEAD_TOOL],
-        tool_choice={"type": "function", "function": {"name": "capture_lead"}},
-    )
+    try:
+        completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "Inspect the conversation transcript and call capture_lead with the best available lead data. "
+                        "If there is no reliable phone number, set phone to null."
+                    ),
+                },
+                {"role": "user", "content": transcript},
+            ],
+            tools=[LEAD_TOOL],
+            tool_choice={"type": "function", "function": {"name": "capture_lead"}},
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Lead extraction tool call failed.")
+        return None
     message = completion.choices[0].message
     if not message.tool_calls:
         return None
@@ -199,6 +205,14 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
         return json.loads(message.tool_calls[0].function.arguments)
     except json.JSONDecodeError:
         return None
+
+
+async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
+    try:
+        return await query_knowledge(client_id, user_message)
+    except Exception:  # noqa: BLE001
+        logger.exception("Knowledge query failed for client %s.", client_id)
+        return []
 
 
 async def generate_ai_reply(
@@ -223,11 +237,16 @@ async def generate_ai_reply(
     current_page = page_url or await get_current_page(session_id)
 
     await append_message(session_id, "user", sanitized_user_message, {"page_url": current_page})
-    history, context_chunks, system_prompt = await gather(
+    history_result, context_result, prompt_result = await gather(
         get_recent_messages(session_id),
-        query_knowledge(client_id, sanitized_user_message),
+        _safe_query_knowledge(client_id, sanitized_user_message),
         _get_cached_system_prompt(client_id, client),
+        return_exceptions=True,
     )
+
+    history = history_result if isinstance(history_result, list) else []
+    context_chunks = context_result if isinstance(context_result, list) else []
+    system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": _build_system_prompt(system_prompt, client, current_page, context_chunks)}
@@ -235,12 +254,19 @@ async def generate_ai_reply(
     for item in history[-10:]:
         messages.append({"role": item["role"], "content": item["content"]})
 
-    first_completion = await openai_client.chat.completions.create(
-        model="gpt-4o-mini",
-        messages=messages,
-        tools=[LEAD_TOOL],
-        temperature=0.4,
-    )
+    try:
+        first_completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=messages,
+            tools=[LEAD_TOOL],
+            temperature=0.4,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
+        fallback_reply = "I’m having trouble responding right now. Please try again in a moment."
+        await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
+        return {"reply": fallback_reply, "lead_captured": False}
+
     assistant_message = first_completion.choices[0].message
     lead_captured = False
 
@@ -286,14 +312,21 @@ async def generate_ai_reply(
                 }
             )
 
-        final_completion = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            messages=messages,
-            temperature=0.4,
-        )
-        reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
+        try:
+            final_completion = await openai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                messages=messages,
+                temperature=0.4,
+            )
+            reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
+        except Exception:  # noqa: BLE001
+            logger.exception("Final AI completion failed for client %s session %s.", client_id, session_id)
+            reply = (assistant_message.content or "").strip()
     else:
         reply = (assistant_message.content or "").strip()
+
+    if not reply:
+        reply = "I’m here and listening, but I couldn’t generate a full answer just now. Please send that once more."
 
     await append_message(session_id, "assistant", reply)
     updated_history = await get_recent_messages(session_id)

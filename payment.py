@@ -1,18 +1,17 @@
 import os
 import asyncio
-from pathlib import Path
 
 import stripe
-from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from auth import get_current_client, invalidate_client_auth_cache
 from chat_memory import delete_cache_values
 from database import update_subscription_status
+from env_loader import load_backend_env
 from security import rate_limit_request
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 stripe.api_key = os.getenv("STRIPE_SECRET_KEY")
 

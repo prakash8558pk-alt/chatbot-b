@@ -1,14 +1,13 @@
 import os
-from pathlib import Path
 from typing import Any
 
-from dotenv import load_dotenv
 from openai import AsyncOpenAI
 from upstash_vector import AsyncIndex
 
 from database import create_knowledge_chunks
+from env_loader import load_backend_env
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 vector_index = None

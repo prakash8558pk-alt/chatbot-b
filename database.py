@@ -6,8 +6,7 @@ from asyncio import Lock, to_thread
 from pathlib import Path
 from typing import Any, Sequence
 
-from dotenv import load_dotenv
-
+from env_loader import load_backend_env
 from security import sanitize_text
 
 try:
@@ -15,7 +14,7 @@ try:
 except ImportError:
     libsql_client = None
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 LOCAL_DB_PATH = Path(__file__).resolve().parent / "app.db"
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")

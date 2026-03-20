@@ -1,15 +1,14 @@
 import os
-from pathlib import Path
 
 from bs4 import BeautifulSoup
 import httpx
-from dotenv import load_dotenv
 from fastapi import HTTPException
 from openai import AsyncOpenAI
 
+from env_loader import load_backend_env
 from vector_store import embed_knowledge
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 

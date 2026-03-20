@@ -1,10 +1,10 @@
 import os
-from pathlib import Path
 
 import httpx
-from dotenv import load_dotenv
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+from env_loader import load_backend_env
+
+load_backend_env()
 
 
 async def send_telegram_message(message: str, chat_id: str | None = None) -> bool:

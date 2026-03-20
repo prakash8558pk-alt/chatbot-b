@@ -2,14 +2,13 @@ import json
 import os
 import inspect
 import asyncio
+import logging
 from contextlib import asynccontextmanager
 from collections import defaultdict
-from pathlib import Path
 from typing import Any
 
 import cloudinary
 import cloudinary.uploader
-from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
@@ -66,13 +65,15 @@ from database import (
     update_persona_settings,
     update_widget_settings,
 )
+from env_loader import load_backend_env
 from payment import router as payment_router
 from scraper import scrape_website_to_knowledge
 from security import rate_limit_request, rate_limit_websocket_message, sanitize_text
 from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+load_backend_env()
+logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
@@ -689,12 +690,19 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
                 continue
 
-            result = await generate_ai_reply(
-                client_id=client_id,
-                session_id=session_id,
-                user_message=user_message,
-                page_url=payload.get("pageUrl"),
-            )
+            try:
+                result = await generate_ai_reply(
+                    client_id=client_id,
+                    session_id=session_id,
+                    user_message=user_message,
+                    page_url=payload.get("pageUrl"),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)
+                result = {
+                    "reply": "I’m having trouble responding right now. Please try again in a moment.",
+                    "lead_captured": False,
+                }
             await websocket.send_json(
                 {
                     "type": "assistant",
