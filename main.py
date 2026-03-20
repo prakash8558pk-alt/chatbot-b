@@ -77,6 +77,16 @@ CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
+ALLOWED_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:3001",
+    "http://127.0.0.1:3001",
+    "https://trainingai.in",
+    "https://www.trainingai.in",
+    "https://resultfast-frontend.vercel.app",
+    "https://result-fast-frontend.vercel.app",
+]
 
 
 def _safe_widget_color(value: str | None) -> str:
@@ -104,7 +114,8 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
