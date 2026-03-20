@@ -685,11 +685,13 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
             if await get_human_mode(session_id):
                 await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
                 if not ADMIN_CONNECTIONS.get(client_id):
-                    system_message = "A human agent will join the chat shortly."
+                    await set_human_mode(session_id, False)
+                else:
+                    system_message = "A human agent is handling this conversation."
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await websocket.send_json({"type": "system", "content": system_message})
                     await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
-                continue
+                    continue
 
             try:
                 result = await generate_ai_reply(
