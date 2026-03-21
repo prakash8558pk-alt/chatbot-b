@@ -5,6 +5,7 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -703,6 +704,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                 user_message = sanitize_text(payload.get("message"), max_length=4000)
                 if not user_message:
                     continue
+                event_timestamp = datetime.now(timezone.utc).isoformat()
 
                 try:
                     rate_limited_ok = await rate_limit_websocket_message(websocket, session_id)
@@ -722,6 +724,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                             "content": user_message,
                             "pageUrl": payload.get("pageUrl"),
                             "clientIp": client_ip,
+                            "createdAt": event_timestamp,
                         },
                     )
                     await _send_session_snapshot(client_id)
@@ -748,8 +751,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                         system_message = "A human agent is handling this conversation. Please wait for their reply."
                         try:
                             await append_message(session_id, "system", system_message, {"channel": "system"})
-                            await websocket.send_json({"type": "assistant", "content": system_message})
-                            await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                            await websocket.send_json({"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                            await _broadcast_to_admins(
+                                client_id,
+                                {"type": "system", "sessionId": session_id, "content": system_message, "createdAt": event_timestamp},
+                            )
                         except Exception:  # noqa: BLE001
                             logger.exception("Human handoff notify failed for client %s session %s.", client_id, session_id)
                         continue
@@ -773,6 +779,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                         "type": "assistant",
                         "content": result["reply"],
                         "leadCaptured": result["lead_captured"],
+                        "createdAt": datetime.now(timezone.utc).isoformat(),
                     }
                 )
                 try:
@@ -783,6 +790,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                             "sessionId": session_id,
                             "content": result["reply"],
                             "leadCaptured": result["lead_captured"],
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
                         },
                     )
                     await _send_session_snapshot(client_id)
@@ -853,27 +861,39 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
 
                 if message_type == "takeover" and session_id:
                     system_message = "An agent has joined the chat."
+                    event_timestamp = datetime.now(timezone.utc).isoformat()
                     await set_human_mode(session_id, True)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
-                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                    await _broadcast_to_admins(
+                        client_id,
+                        {"type": "system", "sessionId": session_id, "content": system_message, "createdAt": event_timestamp},
+                    )
                     await _send_session_snapshot(client_id)
 
                 elif message_type == "release" and session_id:
                     system_message = "The AI assistant has resumed the chat."
+                    event_timestamp = datetime.now(timezone.utc).isoformat()
                     await set_human_mode(session_id, False)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
-                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                    await _broadcast_to_admins(
+                        client_id,
+                        {"type": "system", "sessionId": session_id, "content": system_message, "createdAt": event_timestamp},
+                    )
                     await _send_session_snapshot(client_id)
 
                 elif message_type == "admin_message" and session_id:
                     message = sanitize_text(payload.get("message"), max_length=4000)
                     if not message:
                         continue
+                    event_timestamp = datetime.now(timezone.utc).isoformat()
                     await append_message(session_id, "assistant", message, {"channel": "human"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": message})
-                    await _broadcast_to_admins(client_id, {"type": "assistant_message", "sessionId": session_id, "content": message})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": message, "createdAt": event_timestamp})
+                    await _broadcast_to_admins(
+                        client_id,
+                        {"type": "assistant_message", "sessionId": session_id, "content": message, "createdAt": event_timestamp},
+                    )
             except Exception:  # noqa: BLE001
                 logger.exception("Admin websocket message loop failed for client %s.", client_id)
                 await _safe_send(websocket, {"type": "system", "content": "Live chat hit a temporary error. Please retry."})

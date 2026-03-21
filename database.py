@@ -34,6 +34,8 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "widget_welcome_msg"): "ALTER TABLE clients ADD COLUMN widget_welcome_msg TEXT",
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
+    ("leads", "intent_summary"): "ALTER TABLE leads ADD COLUMN intent_summary TEXT",
+    ("leads", "updated_at"): "ALTER TABLE leads ADD COLUMN updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
 }
 
 
@@ -283,13 +285,17 @@ async def init_db() -> None:
             session_id TEXT NOT NULL,
             user_name TEXT,
             user_phone TEXT,
+            intent_summary TEXT,
             chat_history_dump TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(client_id, session_id),
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
     )
+    await _ensure_column("leads", "intent_summary")
+    await _ensure_column("leads", "updated_at")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -507,7 +513,7 @@ async def update_subscription_status(client_id: str, subscription_status: str) -
 
 async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
     return await fetch_all(
-        "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(created_at) DESC",
+        "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC",
         (client_id,),
     )
 
@@ -713,17 +719,20 @@ async def save_lead(
     session_id: str,
     user_name: str | None,
     user_phone: str | None,
+    intent_summary: str | None,
     chat_history_dump: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     lead_id = str(uuid.uuid4())
     await execute(
         """
-        INSERT INTO leads (id, client_id, session_id, user_name, user_phone, chat_history_dump)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT INTO leads (id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(client_id, session_id) DO UPDATE SET
             user_name = excluded.user_name,
             user_phone = excluded.user_phone,
-            chat_history_dump = excluded.chat_history_dump
+            intent_summary = excluded.intent_summary,
+            chat_history_dump = excluded.chat_history_dump,
+            updated_at = CURRENT_TIMESTAMP
         """,
         (
             lead_id,
@@ -731,6 +740,7 @@ async def save_lead(
             session_id,
             (user_name or "").strip() or None,
             (user_phone or "").strip() or None,
+            (intent_summary or "").strip() or None,
             json.dumps(chat_history_dump, ensure_ascii=True),
         ),
     )

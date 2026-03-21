@@ -11,11 +11,15 @@ from openai import AsyncOpenAI
 from chat_memory import (
     append_message,
     delete_cache_values,
+    get_contact_memory,
     get_cache_value,
     get_current_page,
     get_recent_messages,
+    get_session_memory,
     set_cache_value,
     set_current_page,
+    update_contact_memory,
+    update_session_memory,
 )
 from crm_integration import send_crm_lead
 from database import get_client_by_id, get_lead_by_session, save_lead
@@ -95,11 +99,23 @@ def _build_system_prompt(
     client: dict[str, Any],
     current_page: str | None,
     context_chunks: list[str],
+    session_memory: dict[str, Any],
+    contact_memory: dict[str, Any],
 ) -> str:
     tone = (client.get("tone") or "professional").strip().lower()
     guardrails = (client.get("guardrails") or "Do not fabricate facts, prices, policies, or competitor claims.").strip()
     context_block = "\n\n".join(context_chunks) if context_chunks else "No external knowledge found."
     page_context = current_page or "Unknown page"
+    memory_lines: list[str] = []
+    if session_memory.get("visitor_name"):
+        memory_lines.append(f"Recent visitor name: {session_memory['visitor_name']}")
+    if session_memory.get("visitor_phone"):
+        memory_lines.append(f"Recent visitor phone: {session_memory['visitor_phone']}")
+    if session_memory.get("intent_summary"):
+        memory_lines.append(f"Recent visitor need: {session_memory['intent_summary']}")
+    if contact_memory.get("intent_summary"):
+        memory_lines.append(f"Long-term remembered need (up to 15 days): {contact_memory['intent_summary']}")
+    memory_block = "\n".join(memory_lines) if memory_lines else "No useful visitor memory saved yet."
     return (
         f"{system_prompt}\n\n"
         f"Preferred tone: {tone}.\n"
@@ -108,8 +124,12 @@ def _build_system_prompt(
         "1. Stay concise and business-focused.\n"
         "2. Use the knowledge context when it helps.\n"
         "3. If the lead shows intent, ask for or confirm their name and phone number.\n"
-        "4. Never invent unavailable business details.\n"
-        f"5. The current visitor page is: {page_context}\n\n"
+        "4. Remember only high-value details: visitor name, phone number, and what work they need help with.\n"
+        "5. Ignore unnecessary personal details that do not help the conversation.\n"
+        "6. If remembered context is relevant, continue naturally from it.\n"
+        "7. Never invent unavailable business details.\n"
+        f"8. The current visitor page is: {page_context}\n\n"
+        f"Saved visitor memory:\n{memory_block}\n\n"
         f"Knowledge context:\n{context_block}"
     )
 
@@ -122,11 +142,23 @@ async def _capture_lead_if_available(
     tool_payload: dict[str, Any],
 ) -> bool:
     phone = _normalize_phone(tool_payload.get("phone"))
-    if not phone:
-        return False
-
     sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
     sanitized_summary = sanitize_text(tool_payload.get("intent_summary"), max_length=500) or "Intent not provided."
+    await update_session_memory(
+        session_id,
+        visitor_name=sanitized_name,
+        visitor_phone=phone,
+        intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
+    )
+    if phone:
+        await update_contact_memory(
+            client["client_id"],
+            phone,
+            visitor_name=sanitized_name,
+            intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
+        )
+    if not phone:
+        return False
 
     previous_lead = await get_lead_by_session(client["client_id"], session_id)
     saved_lead = await save_lead(
@@ -134,6 +166,7 @@ async def _capture_lead_if_available(
         session_id=session_id,
         user_name=sanitized_name,
         user_phone=phone,
+        intent_summary=sanitized_summary,
         chat_history_dump=history,
     )
     if not saved_lead:
@@ -286,19 +319,27 @@ async def generate_ai_reply(
     current_page = page_url or await get_current_page(session_id)
 
     await append_message(session_id, "user", sanitized_user_message, {"page_url": current_page})
-    history_result, context_result, prompt_result = await gather(
+    session_memory_result = await get_session_memory(session_id)
+    remembered_phone = session_memory_result.get("visitor_phone") if isinstance(session_memory_result, dict) else None
+    history_result, context_result, prompt_result, contact_memory_result = await gather(
         get_recent_messages(session_id),
         _safe_query_knowledge(client_id, sanitized_user_message),
         _get_cached_system_prompt(client_id, client),
+        get_contact_memory(client_id, remembered_phone),
         return_exceptions=True,
     )
 
     history = history_result if isinstance(history_result, list) else []
     context_chunks = context_result if isinstance(context_result, list) else []
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
+    session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
+    contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
 
     messages: list[dict[str, Any]] = [
-        {"role": "system", "content": _build_system_prompt(system_prompt, client, current_page, context_chunks)}
+        {
+            "role": "system",
+            "content": _build_system_prompt(system_prompt, client, current_page, context_chunks, session_memory, contact_memory),
+        }
     ]
     for item in history[-10:]:
         messages.append({"role": item["role"], "content": item["content"]})

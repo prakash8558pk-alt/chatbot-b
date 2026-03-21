@@ -17,6 +17,8 @@ if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN")
     )
 
 MAX_MESSAGES = 10
+SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24
+CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 15
 
 
 def _messages_key(session_id: str) -> str:
@@ -33,6 +35,14 @@ def _sessions_key(client_id: str) -> str:
 
 def _human_mode_key(session_id: str) -> str:
     return f"human_mode_{session_id}"
+
+
+def _memory_key(session_id: str) -> str:
+    return f"chat:{session_id}:memory"
+
+
+def _contact_memory_key(client_id: str, phone_number: str) -> str:
+    return f"client:{client_id}:contact:{phone_number}"
 
 
 def _normalize_value(value: Any) -> Any:
@@ -68,7 +78,8 @@ async def append_message(
 ) -> None:
     if redis is None:
         return
-    payload = json.dumps({"role": role, "content": content, "metadata": metadata or {}}, ensure_ascii=True)
+    created_at = datetime.now(timezone.utc).isoformat()
+    payload = json.dumps({"role": role, "content": content, "metadata": metadata or {}, "created_at": created_at}, ensure_ascii=True)
     await redis.rpush(_messages_key(session_id), payload)
     await redis.ltrim(_messages_key(session_id), -MAX_MESSAGES, -1)
     await _hset_many(
@@ -79,6 +90,64 @@ async def append_message(
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
     )
+
+
+async def update_session_memory(
+    session_id: str,
+    *,
+    visitor_name: str | None = None,
+    visitor_phone: str | None = None,
+    intent_summary: str | None = None,
+) -> None:
+    if redis is None:
+        return
+    payload = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if visitor_name:
+        payload["visitor_name"] = visitor_name
+    if visitor_phone:
+        payload["visitor_phone"] = visitor_phone
+    if intent_summary:
+        payload["intent_summary"] = intent_summary
+    await _hset_many(_memory_key(session_id), payload)
+    await redis.expire(_memory_key(session_id), SESSION_MEMORY_TTL_SECONDS)
+
+
+async def get_session_memory(session_id: str) -> dict[str, Any]:
+    if redis is None:
+        return {}
+    metadata = await redis.hgetall(_memory_key(session_id))
+    return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+
+
+async def update_contact_memory(
+    client_id: str,
+    phone_number: str,
+    *,
+    visitor_name: str | None = None,
+    intent_summary: str | None = None,
+) -> None:
+    if redis is None or not phone_number:
+        return
+    payload = {
+        "phone_number": phone_number,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if visitor_name:
+        payload["visitor_name"] = visitor_name
+    if intent_summary:
+        payload["intent_summary"] = intent_summary
+    key = _contact_memory_key(client_id, phone_number)
+    await _hset_many(key, payload)
+    await redis.expire(key, CONTACT_MEMORY_TTL_SECONDS)
+
+
+async def get_contact_memory(client_id: str, phone_number: str | None) -> dict[str, Any]:
+    if redis is None or not phone_number:
+        return {}
+    metadata = await redis.hgetall(_contact_memory_key(client_id, phone_number))
+    return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
 
 
 async def set_current_page(session_id: str, page_url: str) -> None:
@@ -139,6 +208,9 @@ async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
             continue
         metadata = await redis.hgetall(_meta_key(session_id))
         normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+        memory = await get_session_memory(session_id)
+        if memory:
+            normalized.update(memory)
         normalized["session_id"] = session_id
         normalized["human_mode"] = await get_human_mode(session_id)
         sessions.append(normalized)
