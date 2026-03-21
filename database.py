@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import sqlite3
 import uuid
 from asyncio import Lock, to_thread
@@ -106,6 +107,24 @@ async def execute(query: str, params: Sequence[Any] = ()) -> int:
 
 async def _get_table_columns(table_name: str) -> set[str]:
     safe_table_name = _safe_table_name(table_name)
+    remote_client = await _ensure_remote_client()
+    if remote_client is not None:
+        row = await fetch_one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (safe_table_name,))
+        create_sql = str((row or {}).get("sql") or "")
+        if not create_sql:
+            return set()
+        columns: set[str] = set()
+        for line in create_sql.splitlines():
+            candidate = line.strip().rstrip(",")
+            if not candidate:
+                continue
+            upper_candidate = candidate.upper()
+            if upper_candidate.startswith(("CREATE ", "PRIMARY ", "FOREIGN ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
+                continue
+            match = re.match(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+', candidate)
+            if match:
+                columns.add(match.group(1))
+        return columns
     rows = await fetch_all(f"PRAGMA table_info({safe_table_name})")
     return {str(row.get("name")) for row in rows if row.get("name")}
 
