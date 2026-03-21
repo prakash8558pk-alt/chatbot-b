@@ -723,7 +723,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
             except Exception:  # noqa: BLE001
                 logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)
                 result = {
-                    "reply": "I’m having trouble responding right now. Please try again in a moment.",
+                    "reply": "I'm having trouble responding right now. Please try again in a moment.",
                     "lead_captured": False,
                 }
                 
