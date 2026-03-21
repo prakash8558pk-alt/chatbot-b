@@ -669,105 +669,147 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
     client_ip = websocket.client.host if websocket.client else "unknown"
     VISITOR_CONNECTIONS[session_id] = websocket
     VISITOR_CLIENTS[session_id] = client_id
-    await register_active_session(client_id, session_id, "widget", client_ip=client_ip)
-    await delete_cache_values([_cache_key_client_dashboard(client_id)])
-    await _send_session_snapshot(client_id)
-    
-    # Show welcome message in system channel
-    await append_message(session_id, "system", "Connected to AI agent.", {"channel": "system"})
+    try:
+        await register_active_session(client_id, session_id, "widget", client_ip=client_ip)
+        await delete_cache_values([_cache_key_client_dashboard(client_id)])
+        await _send_session_snapshot(client_id)
+        await append_message(session_id, "system", "Connected to AI agent.", {"channel": "system"})
+    except Exception:  # noqa: BLE001
+        logger.exception("Widget websocket setup failed for client %s session %s.", client_id, session_id)
 
     try:
         while True:
             raw_message = await websocket.receive_text()
             try:
-                payload = json.loads(raw_message)
-            except json.JSONDecodeError:
-                payload = {"type": "message", "message": raw_message}
+                try:
+                    payload = json.loads(raw_message)
+                except json.JSONDecodeError:
+                    payload = {"type": "message", "message": raw_message}
 
-            message_type = payload.get("type", "message")
-            
-            # Ping support to keep connection alive
-            if message_type == "ping":
-                await websocket.send_json({"type": "pong"})
-                continue
+                message_type = payload.get("type", "message")
 
-            if message_type == "page_view":
-                await set_current_page(session_id, payload.get("pageUrl", ""))
-                await _send_session_snapshot(client_id)
-                continue
-
-            user_message = sanitize_text(payload.get("message"), max_length=4000)
-            if not user_message:
-                continue
-            
-            # Rate limit fix: Instead of dropping silently, inform the user
-            if not await rate_limit_websocket_message(websocket, session_id):
-                await websocket.send_json({"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."})
-                continue
-
-            await _broadcast_to_admins(
-                client_id,
-                {
-                    "type": "visitor_message",
-                    "sessionId": session_id,
-                    "content": user_message,
-                    "pageUrl": payload.get("pageUrl"),
-                    "clientIp": client_ip,
-                },
-            )
-            await _send_session_snapshot(client_id)
-
-            # Human mode fix: Ensure the message is sent to the frontend
-            if await get_human_mode(session_id):
-                await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
-                if not ADMIN_CONNECTIONS.get(client_id):
-                    await set_human_mode(session_id, False)
-                else:
-                    system_message = "A human agent is handling this conversation. Please wait for their reply."
-                    await append_message(session_id, "system", system_message, {"channel": "system"})
-                    await websocket.send_json({"type": "assistant", "content": system_message})
-                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                if message_type == "ping":
+                    await websocket.send_json({"type": "pong"})
                     continue
 
-            # Ensure AI reply is awaited properly and exceptions are caught
-            try:
-                result = await generate_ai_reply(
-                    client_id=client_id,
-                    session_id=session_id,
-                    user_message=user_message,
-                    page_url=payload.get("pageUrl"),
+                if message_type == "page_view":
+                    try:
+                        await set_current_page(session_id, payload.get("pageUrl", ""))
+                        await _send_session_snapshot(client_id)
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Page view sync failed for client %s session %s.", client_id, session_id)
+                    continue
+
+                user_message = sanitize_text(payload.get("message"), max_length=4000)
+                if not user_message:
+                    continue
+
+                try:
+                    rate_limited_ok = await rate_limit_websocket_message(websocket, session_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Websocket rate-limit check failed for client %s session %s.", client_id, session_id)
+                    rate_limited_ok = True
+                if not rate_limited_ok:
+                    await websocket.send_json({"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."})
+                    continue
+
+                try:
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "visitor_message",
+                            "sessionId": session_id,
+                            "content": user_message,
+                            "pageUrl": payload.get("pageUrl"),
+                            "clientIp": client_ip,
+                        },
+                    )
+                    await _send_session_snapshot(client_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Admin mirror failed for client %s session %s.", client_id, session_id)
+
+                try:
+                    human_mode = await get_human_mode(session_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Human mode lookup failed for client %s session %s.", client_id, session_id)
+                    human_mode = False
+
+                if human_mode:
+                    try:
+                        await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Human-mode message append failed for client %s session %s.", client_id, session_id)
+                    if not ADMIN_CONNECTIONS.get(client_id):
+                        try:
+                            await set_human_mode(session_id, False)
+                        except Exception:  # noqa: BLE001
+                            logger.exception("Human mode reset failed for client %s session %s.", client_id, session_id)
+                    else:
+                        system_message = "A human agent is handling this conversation. Please wait for their reply."
+                        try:
+                            await append_message(session_id, "system", system_message, {"channel": "system"})
+                            await websocket.send_json({"type": "assistant", "content": system_message})
+                            await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                        except Exception:  # noqa: BLE001
+                            logger.exception("Human handoff notify failed for client %s session %s.", client_id, session_id)
+                        continue
+
+                try:
+                    result = await generate_ai_reply(
+                        client_id=client_id,
+                        session_id=session_id,
+                        user_message=user_message,
+                        page_url=payload.get("pageUrl"),
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)
+                    result = {
+                        "reply": "I'm having trouble responding right now. Please try again in a moment.",
+                        "lead_captured": False,
+                    }
+
+                await websocket.send_json(
+                    {
+                        "type": "assistant",
+                        "content": result["reply"],
+                        "leadCaptured": result["lead_captured"],
+                    }
                 )
+                try:
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "assistant_message",
+                            "sessionId": session_id,
+                            "content": result["reply"],
+                            "leadCaptured": result["lead_captured"],
+                        },
+                    )
+                    await _send_session_snapshot(client_id)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Assistant mirror failed for client %s session %s.", client_id, session_id)
             except Exception:  # noqa: BLE001
-                logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)
-                result = {
-                    "reply": "I'm having trouble responding right now. Please try again in a moment.",
-                    "lead_captured": False,
-                }
-                
-            await websocket.send_json(
-                {
-                    "type": "assistant",
-                    "content": result["reply"],
-                    "leadCaptured": result["lead_captured"],
-                }
-            )
-            await _broadcast_to_admins(
-                client_id,
-                {
-                    "type": "assistant_message",
-                    "sessionId": session_id,
-                    "content": result["reply"],
-                    "leadCaptured": result["lead_captured"],
-                },
-            )
-            await _send_session_snapshot(client_id)
-            
+                logger.exception("Widget websocket message loop failed for client %s session %s.", client_id, session_id)
+                await _safe_send(
+                    websocket,
+                    {
+                        "type": "assistant",
+                        "content": "I'm still connected, but something went wrong on my side. Please try again.",
+                    },
+                )
     except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001
+        logger.exception("Widget websocket disconnected unexpectedly for client %s session %s.", client_id, session_id)
+    finally:
         VISITOR_CONNECTIONS.pop(session_id, None)
         VISITOR_CLIENTS.pop(session_id, None)
-        await unregister_active_session(client_id, session_id)
-        await delete_cache_values([_cache_key_client_dashboard(client_id)])
-        await _send_session_snapshot(client_id)
+        try:
+            await unregister_active_session(client_id, session_id)
+            await delete_cache_values([_cache_key_client_dashboard(client_id)])
+            await _send_session_snapshot(client_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Widget websocket cleanup failed for client %s session %s.", client_id, session_id)
 
 
 @app.websocket("/ws/admin/{client_id}")
@@ -782,47 +824,66 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
 
     await websocket.accept()
     ADMIN_CONNECTIONS[client_id].add(websocket)
-    await _send_session_snapshot(client_id)
-    await websocket.send_json({"type": "system", "content": "Admin live chat connected."})
+    try:
+        await _send_session_snapshot(client_id)
+        await websocket.send_json({"type": "system", "content": "Admin live chat connected."})
+    except Exception:  # noqa: BLE001
+        logger.exception("Admin websocket setup failed for client %s.", client_id)
 
     try:
         while True:
             raw_message = await websocket.receive_text()
-            if not await rate_limit_websocket_message(websocket, f"admin:{client_id}"):
-                continue
             try:
-                payload = json.loads(raw_message)
-            except json.JSONDecodeError:
-                await websocket.send_json({"type": "system", "content": "Invalid admin payload."})
-                continue
-                
-            message_type = payload.get("type")
-            session_id = payload.get("sessionId")
-
-            if message_type == "takeover" and session_id:
-                await set_human_mode(session_id, True)
-                system_message = "An agent has joined the chat."
-                await append_message(session_id, "system", system_message, {"channel": "system"})
-                await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
-                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
-                await _send_session_snapshot(client_id)
-                
-            elif message_type == "release" and session_id:
-                await set_human_mode(session_id, False)
-                system_message = "The AI assistant has resumed the chat."
-                await append_message(session_id, "system", system_message, {"channel": "system"})
-                await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
-                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
-                await _send_session_snapshot(client_id)
-                
-            elif message_type == "admin_message" and session_id:
-                message = sanitize_text(payload.get("message"), max_length=4000)
-                if not message:
+                try:
+                    rate_limited_ok = await rate_limit_websocket_message(websocket, f"admin:{client_id}")
+                except Exception:  # noqa: BLE001
+                    logger.exception("Admin websocket rate-limit check failed for client %s.", client_id)
+                    rate_limited_ok = True
+                if not rate_limited_ok:
                     continue
-                await append_message(session_id, "assistant", message, {"channel": "human"})
-                await _notify_visitor(session_id, {"type": "assistant", "content": message})
-                await _broadcast_to_admins(client_id, {"type": "assistant_message", "sessionId": session_id, "content": message})
-                
+
+                try:
+                    payload = json.loads(raw_message)
+                except json.JSONDecodeError:
+                    await websocket.send_json({"type": "system", "content": "Invalid admin payload."})
+                    continue
+
+                message_type = payload.get("type")
+                session_id = payload.get("sessionId")
+
+                if message_type == "takeover" and session_id:
+                    system_message = "An agent has joined the chat."
+                    await set_human_mode(session_id, True)
+                    await append_message(session_id, "system", system_message, {"channel": "system"})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
+                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                    await _send_session_snapshot(client_id)
+
+                elif message_type == "release" and session_id:
+                    system_message = "The AI assistant has resumed the chat."
+                    await set_human_mode(session_id, False)
+                    await append_message(session_id, "system", system_message, {"channel": "system"})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
+                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                    await _send_session_snapshot(client_id)
+
+                elif message_type == "admin_message" and session_id:
+                    message = sanitize_text(payload.get("message"), max_length=4000)
+                    if not message:
+                        continue
+                    await append_message(session_id, "assistant", message, {"channel": "human"})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": message})
+                    await _broadcast_to_admins(client_id, {"type": "assistant_message", "sessionId": session_id, "content": message})
+            except Exception:  # noqa: BLE001
+                logger.exception("Admin websocket message loop failed for client %s.", client_id)
+                await _safe_send(websocket, {"type": "system", "content": "Live chat hit a temporary error. Please retry."})
     except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001
+        logger.exception("Admin websocket disconnected unexpectedly for client %s.", client_id)
+    finally:
         ADMIN_CONNECTIONS[client_id].discard(websocket)
-        await _send_session_snapshot(client_id)
+        try:
+            await _send_session_snapshot(client_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Admin websocket cleanup failed for client %s.", client_id)
