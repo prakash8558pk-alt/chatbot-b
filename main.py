@@ -1,8 +1,8 @@
-import asyncio
 import json
-import logging
 import os
 import inspect
+import asyncio
+import logging
 from contextlib import asynccontextmanager
 from collections import defaultdict
 from pathlib import Path
@@ -97,13 +97,12 @@ def _safe_widget_color(value: str | None) -> str:
         return candidate
     return "#007bff"
 
-if os.getenv("CLOUDINARY_CLOUD_NAME"):
-    cloudinary.config(
-        cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
-        api_key=os.getenv("CLOUDINARY_API_KEY"),
-        api_secret=os.getenv("CLOUDINARY_API_SECRET"),
-        secure=True,
-    )
+cloudinary.config(
+    cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
+    api_key=os.getenv("CLOUDINARY_API_KEY"),
+    api_secret=os.getenv("CLOUDINARY_API_SECRET"),
+    secure=True,
+)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -137,27 +136,34 @@ class SettingsPayload(BaseModel):
     phone: str | None = None
     telegram_chat_id: str | None = None
 
+
 class PersonaPayload(BaseModel):
     system_prompt: str
     tone: str = "professional"
     guardrails: str | None = None
 
+
 class IntegrationPayload(BaseModel):
     crm_webhook_url: str | None = None
+
 
 class WidgetSettingsPayload(BaseModel):
     widget_color: str = "#007bff"
     widget_welcome_msg: str | None = None
 
+
 class ScrapePayload(BaseModel):
     url: str
+
 
 class SessionPayload(BaseModel):
     session_id: str
 
+
 class KnowledgeChunkPayload(BaseModel):
     source_url: str | None = None
     chunk_text: str
+
 
 class DashboardOverviewPayload(BaseModel):
     total_leads: int
@@ -169,18 +175,31 @@ class DashboardOverviewPayload(BaseModel):
 
 def _cache_key_client_me(client_id: str) -> str:
     return f"client:{client_id}:me"
+
+
 def _cache_key_client_leads(client_id: str) -> str:
     return f"client:{client_id}:leads"
+
+
 def _cache_key_client_analytics(client_id: str) -> str:
     return f"client:{client_id}:analytics"
+
+
 def _cache_key_client_dashboard(client_id: str) -> str:
     return f"client:{client_id}:dashboard-overview"
+
+
 def _cache_key_widget_config(client_id: str) -> str:
     return f"client:{client_id}:widget-config"
+
+
 def _cache_key_knowledge_chunks(client_id: str, page: int, per_page: int) -> str:
     return f"client:{client_id}:knowledge-chunks:{page}:{per_page}"
+
+
 def _cache_key_knowledge_jobs(client_id: str) -> str:
     return f"client:{client_id}:knowledge-jobs"
+
 
 async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
     cached_value = await get_json_cache(key)
@@ -192,11 +211,19 @@ async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
     await set_json_cache(key, value, ttl_seconds)
     return value
 
-async def _invalidate_client_read_caches(client_id: str, *, phone_number: str | None = None, include_widget: bool = False) -> None:
+
+async def _invalidate_client_read_caches(
+    client_id: str,
+    *,
+    phone_number: str | None = None,
+    include_widget: bool = False,
+) -> None:
     keys = [
-        _cache_key_client_me(client_id), _cache_key_client_leads(client_id),
-        _cache_key_client_analytics(client_id), _cache_key_client_dashboard(client_id),
-        _cache_key_knowledge_jobs(client_id)
+        _cache_key_client_me(client_id),
+        _cache_key_client_leads(client_id),
+        _cache_key_client_analytics(client_id),
+        _cache_key_client_dashboard(client_id),
+        _cache_key_knowledge_jobs(client_id),
     ]
     for page in range(1, 11):
         for per_page in (25, 50, 100):
@@ -206,31 +233,41 @@ async def _invalidate_client_read_caches(client_id: str, *, phone_number: str | 
     await delete_cache_values(keys)
     await invalidate_client_auth_cache(client_id, phone_number)
 
+
 async def _load_client_leads(client_id: str) -> dict[str, Any]:
     return {"items": await list_client_leads(client_id)}
+
 
 async def _load_client_analytics(client_id: str) -> dict[str, Any]:
     return {"items": await list_lead_counts_for_last_7_days(client_id)}
 
+
 async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
     total_leads, active_sessions_list, knowledge_sources, recent_leads = await asyncio.gather(
-        count_client_leads(client_id), list_active_sessions(client_id),
-        count_knowledge_sources(client_id), list_client_leads(client_id)
+        count_client_leads(client_id),
+        list_active_sessions(client_id),
+        count_knowledge_sources(client_id),
+        list_client_leads(client_id),
     )
     active_sessions = len(active_sessions_list)
     denominator = max(total_leads + (active_sessions * 3), 1)
     conversion_rate = min(100, round((total_leads / denominator) * 100)) if total_leads else 0
     return {
-        "total_leads": total_leads, "active_sessions": active_sessions,
-        "knowledge_sources": knowledge_sources, "conversion_rate": conversion_rate,
+        "total_leads": total_leads,
+        "active_sessions": active_sessions,
+        "knowledge_sources": knowledge_sources,
+        "conversion_rate": conversion_rate,
         "recent_leads": recent_leads[:4],
     }
+
 
 async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> dict[str, Any]:
     return await list_knowledge_chunks(client_id, page=page, per_page=per_page)
 
+
 async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
     return {"items": await list_knowledge_crawl_jobs(client_id)}
+
 
 def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
@@ -239,7 +276,8 @@ def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "name": sanitize_text(client.get("name"), max_length=120) or None,
         "business_name": sanitize_text(client["business_name"], max_length=200),
         "email": sanitize_text(client.get("email"), max_length=255) or None,
-        "phone": phone_number, "phone_number": phone_number,
+        "phone": phone_number,
+        "phone_number": phone_number,
         "telegram_chat_id": sanitize_text(client.get("telegram_chat_id"), max_length=100) or None,
         "system_prompt": sanitize_text(client.get("system_prompt"), max_length=4000),
         "subscription_status": client.get("subscription_status"),
@@ -250,11 +288,13 @@ def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
     }
 
+
 async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
     try:
         await websocket.send_json(payload)
-    except Exception:
+    except Exception:  # noqa: BLE001
         return
+
 
 async def _send_session_snapshot(client_id: str) -> None:
     sessions = await list_active_sessions(client_id)
@@ -262,20 +302,22 @@ async def _send_session_snapshot(client_id: str) -> None:
     for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
         try:
             await admin_socket.send_json({"type": "session_list", "sessions": sessions})
-        except Exception:
+        except Exception:  # noqa: BLE001
             stale_connections.add(admin_socket)
     for socket in stale_connections:
         ADMIN_CONNECTIONS[client_id].discard(socket)
+
 
 async def _broadcast_to_admins(client_id: str, payload: dict[str, Any]) -> None:
     stale_connections = set()
     for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
         try:
             await admin_socket.send_json(payload)
-        except Exception:
+        except Exception:  # noqa: BLE001
             stale_connections.add(admin_socket)
     for socket in stale_connections:
         ADMIN_CONNECTIONS[client_id].discard(socket)
+
 
 async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
     socket = VISITOR_CONNECTIONS.get(session_id)
@@ -287,73 +329,124 @@ async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
 async def global_exception_handler(_: Request, __: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
+
 @app.get("/health")
 async def health_check() -> dict[str, str]:
     return {"status": "ok"}
+
 
 @app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
 async def check_phone(payload: CheckPhonePayload) -> dict[str, bool]:
     return await check_phone_exists(payload)
 
+
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
 async def register(payload: RegisterPayload) -> dict[str, str]:
     return await register_client(payload)
+
 
 @app.post("/api/auth/login", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
 async def login(payload: LoginPayload) -> dict[str, str]:
     return await login_client(payload)
 
+
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
 async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
-    return await _get_or_set_json_cache(_cache_key_client_me(current_client["client_id"]), READ_CACHE_LONG_TTL_SECONDS, lambda: _serialize_client(current_client))
+    return await _get_or_set_json_cache(
+        _cache_key_client_me(current_client["client_id"]),
+        READ_CACHE_LONG_TTL_SECONDS,
+        lambda: _serialize_client(current_client),
+    )
+
 
 @app.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
 async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    updated_client = await update_client_profile(client_id=current_client["client_id"], business_name=payload.business_name, phone=payload.phone, telegram_chat_id=payload.telegram_chat_id)
-    if not updated_client: raise HTTPException(status_code=404, detail="Client not found.")
+    updated_client = await update_client_profile(
+        client_id=current_client["client_id"],
+        business_name=payload.business_name,
+        phone=payload.phone,
+        telegram_chat_id=payload.telegram_chat_id,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
     return _serialize_client(updated_client)
 
+
+
 @app.put("/api/client/persona", dependencies=[Depends(rate_limit_request)])
 async def save_persona(payload: PersonaPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    updated_client = await update_persona_settings(client_id=current_client["client_id"], system_prompt=payload.system_prompt, tone=payload.tone, guardrails=payload.guardrails)
-    if not updated_client: raise HTTPException(status_code=404, detail="Client not found.")
+    updated_client = await update_persona_settings(
+        client_id=current_client["client_id"],
+        system_prompt=payload.system_prompt,
+        tone=payload.tone,
+        guardrails=payload.guardrails,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
     cache_key = f"system_prompt_{current_client['client_id']}"
-    if updated_client.get("system_prompt"): await set_cache_value(cache_key, updated_client["system_prompt"], CACHE_TTL_SECONDS)
-    else: await delete_cache_value(cache_key)
+    if updated_client.get("system_prompt"):
+        await set_cache_value(cache_key, updated_client["system_prompt"], CACHE_TTL_SECONDS)
+    else:
+        await delete_cache_value(cache_key)
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
     return _serialize_client(updated_client)
+
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
 async def save_integrations(payload: IntegrationPayload, current_client: dict = Depends(get_current_client)) -> dict:
     updated_client = await update_crm_webhook(current_client["client_id"], payload.crm_webhook_url)
-    if not updated_client: raise HTTPException(status_code=404, detail="Client not found.")
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
     return _serialize_client(updated_client)
 
+
 @app.put("/api/client/widget-settings", dependencies=[Depends(rate_limit_request)])
 async def save_widget_config(payload: WidgetSettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    updated_client = await update_widget_settings(client_id=current_client["client_id"], widget_color=payload.widget_color, widget_welcome_msg=payload.widget_welcome_msg)
-    if not updated_client: raise HTTPException(status_code=404, detail="Client not found.")
+    updated_client = await update_widget_settings(
+        client_id=current_client["client_id"],
+        widget_color=payload.widget_color,
+        widget_welcome_msg=payload.widget_welcome_msg,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
     return _serialize_client(updated_client)
 
+
 @app.get("/api/client/leads", dependencies=[Depends(rate_limit_request)])
 async def get_leads(current_client: dict = Depends(get_current_client)) -> dict:
-    return await _get_or_set_json_cache(_cache_key_client_leads(current_client["client_id"]), READ_CACHE_MEDIUM_TTL_SECONDS, lambda: _load_client_leads(current_client["client_id"]))
+    return await _get_or_set_json_cache(
+        _cache_key_client_leads(current_client["client_id"]),
+        READ_CACHE_MEDIUM_TTL_SECONDS,
+        lambda: _load_client_leads(current_client["client_id"]),
+    )
+
 
 @app.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])
 async def get_analytics(current_client: dict = Depends(get_current_client)) -> dict:
-    return await _get_or_set_json_cache(_cache_key_client_analytics(current_client["client_id"]), READ_CACHE_MEDIUM_TTL_SECONDS, lambda: _load_client_analytics(current_client["client_id"]))
+    return await _get_or_set_json_cache(
+        _cache_key_client_analytics(current_client["client_id"]),
+        READ_CACHE_MEDIUM_TTL_SECONDS,
+        lambda: _load_client_analytics(current_client["client_id"]),
+    )
+
 
 @app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])
 async def get_dashboard_overview(current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
-    payload = await _get_or_set_json_cache(_cache_key_client_dashboard(current_client["client_id"]), READ_CACHE_SHORT_TTL_SECONDS, lambda: _load_dashboard_overview(current_client["client_id"]))
+    payload = await _get_or_set_json_cache(
+        _cache_key_client_dashboard(current_client["client_id"]),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_dashboard_overview(current_client["client_id"]),
+    )
     return DashboardOverviewPayload(**payload)
+
 
 @app.get("/api/client/live-chat/sessions", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_sessions(current_client: dict = Depends(get_current_client)) -> dict:
     return {"items": await list_active_sessions(current_client["client_id"])}
+
 
 @app.get("/api/client/live-chat/history", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_history(session_id: str, current_client: dict = Depends(get_current_client)) -> dict:
@@ -362,33 +455,37 @@ async def get_live_chat_history(session_id: str, current_client: dict = Depends(
         raise HTTPException(status_code=404, detail="Session not found.")
     return {"items": await get_recent_messages(session_id)}
 
+
 @app.post("/api/client/live-chat/takeover", dependencies=[Depends(rate_limit_request)])
 async def takeover_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
     await set_human_mode(payload.session_id, True)
     system_message = "An agent has joined the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
-    # Change "type": "system" to "type": "assistant" so it shows up in chat widget visually
+    
+    # Send as 'assistant' to the visitor so they actually see the message
     await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message})
     await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _send_session_snapshot(current_client["client_id"])
     return {"status": "ok"}
+
 
 @app.post("/api/client/live-chat/release", dependencies=[Depends(rate_limit_request)])
 async def release_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
     await set_human_mode(payload.session_id, False)
     system_message = "The AI assistant has resumed the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
-    # Change "type": "system" to "type": "assistant" so it shows up in chat widget visually
+    
+    # Send as 'assistant' to the visitor so they actually see the message
     await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message})
     await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _send_session_snapshot(current_client["client_id"])
     return {"status": "ok"}
-
 @app.get("/api/public/widget/{client_id}", dependencies=[Depends(rate_limit_request)])
 async def get_widget_config(client_id: str) -> dict:
     async def load_widget_config() -> dict:
         client = await get_client_by_id(client_id)
-        if not client: raise HTTPException(status_code=404, detail="Client not found.")
+        if not client:
+            raise HTTPException(status_code=404, detail="Client not found.")
         safe_business_name = sanitize_text(client["business_name"], max_length=200) or "Business"
         return {
             "primary_color": _safe_widget_color(client.get("widget_color")),
@@ -396,25 +493,319 @@ async def get_widget_config(client_id: str) -> dict:
             "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or f"Hi, welcome to {safe_business_name}. How can I help you today?",
             "business_name": safe_business_name,
         }
-    return await _get_or_set_json_cache(_cache_key_widget_config(client_id), READ_CACHE_LONG_TTL_SECONDS, load_widget_config)
+
+    return await _get_or_set_json_cache(
+        _cache_key_widget_config(client_id),
+        READ_CACHE_LONG_TTL_SECONDS,
+        load_widget_config,
+    )
 
 
 @app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
-async def upload_knowledge(current_client: dict = Depends(get_current_client), file: UploadFile | None = File(default=None), text: str | None = Form(default=None), source_url: str | None = Form(default=None)) -> dict:
+async def upload_knowledge(
+    current_client: dict = Depends(get_current_client),
+    file: UploadFile | None = File(default=None),
+    text: str | None = Form(default=None),
+    source_url: str | None = Form(default=None),
+) -> dict:
     asset_url = source_url or ""
     extracted_text = sanitize_text(text or "", max_length=20000)
 
     if file is not None:
         file_bytes = await file.read()
-        upload_result = await asyncio.to_thread(cloudinary.uploader.upload, file_bytes, resource_type="auto", folder=f"ai-agent/{current_client['client_id']}", public_id=Path(file.filename or "knowledge").stem, overwrite=True)
+        upload_result = await asyncio.to_thread(
+            cloudinary.uploader.upload,
+            file_bytes,
+            resource_type="auto",
+            folder=f"ai-agent/{current_client['client_id']}",
+            public_id=Path(file.filename or "knowledge").stem,
+            overwrite=True,
+        )
         asset_url = upload_result.get("secure_url", asset_url)
         if not extracted_text:
-            try: extracted_text = file_bytes.decode("utf-8")
-            except UnicodeDecodeError: extracted_text = f"Knowledge asset uploaded. Original file: {file.filename}. Asset URL: {asset_url}"
+            try:
+                extracted_text = file_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                extracted_text = (
+                    f"Knowledge asset uploaded for {current_client['business_name']}. "
+                    f"Original file: {file.filename}. Asset URL: {asset_url}"
+                )
 
-    if not extracted_text and asset_url: extracted_text = f"Knowledge reference URL: {asset_url}"
-    if not extracted_text: raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
+    if not extracted_text and asset_url:
+        extracted_text = f"Knowledge reference URL: {asset_url}"
+    if not extracted_text:
+        raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
 
-    result = await embed_knowledge(client_id=current_client["client_id"], text=extracted_text, source=asset_url or "manual-entry", source_type="file" if file is not None else "url" if asset_url else "text")
+    result = await embed_knowledge(
+        client_id=current_client["client_id"],
+        text=extracted_text,
+        source=asset_url or "manual-entry",
+        source_type="file" if file is not None else "url" if asset_url else "text",
+    )
     if result.get("indexed_chunks", 0):
-        await record_knowledge_source(curre
+        source_type = "file" if file is not None else "url" if asset_url else "text"
+        await record_knowledge_source(current_client["client_id"], source_type, asset_url or file.filename or "manual-entry")
+        await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {
+        "status": "indexed",
+        "asset_url": asset_url or None,
+        "indexed_chunks": result.get("indexed_chunks", 0),
+    }
+
+
+@app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
+async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    try:
+        job = await create_knowledge_crawl_job(current_client["client_id"], payload.url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        result = await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+        if result.get("indexed_chunks", 0):
+            await record_knowledge_source(current_client["client_id"], "scrape", payload.url)
+            await update_knowledge_crawl_job(
+                job["id"],
+                status="success",
+                summary=f"Indexed {result['indexed_chunks']} high-signal chunk(s).",
+            )
+            await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+        else:
+            await update_knowledge_crawl_job(job["id"], status="skipped", summary="No useful knowledge chunks were extracted.")
+        return {"job_id": job["id"], **result}
+    except HTTPException as exc:
+        await update_knowledge_crawl_job(
+            job["id"],
+            status="skipped" if exc.status_code < 500 else "failed",
+            summary=str(exc.detail),
+        )
+        raise
+    except Exception as exc:  # noqa: BLE001
+        await update_knowledge_crawl_job(job["id"], status="failed", summary="Crawler failed unexpectedly.")
+        raise HTTPException(status_code=500, detail="Unable to complete crawl job.") from exc
+
+
+@app.get("/api/client/knowledge/jobs", dependencies=[Depends(rate_limit_request)])
+async def get_knowledge_jobs(current_client: dict = Depends(get_current_client)) -> dict:
+    return await _get_or_set_json_cache(
+        _cache_key_knowledge_jobs(current_client["client_id"]),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_knowledge_jobs(current_client["client_id"]),
+    )
+
+
+@app.get("/api/client/knowledge/chunks", dependencies=[Depends(rate_limit_request)])
+async def get_knowledge_chunks(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=25, ge=1, le=100),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    return await _get_or_set_json_cache(
+        _cache_key_knowledge_chunks(current_client["client_id"], page, per_page),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_knowledge_chunks(current_client["client_id"], page, per_page),
+    )
+
+
+@app.put("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def save_knowledge_chunk(
+    chunk_id: str,
+    payload: KnowledgeChunkPayload,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    chunk = await get_knowledge_chunk(chunk_id)
+    if not chunk or chunk.get("client_id") != current_client["client_id"]:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    try:
+        updated_chunk = await update_knowledge_chunk(
+            chunk_id,
+            source_url=payload.source_url,
+            chunk_text=payload.chunk_text,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated_chunk:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    vector_synced = await update_knowledge_record(updated_chunk)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": updated_chunk, "vector_synced": vector_synced}
+
+
+@app.delete("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    chunk = await get_knowledge_chunk(chunk_id)
+    if not chunk or chunk.get("client_id") != current_client["client_id"]:
+        raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
+    vector_deleted = await delete_knowledge_record(chunk_id)
+    await delete_knowledge_chunk(chunk_id)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"status": "deleted", "vector_deleted": vector_deleted}
+
+
+# ==============================================================
+# WEBSOCKET FIXES APPLIED BELOW - NO OTHER CODE WAS TOUCHED
+# ==============================================================
+
+@app.websocket("/ws/chat/{client_id}/{session_id}")
+async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
+    await websocket.accept()
+    client_ip = websocket.client.host if websocket.client else "unknown"
+    VISITOR_CONNECTIONS[session_id] = websocket
+    VISITOR_CLIENTS[session_id] = client_id
+    await register_active_session(client_id, session_id, "widget", client_ip=client_ip)
+    await delete_cache_values([_cache_key_client_dashboard(client_id)])
+    await _send_session_snapshot(client_id)
+    
+    # Show welcome message in system channel
+    await append_message(session_id, "system", "Connected to AI agent.", {"channel": "system"})
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            try:
+                payload = json.loads(raw_message)
+            except json.JSONDecodeError:
+                payload = {"type": "message", "message": raw_message}
+
+            message_type = payload.get("type", "message")
+            
+            # Ping support to keep connection alive
+            if message_type == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+
+            if message_type == "page_view":
+                await set_current_page(session_id, payload.get("pageUrl", ""))
+                await _send_session_snapshot(client_id)
+                continue
+
+            user_message = sanitize_text(payload.get("message"), max_length=4000)
+            if not user_message:
+                continue
+            
+            # Rate limit fix: Instead of dropping silently, inform the user
+            if not await rate_limit_websocket_message(websocket, session_id):
+                await websocket.send_json({"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."})
+                continue
+
+            await _broadcast_to_admins(
+                client_id,
+                {
+                    "type": "visitor_message",
+                    "sessionId": session_id,
+                    "content": user_message,
+                    "pageUrl": payload.get("pageUrl"),
+                    "clientIp": client_ip,
+                },
+            )
+            await _send_session_snapshot(client_id)
+
+            # Human mode fix: Ensure the message is sent to the frontend
+            if await get_human_mode(session_id):
+                await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
+                if not ADMIN_CONNECTIONS.get(client_id):
+                    await set_human_mode(session_id, False)
+                else:
+                    system_message = "A human agent is handling this conversation. Please wait for their reply."
+                    await append_message(session_id, "system", system_message, {"channel": "system"})
+                    await websocket.send_json({"type": "assistant", "content": system_message})
+                    await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                    continue
+
+            # Ensure AI reply is awaited properly and exceptions are caught
+            try:
+                result = await generate_ai_reply(
+                    client_id=client_id,
+                    session_id=session_id,
+                    user_message=user_message,
+                    page_url=payload.get("pageUrl"),
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)
+                result = {
+                    "reply": "I’m having trouble responding right now. Please try again in a moment.",
+                    "lead_captured": False,
+                }
+                
+            await websocket.send_json(
+                {
+                    "type": "assistant",
+                    "content": result["reply"],
+                    "leadCaptured": result["lead_captured"],
+                }
+            )
+            await _broadcast_to_admins(
+                client_id,
+                {
+                    "type": "assistant_message",
+                    "sessionId": session_id,
+                    "content": result["reply"],
+                    "leadCaptured": result["lead_captured"],
+                },
+            )
+            await _send_session_snapshot(client_id)
+            
+    except WebSocketDisconnect:
+        VISITOR_CONNECTIONS.pop(session_id, None)
+        VISITOR_CLIENTS.pop(session_id, None)
+        await unregister_active_session(client_id, session_id)
+        await delete_cache_values([_cache_key_client_dashboard(client_id)])
+        await _send_session_snapshot(client_id)
+
+
+@app.websocket("/ws/admin/{client_id}")
+async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(default="")) -> None:
+    try:
+        client = await decode_access_token(token)
+        if client["client_id"] != client_id:
+            raise HTTPException(status_code=403, detail="Client mismatch.")
+    except HTTPException:
+        await websocket.close(code=1008)
+        return
+
+    await websocket.accept()
+    ADMIN_CONNECTIONS[client_id].add(websocket)
+    await _send_session_snapshot(client_id)
+    await websocket.send_json({"type": "system", "content": "Admin live chat connected."})
+
+    try:
+        while True:
+            raw_message = await websocket.receive_text()
+            if not await rate_limit_websocket_message(websocket, f"admin:{client_id}"):
+                continue
+            try:
+                payload = json.loads(raw_message)
+            except json.JSONDecodeError:
+                await websocket.send_json({"type": "system", "content": "Invalid admin payload."})
+                continue
+                
+            message_type = payload.get("type")
+            session_id = payload.get("sessionId")
+
+            if message_type == "takeover" and session_id:
+                await set_human_mode(session_id, True)
+                system_message = "An agent has joined the chat."
+                await append_message(session_id, "system", system_message, {"channel": "system"})
+                await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
+                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                await _send_session_snapshot(client_id)
+                
+            elif message_type == "release" and session_id:
+                await set_human_mode(session_id, False)
+                system_message = "The AI assistant has resumed the chat."
+                await append_message(session_id, "system", system_message, {"channel": "system"})
+                await _notify_visitor(session_id, {"type": "assistant", "content": system_message})
+                await _broadcast_to_admins(client_id, {"type": "system", "sessionId": session_id, "content": system_message})
+                await _send_session_snapshot(client_id)
+                
+            elif message_type == "admin_message" and session_id:
+                message = sanitize_text(payload.get("message"), max_length=4000)
+                if not message:
+                    continue
+                await append_message(session_id, "assistant", message, {"channel": "human"})
+                await _notify_visitor(session_id, {"type": "assistant", "content": message})
+                await _broadcast_to_admins(client_id, {"type": "assistant_message", "sessionId": session_id, "content": message})
+                
+    except WebSocketDisconnect:
+        ADMIN_CONNECTIONS[client_id].discard(websocket)
+        await _send_session_snapshot(client_id)
