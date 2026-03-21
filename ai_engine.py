@@ -42,9 +42,9 @@ LEAD_TOOL = {
         "parameters": {
             "type": "object",
             "properties": {
-                "name": {"type": ["string", "null"], "description": "Visitor's full name if known."},
-                "phone": {"type": ["string", "null"], "description": "Visitor's phone number if known."},
-                "intent_summary": {"type": ["string", "null"], "description": "Short summary of what the lead wants."},
+                "name": {"type": "string", "description": "Visitor's full name if known, otherwise empty string."},
+                "phone": {"type": "string", "description": "Visitor's phone number if known, otherwise empty string."},
+                "intent_summary": {"type": "string", "description": "Short summary of what the lead wants, otherwise empty string."},
             },
             "required": ["name", "phone", "intent_summary"],
             "additionalProperties": False,
@@ -181,6 +181,39 @@ async def _create_chat_completion(**kwargs):
     return await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
 
 
+async def _fallback_chat_reply(
+    client: dict[str, Any],
+    user_message: str,
+    current_page: str | None,
+) -> str | None:
+    try:
+        completion = await _create_chat_completion(
+            model="gpt-4o-mini",
+            temperature=0.3,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        f"You are the AI assistant for {client.get('business_name') or 'the business'}. "
+                        "Reply clearly, briefly, and helpfully. Do not use tools."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": (
+                        f"Current page: {current_page or 'Unknown page'}\n"
+                        f"Visitor message: {user_message}"
+                    ),
+                },
+            ],
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Fallback AI completion failed.")
+        return None
+
+    return (completion.choices[0].message.content or "").strip() or None
+
+
 async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, Any] | None:
     if openai_client is None:
         return None
@@ -279,12 +312,16 @@ async def generate_ai_reply(
         )
     except asyncio.TimeoutError:
         logger.warning("Primary AI completion timed out for client %s session %s.", client_id, session_id)
-        fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
+        fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+        if not fallback_reply:
+            fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
         return {"reply": fallback_reply, "lead_captured": False}
     except Exception:  # noqa: BLE001
         logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
-        fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
+        fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+        if not fallback_reply:
+            fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
         return {"reply": fallback_reply, "lead_captured": False}
 
