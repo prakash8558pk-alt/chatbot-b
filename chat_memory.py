@@ -41,6 +41,13 @@ def _normalize_value(value: Any) -> Any:
     return value
 
 
+async def _hset_many(key: str, values: dict[str, Any]) -> None:
+    if redis is None:
+        return
+    for field, value in values.items():
+        await redis.hset(key, field, "" if value is None else str(value))
+
+
 async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
@@ -64,10 +71,9 @@ async def append_message(
     payload = json.dumps({"role": role, "content": content, "metadata": metadata or {}}, ensure_ascii=True)
     await redis.rpush(_messages_key(session_id), payload)
     await redis.ltrim(_messages_key(session_id), -MAX_MESSAGES, -1)
-    # FIX: Added mapping=
-    await redis.hset(
+    await _hset_many(
         _meta_key(session_id),
-        mapping={
+        {
             "last_message": content,
             "last_role": role,
             "last_seen": datetime.now(timezone.utc).isoformat(),
@@ -78,10 +84,9 @@ async def append_message(
 async def set_current_page(session_id: str, page_url: str) -> None:
     if redis is None or not page_url:
         return
-    # FIX: Added mapping=
-    await redis.hset(
+    await _hset_many(
         _meta_key(session_id),
-        mapping={
+        {
             "current_page": page_url,
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
@@ -105,10 +110,9 @@ async def register_active_session(
     if redis is None:
         return
     await redis.sadd(_sessions_key(client_id), session_id)
-    # FIX: Added mapping=
-    await redis.hset(
+    await _hset_many(
         _meta_key(session_id),
-        mapping={
+        {
             "client_id": client_id,
             "session_id": session_id,
             "channel": channel,
@@ -146,8 +150,7 @@ async def set_human_mode(session_id: str, enabled: bool) -> None:
     if redis is None:
         return
     await redis.set(_human_mode_key(session_id), "1" if enabled else "0")
-    # FIX: Added mapping=
-    await redis.hset(_meta_key(session_id), mapping={"last_seen": datetime.now(timezone.utc).isoformat()})
+    await _hset_many(_meta_key(session_id), {"last_seen": datetime.now(timezone.utc).isoformat()})
 
 
 async def get_human_mode(session_id: str) -> bool:
