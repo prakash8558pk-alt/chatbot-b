@@ -35,8 +35,6 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "widget_welcome_msg"): "ALTER TABLE clients ADD COLUMN widget_welcome_msg TEXT",
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
-    ("leads", "intent_summary"): "ALTER TABLE leads ADD COLUMN intent_summary TEXT",
-    ("leads", "updated_at"): "ALTER TABLE leads ADD COLUMN updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
 }
 
 
@@ -196,6 +194,10 @@ async def _ensure_column(table_name: str, column_name: str) -> None:
         raise
 
 
+async def _table_has_column(table_name: str, column_name: str) -> bool:
+    return column_name in await _get_table_columns(table_name)
+
+
 async def _migrate_clients_schema() -> None:
     columns = await _get_table_columns("clients")
     if not columns:
@@ -281,7 +283,7 @@ async def _migrate_clients_schema() -> None:
 
 
 async def init_db() -> None:
-    await _ensure_remote_client()
+    remote_client = await _ensure_remote_client()
     await execute(
         """
         CREATE TABLE IF NOT EXISTS clients (
@@ -302,17 +304,18 @@ async def init_db() -> None:
         )
         """
     )
-    await _migrate_clients_schema()
-    await _ensure_column("clients", "name")
-    await _ensure_column("clients", "email")
-    await _ensure_column("clients", "phone_number")
-    await _ensure_column("clients", "m_pin_hash")
-    await _ensure_column("clients", "subscription_status")
-    await _ensure_column("clients", "crm_webhook_url")
-    await _ensure_column("clients", "widget_color")
-    await _ensure_column("clients", "widget_welcome_msg")
-    await _ensure_column("clients", "tone")
-    await _ensure_column("clients", "guardrails")
+    if remote_client is None:
+        await _migrate_clients_schema()
+        await _ensure_column("clients", "name")
+        await _ensure_column("clients", "email")
+        await _ensure_column("clients", "phone_number")
+        await _ensure_column("clients", "m_pin_hash")
+        await _ensure_column("clients", "subscription_status")
+        await _ensure_column("clients", "crm_webhook_url")
+        await _ensure_column("clients", "widget_color")
+        await _ensure_column("clients", "widget_welcome_msg")
+        await _ensure_column("clients", "tone")
+        await _ensure_column("clients", "guardrails")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS leads (
@@ -330,8 +333,6 @@ async def init_db() -> None:
         )
         """
     )
-    await _ensure_column("leads", "intent_summary")
-    await _ensure_column("leads", "updated_at")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -548,8 +549,11 @@ async def update_subscription_status(client_id: str, subscription_status: str) -
 
 
 async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
+    order_clause = "ORDER BY datetime(created_at) DESC"
+    if await _table_has_column("leads", "updated_at"):
+        order_clause = "ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
     return await fetch_all(
-        "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC",
+        f"SELECT * FROM leads WHERE client_id = ? {order_clause}",
         (client_id,),
     )
 
@@ -759,27 +763,58 @@ async def save_lead(
     chat_history_dump: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     lead_id = str(uuid.uuid4())
-    await execute(
-        """
-        INSERT INTO leads (id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(client_id, session_id) DO UPDATE SET
+    has_intent_summary = await _table_has_column("leads", "intent_summary")
+    has_updated_at = await _table_has_column("leads", "updated_at")
+    if has_intent_summary:
+        update_clause = """
             user_name = excluded.user_name,
             user_phone = excluded.user_phone,
             intent_summary = excluded.intent_summary,
-            chat_history_dump = excluded.chat_history_dump,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            lead_id,
-            client_id,
-            session_id,
-            (user_name or "").strip() or None,
-            (user_phone or "").strip() or None,
-            (intent_summary or "").strip() or None,
-            json.dumps(chat_history_dump, ensure_ascii=True),
-        ),
-    )
+            chat_history_dump = excluded.chat_history_dump
+        """
+        if has_updated_at:
+            update_clause += ", updated_at = CURRENT_TIMESTAMP"
+        await execute(
+            f"""
+            INSERT INTO leads (id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_id, session_id) DO UPDATE SET
+            {update_clause}
+            """,
+            (
+                lead_id,
+                client_id,
+                session_id,
+                (user_name or "").strip() or None,
+                (user_phone or "").strip() or None,
+                (intent_summary or "").strip() or None,
+                json.dumps(chat_history_dump, ensure_ascii=True),
+            ),
+        )
+    else:
+        update_clause = """
+            user_name = excluded.user_name,
+            user_phone = excluded.user_phone,
+            chat_history_dump = excluded.chat_history_dump
+        """
+        if has_updated_at:
+            update_clause += ", updated_at = CURRENT_TIMESTAMP"
+        await execute(
+            f"""
+            INSERT INTO leads (id, client_id, session_id, user_name, user_phone, chat_history_dump)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_id, session_id) DO UPDATE SET
+            {update_clause}
+            """,
+            (
+                lead_id,
+                client_id,
+                session_id,
+                (user_name or "").strip() or None,
+                (user_phone or "").strip() or None,
+                json.dumps(chat_history_dump, ensure_ascii=True),
+            ),
+        )
     return await get_lead_by_session(client_id, session_id)
 
 
