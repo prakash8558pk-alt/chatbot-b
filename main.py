@@ -11,7 +11,7 @@ from typing import Any
 import cloudinary
 import cloudinary.uploader
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
@@ -129,6 +129,23 @@ app.include_router(whatsapp_router)
 VISITOR_CONNECTIONS: dict[str, WebSocket] = {}
 VISITOR_CLIENTS: dict[str, str] = {}
 ADMIN_CONNECTIONS: dict[str, set[WebSocket]] = defaultdict(set)
+
+
+@app.middleware("http")
+async def public_widget_cors(request: Request, call_next):
+    if request.url.path.startswith("/api/public/widget/"):
+        headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type, Authorization",
+        }
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=headers)
+        response = await call_next(request)
+        for key, value in headers.items():
+            response.headers[key] = value
+        return response
+    return await call_next(request)
 
 
 class SettingsPayload(BaseModel):
