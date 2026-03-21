@@ -42,7 +42,11 @@ LEAD_TOOL = {
     "type": "function",
     "function": {
         "name": "capture_lead",
-        "description": "Capture a lead when the visitor has shared a name or phone number, or when the lead is qualified enough to store.",
+        "description": (
+            "Capture and update visitor memory. Always try to extract three business-critical fields: "
+            "visitor name, visitor phone number, and the exact reason/work/help the visitor wants. "
+            "A lead is only complete when all three are known."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -81,6 +85,21 @@ def _normalize_phone(raw_phone: str | None) -> str | None:
     if len(digits) == 12 and digits.startswith("91"):
         return f"+{digits}"
     return f"+{digits}"
+
+
+def _has_meaningful_intent(intent_summary: str | None) -> bool:
+    if not intent_summary:
+        return False
+    normalized = sanitize_text(intent_summary, max_length=500).strip().lower()
+    if not normalized:
+        return False
+    if normalized in {"intent not provided.", "intent not provided", "unknown", "na", "n/a"}:
+        return False
+    return len(normalized) >= 8
+
+
+def _lead_is_complete(name: str | None, phone: str | None, intent_summary: str | None) -> bool:
+    return bool(name and phone and _has_meaningful_intent(intent_summary))
 
 
 async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> str:
@@ -123,12 +142,13 @@ def _build_system_prompt(
         "Follow these operating rules:\n"
         "1. Stay concise and business-focused.\n"
         "2. Use the knowledge context when it helps.\n"
-        "3. If the lead shows intent, ask for or confirm their name and phone number.\n"
+        "3. If the lead shows intent, ask for or confirm all three details: name, phone number, and the work/reason they need help with.\n"
         "4. Remember only high-value details: visitor name, phone number, and what work they need help with.\n"
-        "5. Ignore unnecessary personal details that do not help the conversation.\n"
-        "6. If remembered context is relevant, continue naturally from it.\n"
-        "7. Never invent unavailable business details.\n"
-        f"8. The current visitor page is: {page_context}\n\n"
+        "5. Do not treat a lead as complete until all three details are known.\n"
+        "6. Ignore unnecessary personal details that do not help the conversation.\n"
+        "7. If remembered context is relevant, continue naturally from it.\n"
+        "8. Never invent unavailable business details.\n"
+        f"9. The current visitor page is: {page_context}\n\n"
         f"Saved visitor memory:\n{memory_block}\n\n"
         f"Knowledge context:\n{context_block}"
     )
@@ -157,7 +177,7 @@ async def _capture_lead_if_available(
             visitor_name=sanitized_name,
             intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
         )
-    if not phone:
+    if not _lead_is_complete(sanitized_name, phone, sanitized_summary):
         return False
 
     previous_lead = await get_lead_by_session(client["client_id"], session_id)
@@ -172,8 +192,12 @@ async def _capture_lead_if_available(
     if not saved_lead:
         return False
 
-    is_new_phone = not previous_lead or previous_lead.get("user_phone") != saved_lead.get("user_phone")
-    if not is_new_phone:
+    previous_was_complete = _lead_is_complete(
+        previous_lead.get("user_name") if previous_lead else None,
+        previous_lead.get("user_phone") if previous_lead else None,
+        previous_lead.get("intent_summary") if previous_lead else None,
+    )
+    if previous_was_complete:
         return False
 
     await delete_cache_values(_client_cache_keys(client["client_id"]))
@@ -260,8 +284,9 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
                 {
                     "role": "system",
                     "content": (
-                        "Inspect the conversation transcript and call capture_lead with the best available lead data. "
-                        "If there is no reliable phone number, set phone to null."
+                        "Inspect the conversation transcript and extract the best available visitor memory. "
+                        "Prioritize these three fields: name, phone, and exact work/reason the visitor wants help with. "
+                        "If any field is missing, return an empty string for that field."
                     ),
                 },
                 {"role": "user", "content": transcript},
