@@ -78,6 +78,20 @@ def _normalize_phone(raw_phone: str | None) -> str | None:
     digits = re.sub(r"\D", "", candidate)
     if len(digits) < 10:
         return None
+    last_ten = digits[-10:]
+    if last_ten in {
+        "0000000000",
+        "1111111111",
+        "1234567890",
+        "0123456789",
+        "9876543210",
+        "9999999999",
+    }:
+        return None
+    if last_ten == "".join(str((int(last_ten[0]) + index) % 10) for index in range(10)):
+        return None
+    if last_ten == "".join(str((int(last_ten[0]) - index) % 10) for index in range(10)):
+        return None
     if candidate.startswith("+"):
         return f"+{digits}"
     if len(digits) == 10:
@@ -85,6 +99,16 @@ def _normalize_phone(raw_phone: str | None) -> str | None:
     if len(digits) == 12 and digits.startswith("91"):
         return f"+{digits}"
     return f"+{digits}"
+
+
+def _has_meaningful_name(name: str | None) -> bool:
+    if not name:
+        return False
+    normalized = sanitize_text(name, max_length=200).strip()
+    if len(normalized) < 2:
+        return False
+    letter_count = sum(1 for character in normalized if character.isalpha())
+    return letter_count >= 2
 
 
 def _has_meaningful_intent(intent_summary: str | None) -> bool:
@@ -99,7 +123,7 @@ def _has_meaningful_intent(intent_summary: str | None) -> bool:
 
 
 def _lead_is_complete(name: str | None, phone: str | None, intent_summary: str | None) -> bool:
-    return bool(name and phone and _has_meaningful_intent(intent_summary))
+    return bool(_has_meaningful_name(name) and phone and _has_meaningful_intent(intent_summary))
 
 
 async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> str:
@@ -145,10 +169,11 @@ def _build_system_prompt(
         "3. If the lead shows intent, ask for or confirm all three details: name, phone number, and the work/reason they need help with.\n"
         "4. Remember only high-value details: visitor name, phone number, and what work they need help with.\n"
         "5. Do not treat a lead as complete until all three details are known.\n"
-        "6. Ignore unnecessary personal details that do not help the conversation.\n"
-        "7. If remembered context is relevant, continue naturally from it.\n"
-        "8. Never invent unavailable business details.\n"
-        f"9. The current visitor page is: {page_context}\n\n"
+        "6. If the phone number looks fake or like a placeholder (for example 1234567890), ask the visitor for a real reachable mobile number.\n"
+        "7. Ignore unnecessary personal details that do not help the conversation.\n"
+        "8. If remembered context is relevant, continue naturally from it.\n"
+        "9. Never invent unavailable business details.\n"
+        f"10. The current visitor page is: {page_context}\n\n"
         f"Saved visitor memory:\n{memory_block}\n\n"
         f"Knowledge context:\n{context_block}"
     )
