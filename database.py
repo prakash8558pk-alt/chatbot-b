@@ -109,21 +109,32 @@ async def _get_table_columns(table_name: str) -> set[str]:
     safe_table_name = _safe_table_name(table_name)
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
+        try:
+            result = await remote_client.execute(f"SELECT * FROM {safe_table_name} LIMIT 0")
+            columns_attr = getattr(result, "columns", None)
+            if isinstance(columns_attr, list) and columns_attr:
+                return {str(column) for column in columns_attr}
+        except Exception:
+            pass
+
         row = await fetch_one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (safe_table_name,))
         create_sql = str((row or {}).get("sql") or "")
         if not create_sql:
             return set()
+
+        match = re.search(r"\((.*)\)", create_sql, flags=re.S)
+        body = match.group(1) if match else create_sql
         columns: set[str] = set()
-        for line in create_sql.splitlines():
-            candidate = line.strip().rstrip(",")
+        for part in body.split(","):
+            candidate = part.strip()
             if not candidate:
                 continue
             upper_candidate = candidate.upper()
-            if upper_candidate.startswith(("CREATE ", "PRIMARY ", "FOREIGN ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
+            if upper_candidate.startswith(("PRIMARY ", "FOREIGN ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
                 continue
-            match = re.match(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+', candidate)
-            if match:
-                columns.add(match.group(1))
+            column_match = re.match(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+', candidate)
+            if column_match:
+                columns.add(column_match.group(1))
         return columns
     rows = await fetch_all(f"PRAGMA table_info({safe_table_name})")
     return {str(row.get("name")) for row in rows if row.get("name")}
@@ -176,7 +187,13 @@ async def _ensure_column(table_name: str, column_name: str) -> None:
     existing_columns = await _get_table_columns(table_name)
     if column_name in existing_columns:
         return
-    await execute(statement)
+    try:
+        await execute(statement)
+    except Exception:
+        refreshed_columns = await _get_table_columns(table_name)
+        if column_name in refreshed_columns:
+            return
+        raise
 
 
 async def _migrate_clients_schema() -> None:
