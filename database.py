@@ -3,6 +3,8 @@ import os
 import re
 import sqlite3
 import uuid
+import asyncio
+import logging
 from asyncio import Lock, to_thread
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -18,10 +20,12 @@ except ImportError:
     libsql_client = None
 
 load_backend_env()
+logger = logging.getLogger(__name__)
 
 LOCAL_DB_PATH = Path(__file__).resolve().parent / "app.db"
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
+REMOTE_DB_TIMEOUT_SECONDS = float(os.getenv("REMOTE_DB_TIMEOUT_SECONDS", "12"))
 
 DB_INIT_LOCK = Lock()
 REMOTE_CLIENT = None
@@ -109,7 +113,7 @@ def _sqlite_execute(query: str, params: Sequence[Any] = (), fetch: str = "none")
 async def fetch_one(query: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await remote_client.execute(query, list(params))
+        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
         if not result.rows:
             return None
         return result.rows[0].asdict()
@@ -119,7 +123,7 @@ async def fetch_one(query: str, params: Sequence[Any] = ()) -> dict[str, Any] | 
 async def fetch_all(query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await remote_client.execute(query, list(params))
+        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
         return [row.asdict() for row in result.rows]
     return await to_thread(_sqlite_execute, query, params, "all")
 
@@ -127,7 +131,7 @@ async def fetch_all(query: str, params: Sequence[Any] = ()) -> list[dict[str, An
 async def execute(query: str, params: Sequence[Any] = ()) -> int:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await remote_client.execute(query, list(params))
+        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
         return int(result.last_insert_rowid or result.rows_affected or 0)
     return await to_thread(_sqlite_execute, query, params, "none")
 
@@ -137,7 +141,7 @@ async def _get_table_columns(table_name: str) -> set[str]:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
         try:
-            result = await remote_client.execute(f"SELECT * FROM {safe_table_name} LIMIT 0")
+            result = await asyncio.wait_for(remote_client.execute(f"SELECT * FROM {safe_table_name} LIMIT 0"), timeout=REMOTE_DB_TIMEOUT_SECONDS)
             columns_attr = getattr(result, "columns", None)
             if isinstance(columns_attr, list) and columns_attr:
                 return {str(column) for column in columns_attr}
@@ -1585,5 +1589,8 @@ async def close_database_resources() -> None:
     global REMOTE_CLIENT
     if REMOTE_CLIENT is None:
         return
-    await REMOTE_CLIENT.close()
+    try:
+        await asyncio.wait_for(REMOTE_CLIENT.close(), timeout=5)
+    except Exception:
+        logger.exception("Closing remote database resources failed.")
     REMOTE_CLIENT = None

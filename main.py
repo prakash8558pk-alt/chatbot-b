@@ -127,6 +127,9 @@ ALLOWED_ORIGINS = [
     "https://result-fast-frontend.vercel.app",
 ]
 SCHEDULER = AsyncIOScheduler(timezone="Asia/Kolkata")
+STARTUP_READY = asyncio.Event()
+STARTUP_ERROR: str | None = None
+STARTUP_WARMUP_TIMEOUT_SECONDS = int(os.getenv("STARTUP_WARMUP_TIMEOUT_SECONDS", "12"))
 
 
 def _safe_widget_color(value: str | None) -> str:
@@ -358,10 +361,27 @@ cloudinary.config(
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await init_db()
-    if not SCHEDULER.running:
-        SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
-        SCHEDULER.start()
+    global STARTUP_ERROR
+
+    async def _warmup() -> None:
+        global STARTUP_ERROR
+        try:
+            await init_db()
+            if not SCHEDULER.running:
+                SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
+                SCHEDULER.start()
+            STARTUP_READY.set()
+            STARTUP_ERROR = None
+            logger.info("Backend warmup completed.")
+        except Exception as exc:  # noqa: BLE001
+            STARTUP_ERROR = str(exc)
+            logger.exception("Backend warmup failed.")
+
+    warmup_task = asyncio.create_task(_warmup())
+    try:
+        await asyncio.wait_for(asyncio.shield(warmup_task), timeout=STARTUP_WARMUP_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Backend warmup is continuing in the background after %s seconds.", STARTUP_WARMUP_TIMEOUT_SECONDS)
     yield
     if SCHEDULER.running:
         SCHEDULER.shutdown(wait=False)
@@ -661,7 +681,11 @@ async def global_exception_handler(_: Request, __: Exception):
 
 @app.get("/health")
 async def health_check() -> dict[str, str]:
-    return {"status": "ok"}
+    return {
+        "status": "ok",
+        "startup_ready": "true" if STARTUP_READY.is_set() else "false",
+        "startup_error": sanitize_text(STARTUP_ERROR, max_length=300) or "",
+    }
 
 
 @app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
