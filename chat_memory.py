@@ -18,7 +18,8 @@ if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN")
 
 MAX_MESSAGES = 10
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24
-CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 15
+CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
+IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 
 
 def _messages_key(session_id: str) -> str:
@@ -43,6 +44,11 @@ def _memory_key(session_id: str) -> str:
 
 def _contact_memory_key(client_id: str, phone_number: str) -> str:
     return f"client:{client_id}:contact:{phone_number}"
+
+
+def _ip_memory_key(client_id: str, client_ip: str) -> str:
+    safe_ip = (client_ip or "unknown").replace(":", "_")
+    return f"client:{client_id}:ip:{safe_ip}"
 
 
 def _normalize_value(value: Any) -> Any:
@@ -147,6 +153,38 @@ async def get_contact_memory(client_id: str, phone_number: str | None) -> dict[s
     if redis is None or not phone_number:
         return {}
     metadata = await redis.hgetall(_contact_memory_key(client_id, phone_number))
+    return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+
+
+async def update_ip_memory(
+    client_id: str,
+    client_ip: str | None,
+    *,
+    visitor_name: str | None = None,
+    visitor_phone: str | None = None,
+    intent_summary: str | None = None,
+) -> None:
+    if redis is None or not client_ip:
+        return
+    payload = {
+        "client_ip": client_ip,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if visitor_name:
+        payload["visitor_name"] = visitor_name
+    if visitor_phone:
+        payload["visitor_phone"] = visitor_phone
+    if intent_summary:
+        payload["intent_summary"] = intent_summary
+    key = _ip_memory_key(client_id, client_ip)
+    await _hset_many(key, payload)
+    await redis.expire(key, IP_MEMORY_TTL_SECONDS)
+
+
+async def get_ip_memory(client_id: str, client_ip: str | None) -> dict[str, Any]:
+    if redis is None or not client_ip:
+        return {}
+    metadata = await redis.hgetall(_ip_memory_key(client_id, client_ip))
     return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
 
 

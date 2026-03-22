@@ -23,7 +23,7 @@ from pydantic import BaseModel
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
 
-from ai_engine import generate_ai_reply
+from ai_engine import generate_ai_reply, generate_tts_audio_bytes
 from auth import (
     CheckPhonePayload,
     LoginPayload,
@@ -686,6 +686,29 @@ async def health_check() -> dict[str, str]:
         "startup_ready": "true" if STARTUP_READY.is_set() else "false",
         "startup_error": sanitize_text(STARTUP_ERROR, max_length=300) or "",
     }
+
+
+@app.get("/generate-audio", dependencies=[Depends(rate_limit_request)])
+async def generate_audio(text: str = Query(..., min_length=1, max_length=500)) -> Response:
+    speech_text = sanitize_text(text, max_length=500).strip()
+    if not speech_text:
+        raise HTTPException(status_code=400, detail="Text is required.")
+    try:
+        audio_bytes = await generate_tts_audio_bytes(speech_text)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:  # noqa: BLE001
+        logger.exception("TTS audio generation failed.")
+        raise HTTPException(status_code=503, detail="Audio generation is unavailable right now.") from None
+
+    return Response(
+        content=audio_bytes,
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store, max-age=0",
+            "Content-Disposition": 'inline; filename="reply.mp3"',
+        },
+    )
 
 
 @app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
@@ -1364,6 +1387,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                         session_id=session_id,
                         user_message=user_message,
                         page_url=payload.get("pageUrl"),
+                        client_ip=client_ip,
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception("AI reply generation failed for client %s session %s.", client_id, session_id)

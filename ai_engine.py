@@ -14,11 +14,13 @@ from chat_memory import (
     get_contact_memory,
     get_cache_value,
     get_current_page,
+    get_ip_memory,
     get_recent_messages,
     get_session_memory,
     set_cache_value,
     set_current_page,
     update_contact_memory,
+    update_ip_memory,
     update_session_memory,
 )
 from crm_integration import send_crm_lead
@@ -42,6 +44,7 @@ CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_TTL_SECONDS = 180
 KNOWLEDGE_TIMEOUT_SECONDS = 8
 AI_TIMEOUT_SECONDS = 20
+TTS_TIMEOUT_SECONDS = 20
 
 LEAD_TOOL = {
     "type": "function",
@@ -187,6 +190,7 @@ def _build_system_prompt(
     context_chunks: list[str],
     session_memory: dict[str, Any],
     contact_memory: dict[str, Any],
+    ip_memory: dict[str, Any],
 ) -> str:
     tone = (client.get("tone") or "professional").strip().lower()
     guardrails = (client.get("guardrails") or "Do not fabricate facts, prices, policies, or competitor claims.").strip()
@@ -199,8 +203,18 @@ def _build_system_prompt(
         memory_lines.append(f"Recent visitor phone: {session_memory['visitor_phone']}")
     if session_memory.get("intent_summary"):
         memory_lines.append(f"Recent visitor need: {session_memory['intent_summary']}")
+    if contact_memory.get("visitor_name"):
+        memory_lines.append(f"Remembered visitor name from mobile history (up to 5 days): {contact_memory['visitor_name']}")
+    if contact_memory.get("phone_number"):
+        memory_lines.append(f"Remembered visitor phone from mobile history (up to 5 days): {contact_memory['phone_number']}")
     if contact_memory.get("intent_summary"):
-        memory_lines.append(f"Long-term remembered need (up to 15 days): {contact_memory['intent_summary']}")
+        memory_lines.append(f"Remembered visitor need from mobile history (up to 5 days): {contact_memory['intent_summary']}")
+    if ip_memory.get("visitor_name"):
+        memory_lines.append(f"Remembered visitor name from IP history (up to 5 days): {ip_memory['visitor_name']}")
+    if ip_memory.get("visitor_phone"):
+        memory_lines.append(f"Remembered visitor phone from IP history (up to 5 days): {ip_memory['visitor_phone']}")
+    if ip_memory.get("intent_summary"):
+        memory_lines.append(f"Remembered visitor need from IP history (up to 5 days): {ip_memory['intent_summary']}")
     memory_block = "\n".join(memory_lines) if memory_lines else "No useful visitor memory saved yet."
     return (
         f"{system_prompt}\n\n"
@@ -209,12 +223,12 @@ def _build_system_prompt(
         "Follow these operating rules:\n"
         "1. Stay concise and business-focused.\n"
         "2. Use the knowledge context when it helps.\n"
-        "3. If the lead shows intent, ask for or confirm all three details: name, phone number, and the work/reason they need help with.\n"
+        "3. If the lead shows intent, ask for or confirm only the missing details among name, phone number, and the work/reason they need help with.\n"
         "4. Remember only high-value details: visitor name, phone number, and what work they need help with.\n"
         "5. Do not treat a lead as complete until all three details are known.\n"
         "6. If the phone number looks fake or like a placeholder (for example 1234567890), ask the visitor for a real reachable mobile number.\n"
         "7. Ignore unnecessary personal details that do not help the conversation.\n"
-        "8. If remembered context is relevant, continue naturally from it.\n"
+        "8. If remembered context is relevant, continue naturally from it and do not repeatedly ask for the same name, phone number, or need.\n"
         "9. When knowledge includes image URLs, product links, article links, booking links, or payment links, format the reply cleanly using markdown links and image syntax when useful.\n"
         "10. Never invent unavailable business details.\n"
         f"11. The current visitor page is: {page_context}\n\n"
@@ -223,12 +237,21 @@ def _build_system_prompt(
     )
 
 
+def _pick_memory_value(*values: str | None) -> str | None:
+    for value in values:
+        sanitized = sanitize_text(value, max_length=500).strip() if value else ""
+        if sanitized:
+            return sanitized
+    return None
+
+
 async def _capture_lead_if_available(
     client: dict[str, Any],
     session_id: str,
     current_page: str | None,
     history: list[dict[str, Any]],
     tool_payload: dict[str, Any],
+    client_ip: str | None = None,
 ) -> bool:
     phone = _normalize_phone(tool_payload.get("phone"))
     sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
@@ -246,6 +269,13 @@ async def _capture_lead_if_available(
             visitor_name=sanitized_name,
             intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
         )
+    await update_ip_memory(
+        client["client_id"],
+        client_ip,
+        visitor_name=sanitized_name,
+        visitor_phone=phone,
+        intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
+    )
     if not _lead_is_complete(sanitized_name, phone, sanitized_summary):
         return False
 
@@ -305,6 +335,26 @@ async def _create_chat_completion(**kwargs):
     if openai_client is None:
         raise RuntimeError("OpenAI client is not configured.")
     return await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
+
+
+async def generate_tts_audio_bytes(text: str) -> bytes:
+    sanitized_text = sanitize_text(text, max_length=500).strip()
+    if not sanitized_text:
+        raise ValueError("No speech text provided.")
+    if openai_client is None:
+        raise RuntimeError("OpenAI client is not configured.")
+
+    response = await asyncio.wait_for(
+        openai_client.audio.speech.create(
+            model="gpt-4o-mini-tts",
+            voice="alloy",
+            input=sanitized_text,
+            response_format="mp3",
+            instructions="Speak in a warm, clear, natural customer-support voice.",
+        ),
+        timeout=TTS_TIMEOUT_SECONDS,
+    )
+    return bytes(response.content)
 
 
 async def _fallback_chat_reply(
@@ -495,6 +545,7 @@ async def generate_ai_reply(
     session_id: str,
     user_message: str,
     page_url: str | None = None,
+    client_ip: str | None = None,
 ) -> dict[str, Any]:
     sanitized_user_message = sanitize_text(user_message)
     client = await get_client_by_id(client_id)
@@ -513,7 +564,10 @@ async def generate_ai_reply(
 
     await append_message(session_id, "user", sanitized_user_message, {"page_url": current_page})
     session_memory_result = await get_session_memory(session_id)
-    remembered_phone = session_memory_result.get("visitor_phone") if isinstance(session_memory_result, dict) else None
+    session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
+    ip_memory_result = await get_ip_memory(client_id, client_ip)
+    ip_memory = ip_memory_result if isinstance(ip_memory_result, dict) else {}
+    remembered_phone = _normalize_phone(session_memory.get("visitor_phone")) or _normalize_phone(ip_memory.get("visitor_phone"))
     history_result, context_result, prompt_result, contact_memory_result = await gather(
         get_recent_messages(session_id),
         _safe_query_knowledge(client_id, sanitized_user_message),
@@ -525,10 +579,37 @@ async def generate_ai_reply(
     history = history_result if isinstance(history_result, list) else []
     context_chunks = context_result if isinstance(context_result, list) else []
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
-    session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
     contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
+    merged_name = _pick_memory_value(
+        session_memory.get("visitor_name"),
+        contact_memory.get("visitor_name"),
+        ip_memory.get("visitor_name"),
+    )
+    merged_phone = _normalize_phone(
+        session_memory.get("visitor_phone")
+        or contact_memory.get("phone_number")
+        or contact_memory.get("visitor_phone")
+        or ip_memory.get("visitor_phone")
+    )
+    merged_intent = _pick_memory_value(
+        session_memory.get("intent_summary"),
+        contact_memory.get("intent_summary"),
+        ip_memory.get("intent_summary"),
+    )
+    if merged_name or merged_phone or merged_intent:
+        await update_session_memory(
+            session_id,
+            visitor_name=merged_name,
+            visitor_phone=merged_phone,
+            intent_summary=merged_intent,
+        )
+    merged_memory = {
+        "visitor_name": merged_name,
+        "visitor_phone": merged_phone,
+        "intent_summary": merged_intent,
+    }
 
-    commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, session_memory)
+    commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory)
     if commerce_result is not None:
         await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
         return commerce_result
@@ -536,7 +617,7 @@ async def generate_ai_reply(
     messages: list[dict[str, Any]] = [
         {
             "role": "system",
-            "content": _build_system_prompt(system_prompt, client, current_page, context_chunks, session_memory, contact_memory),
+            "content": _build_system_prompt(system_prompt, client, current_page, context_chunks, merged_memory, contact_memory, ip_memory),
         }
     ]
     for item in history[-10:]:
@@ -598,7 +679,7 @@ async def generate_ai_reply(
                 [{"role": "assistant", "content": assistant_message.content or ""}] if assistant_message.content else []
             )
             lead_captured = (
-                await _capture_lead_if_available(client, session_id, current_page, updated_history, tool_payload)
+                await _capture_lead_if_available(client, session_id, current_page, updated_history, tool_payload, client_ip=client_ip)
                 or lead_captured
             )
             messages.append(
@@ -633,6 +714,13 @@ async def generate_ai_reply(
     if not lead_captured:
         extracted = await _extract_lead_with_tool(updated_history)
         if extracted:
-            lead_captured = await _capture_lead_if_available(client, session_id, current_page, updated_history, extracted)
+            lead_captured = await _capture_lead_if_available(
+                client,
+                session_id,
+                current_page,
+                updated_history,
+                extracted,
+                client_ip=client_ip,
+            )
 
     return {"reply": reply, "lead_captured": lead_captured}
