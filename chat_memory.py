@@ -222,7 +222,10 @@ async def set_human_mode(session_id: str, enabled: bool) -> None:
     if redis is None:
         return
     await redis.set(_human_mode_key(session_id), "1" if enabled else "0")
-    await _hset_many(_meta_key(session_id), {"last_seen": datetime.now(timezone.utc).isoformat()})
+    payload = {"last_seen": datetime.now(timezone.utc).isoformat()}
+    if enabled:
+        payload["human_mode_last_active_at"] = datetime.now(timezone.utc).isoformat()
+    await _hset_many(_meta_key(session_id), payload)
 
 
 async def get_human_mode(session_id: str) -> bool:
@@ -231,6 +234,27 @@ async def get_human_mode(session_id: str) -> bool:
     value = await redis.get(_human_mode_key(session_id))
     value = _normalize_value(value)
     return str(value or "0") == "1"
+
+
+async def mark_human_activity(session_id: str) -> None:
+    if redis is None:
+        return
+    timestamp = datetime.now(timezone.utc).isoformat()
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "last_seen": timestamp,
+            "human_mode_last_active_at": timestamp,
+        },
+    )
+
+
+async def get_human_last_active(session_id: str) -> str | None:
+    if redis is None:
+        return None
+    value = await redis.hget(_meta_key(session_id), "human_mode_last_active_at")
+    value = _normalize_value(value)
+    return value if isinstance(value, str) else None
 
 
 async def get_cache_value(key: str) -> str | None:

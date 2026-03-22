@@ -34,10 +34,12 @@ from chat_memory import (
     append_message,
     delete_cache_value,
     delete_cache_values,
+    get_human_last_active,
     get_human_mode,
     get_json_cache,
     get_recent_messages,
     list_active_sessions,
+    mark_human_activity,
     register_active_session,
     set_cache_value,
     set_current_page,
@@ -80,6 +82,7 @@ CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
+HUMAN_MODE_IDLE_TIMEOUT_SECONDS = 120
 ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -341,6 +344,15 @@ async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
     socket = VISITOR_CONNECTIONS.get(session_id)
     if socket:
         await _safe_send(socket, payload)
+
+
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
 
 
 @app.exception_handler(Exception)
@@ -738,13 +750,36 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     human_mode = False
 
                 if human_mode:
+                    human_mode_active = True
+                    try:
+                        last_human_active = await get_human_last_active(session_id)
+                        parsed_last_human_active = _parse_iso_datetime(last_human_active)
+                        if parsed_last_human_active is not None:
+                            idle_seconds = (datetime.now(timezone.utc) - parsed_last_human_active).total_seconds()
+                            if idle_seconds >= HUMAN_MODE_IDLE_TIMEOUT_SECONDS:
+                                human_mode_active = False
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Human mode idle check failed for client %s session %s.", client_id, session_id)
+
                     try:
                         await append_message(session_id, "user", user_message, {"page_url": payload.get("pageUrl"), "channel": "human"})
                     except Exception:  # noqa: BLE001
                         logger.exception("Human-mode message append failed for client %s session %s.", client_id, session_id)
-                    if not ADMIN_CONNECTIONS.get(client_id):
+                    if not ADMIN_CONNECTIONS.get(client_id) or not human_mode_active:
                         try:
                             await set_human_mode(session_id, False)
+                            if not human_mode_active:
+                                auto_resume_message = "The AI assistant has resumed because the human agent was inactive."
+                                await append_message(session_id, "system", auto_resume_message, {"channel": "system"})
+                                await _broadcast_to_admins(
+                                    client_id,
+                                    {
+                                        "type": "system",
+                                        "sessionId": session_id,
+                                        "content": auto_resume_message,
+                                        "createdAt": event_timestamp,
+                                    },
+                                )
                         except Exception:  # noqa: BLE001
                             logger.exception("Human mode reset failed for client %s session %s.", client_id, session_id)
                     else:
@@ -863,6 +898,7 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                     system_message = "An agent has joined the chat."
                     event_timestamp = datetime.now(timezone.utc).isoformat()
                     await set_human_mode(session_id, True)
+                    await mark_human_activity(session_id)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
                     await _broadcast_to_admins(
@@ -888,6 +924,7 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                     if not message:
                         continue
                     event_timestamp = datetime.now(timezone.utc).isoformat()
+                    await mark_human_activity(session_id)
                     await append_message(session_id, "assistant", message, {"channel": "human"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": message, "createdAt": event_timestamp})
                     await _broadcast_to_admins(
