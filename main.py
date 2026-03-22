@@ -594,6 +594,40 @@ async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
     return {"items": await list_knowledge_crawl_jobs(client_id)}
 
 
+async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, phone_number: str | None) -> None:
+    try:
+        result = await scrape_website_to_knowledge(client_id, safe_url or "")
+        await upsert_knowledge_base_item(
+            client_id,
+            result.get("source") or safe_url or "",
+            result.get("detected_category", "generic"),
+            result,
+        )
+        if result.get("indexed_chunks", 0):
+            await record_knowledge_source(client_id, "scrape", safe_url or "")
+            await update_knowledge_crawl_job(
+                job_id,
+                status="success",
+                summary=f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s).",
+            )
+            await _invalidate_client_read_caches(client_id, phone_number=phone_number)
+        else:
+            await update_knowledge_crawl_job(
+                job_id,
+                status="skipped",
+                summary=f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted.",
+            )
+    except HTTPException as exc:
+        await update_knowledge_crawl_job(
+            job_id,
+            status="skipped" if exc.status_code < 500 else "failed",
+            summary=str(exc.detail),
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Background crawl failed for client %s url %s.", client_id, safe_url)
+        await update_knowledge_crawl_job(job_id, status="failed", summary="Crawler failed unexpectedly.")
+
+
 async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
     billing = await get_client_billing_snapshot(client["client_id"])
@@ -1157,39 +1191,22 @@ async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depend
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    try:
-        result = await scrape_website_to_knowledge(current_client["client_id"], safe_url or "")
-        await upsert_knowledge_base_item(
-            current_client["client_id"],
-            result.get("source") or safe_url or "",
-            result.get("detected_category", "generic"),
-            result,
-        )
-        if result.get("indexed_chunks", 0):
-            await record_knowledge_source(current_client["client_id"], "scrape", safe_url or "")
-            await update_knowledge_crawl_job(
-                job["id"],
-                status="success",
-                summary=f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s).",
-            )
-            await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-        else:
-            await update_knowledge_crawl_job(
-                job["id"],
-                status="skipped",
-                summary=f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted.",
-            )
-        return {"job_id": job["id"], **result}
-    except HTTPException as exc:
-        await update_knowledge_crawl_job(
+    asyncio.create_task(
+        _run_knowledge_crawl_job(
             job["id"],
-            status="skipped" if exc.status_code < 500 else "failed",
-            summary=str(exc.detail),
+            current_client["client_id"],
+            safe_url or "",
+            current_client.get("phone_number"),
         )
-        raise
-    except Exception as exc:  # noqa: BLE001
-        await update_knowledge_crawl_job(job["id"], status="failed", summary="Crawler failed unexpectedly.")
-        raise HTTPException(status_code=500, detail="Unable to complete crawl job.") from exc
+    )
+    return {
+        "job_id": job["id"],
+        "status": "queued",
+        "source": safe_url or "",
+        "detected_category": "queued",
+        "indexed_chunks": 0,
+        "warning": "Crawler started in the background. Refresh the status table for progress.",
+    }
 
 
 @app.get("/api/client/knowledge/jobs", dependencies=[Depends(rate_limit_request)])
