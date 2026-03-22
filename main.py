@@ -3,19 +3,25 @@ import os
 import inspect
 import asyncio
 import logging
+import uuid
+from io import BytesIO
 from contextlib import asynccontextmanager
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import cloudinary
 import cloudinary.uploader
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
+from reportlab.lib.pagesizes import A4
+from reportlab.pdfgen import canvas
 
 from ai_engine import generate_ai_reply
 from auth import (
@@ -52,16 +58,29 @@ from database import (
     count_client_leads,
     count_knowledge_sources,
     close_database_resources,
+    complete_scheduled_task,
+    create_activity_log,
     create_knowledge_crawl_job,
+    create_order,
+    create_scheduled_task,
+    delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
+    get_business_profile,
     get_client_by_id,
     get_knowledge_chunk,
+    get_order_by_id,
     init_db,
+    list_activity_logs,
+    list_due_scheduled_tasks,
+    list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
     list_knowledge_crawl_jobs,
     list_lead_counts_for_last_7_days,
     list_client_leads,
+    list_scheduled_tasks,
     record_knowledge_source,
+    upsert_knowledge_base_item,
+    upsert_business_profile,
     update_knowledge_chunk,
     update_knowledge_crawl_job,
     update_client_profile,
@@ -72,7 +91,7 @@ from database import (
 from env_loader import load_backend_env
 from payment import router as payment_router
 from scraper import scrape_website_to_knowledge
-from security import rate_limit_request, rate_limit_websocket_message, sanitize_text
+from security import cleanse_untrusted_text, ensure_safe_text_input, rate_limit_request, rate_limit_websocket_message, sanitize_text
 from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 
@@ -83,6 +102,7 @@ READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
 HUMAN_MODE_IDLE_TIMEOUT_SECONDS = 120
+REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
 ALLOWED_ORIGINS = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
@@ -93,6 +113,7 @@ ALLOWED_ORIGINS = [
     "https://resultfast-frontend.vercel.app",
     "https://result-fast-frontend.vercel.app",
 ]
+SCHEDULER = AsyncIOScheduler(timezone="Asia/Kolkata")
 
 
 def _safe_widget_color(value: str | None) -> str:
@@ -100,6 +121,220 @@ def _safe_widget_color(value: str | None) -> str:
     if len(candidate) == 7 and candidate.startswith("#") and all(character in "0123456789abcdefABCDEF" for character in candidate[1:]):
         return candidate
     return "#007bff"
+
+
+ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
+MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+
+
+def _validate_admin_text(value: str | None, *, field_name: str, max_length: int) -> str | None:
+    if value is None:
+        return None
+    return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
+
+
+def _looks_like_jpeg(file_bytes: bytes) -> bool:
+    return file_bytes.startswith(b"\xff\xd8\xff")
+
+
+def _looks_like_png(file_bytes: bytes) -> bool:
+    return file_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def _looks_like_webp(file_bytes: bytes) -> bool:
+    return len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP"
+
+
+def _detected_image_mime_type(file_bytes: bytes) -> str | None:
+    if _looks_like_jpeg(file_bytes):
+        return "image/jpeg"
+    if _looks_like_png(file_bytes):
+        return "image/png"
+    if _looks_like_webp(file_bytes):
+        return "image/webp"
+    return None
+
+
+async def _upload_secure_image(file: UploadFile, client_id: str, folder_name: str) -> str:
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Upload file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
+
+    provided_type = (file.content_type or "").lower().strip()
+    detected_type = _detected_image_mime_type(file_bytes)
+    if provided_type not in ALLOWED_IMAGE_MIME_TYPES or detected_type not in ALLOWED_IMAGE_MIME_TYPES or provided_type != detected_type:
+        raise HTTPException(status_code=400, detail="Only JPEG, PNG, or WEBP images are allowed.")
+
+    secure_public_id = uuid.uuid4().hex
+    upload_result = await asyncio.to_thread(
+        cloudinary.uploader.upload,
+        file_bytes,
+        resource_type="image",
+        folder=f"ai-agent/{client_id}/{folder_name}",
+        public_id=secure_public_id,
+        overwrite=True,
+    )
+    secure_url = str(upload_result.get("secure_url") or "").strip()
+    if not secure_url:
+        raise HTTPException(status_code=500, detail="Image upload failed.")
+    return secure_url
+
+
+def _normalize_domain(value: str) -> str | None:
+    parsed = urlparse((value or "").strip())
+    hostname = (parsed.hostname or "").lower().strip()
+    return hostname or None
+
+
+def _build_business_profile_memory(current_client: dict[str, Any], profile: dict[str, Any]) -> str:
+    lines = [f"Business name: {sanitize_text(current_client.get('business_name'), max_length=200) or 'Business'}"]
+    for label, value in (
+        ("Owner/admin name", profile.get("admin_name")),
+        ("WhatsApp number", profile.get("whatsapp_number")),
+        ("Office address", profile.get("office_address")),
+        ("Support email", profile.get("support_email")),
+        ("Bank account number", profile.get("bank_account_number")),
+        ("IFSC code", profile.get("ifsc_code")),
+        ("Bank name", profile.get("bank_name")),
+        ("UPI ID", profile.get("upi_id")),
+        ("Payment QR link", profile.get("qr_image_url")),
+        ("Business logo link", profile.get("logo_image_url")),
+    ):
+        safe_value = sanitize_text(value, max_length=1000)
+        if safe_value:
+            lines.append(f"{label}: {safe_value}")
+    return "\n".join(lines)
+
+
+async def _refresh_business_profile_knowledge(current_client: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    existing_chunks = await list_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
+    for chunk in existing_chunks:
+        await delete_knowledge_record(chunk["id"])
+    await delete_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
+    return await embed_knowledge(
+        client_id=current_client["client_id"],
+        text=_build_business_profile_memory(current_client, profile),
+        source="business-profile",
+        source_type="business_profile",
+    )
+
+
+def _find_lead(leads: list[dict[str, Any]], lead_id: str) -> dict[str, Any] | None:
+    for lead in leads:
+        if lead.get("id") == lead_id:
+            return lead
+    return None
+
+
+async def _process_due_reminders() -> None:
+    due_tasks = await list_due_scheduled_tasks()
+    for task in due_tasks:
+        dedupe_key = f"reminder:notified:{task['id']}"
+        if await get_json_cache(dedupe_key):
+            continue
+        payload = {
+            "type": "task_due",
+            "taskId": task["id"],
+            "leadId": task["lead_id"],
+            "taskType": task.get("task_type"),
+            "scheduledTime": task.get("scheduled_time"),
+            "title": f"Reminder: {task.get('task_type', 'Follow-up')}",
+            "message": f"Call {task.get('user_name') or 'lead'} now regarding {task.get('intent_summary') or 'follow-up'}.",
+        }
+        await _broadcast_to_admins(task["client_id"], payload)
+        await set_json_cache(dedupe_key, {"sent": True}, REMINDER_DEDUPE_TTL_SECONDS)
+
+
+def _build_quote_pdf(profile: dict[str, Any], lead: dict[str, Any]) -> bytes:
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    y = height - 48
+
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.drawString(40, y, sanitize_text(profile.get("admin_name") or profile.get("company_name") or "Business", max_length=120))
+    y -= 20
+    pdf.setFont("Helvetica", 10)
+    for line in (
+        sanitize_text(profile.get("office_address"), max_length=200),
+        sanitize_text(profile.get("support_email"), max_length=120),
+        sanitize_text(profile.get("whatsapp_number"), max_length=40),
+    ):
+        if line:
+            pdf.drawString(40, y, line)
+            y -= 14
+
+    y -= 12
+    pdf.setFont("Helvetica-Bold", 14)
+    pdf.drawString(40, y, "Quotation")
+    y -= 24
+
+    pdf.setFont("Helvetica", 11)
+    details = [
+        ("Lead Name", lead.get("user_name") or "Unknown"),
+        ("Phone", lead.get("user_phone") or "Unknown"),
+        ("Service Needed", lead.get("intent_summary") or "Not specified"),
+        ("UPI ID", profile.get("upi_id") or "Not configured"),
+        ("Bank Account", profile.get("bank_account_number") or "Not configured"),
+        ("IFSC", profile.get("ifsc_code") or "Not configured"),
+        ("QR Code", profile.get("qr_image_url") or "Not configured"),
+    ]
+    for label, value in details:
+        pdf.drawString(40, y, f"{label}: {sanitize_text(str(value), max_length=400)}")
+        y -= 18
+
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
+
+
+def _build_order_pdf(profile: dict[str, Any], order: dict[str, Any]) -> bytes:
+    details = {}
+    try:
+        details = json.loads(order.get("product_details") or "{}")
+    except json.JSONDecodeError:
+        details = {}
+
+    buffer = BytesIO()
+    pdf = canvas.Canvas(buffer, pagesize=A4)
+    width, height = A4
+    y = height - 48
+    pdf.setFont("Helvetica-Bold", 16)
+    pdf.drawString(40, y, sanitize_text(profile.get("admin_name") or profile.get("company_name") or "Business", max_length=120))
+    y -= 20
+    pdf.setFont("Helvetica", 10)
+    for line in (
+        sanitize_text(profile.get("office_address"), max_length=200),
+        sanitize_text(profile.get("support_email"), max_length=120),
+        sanitize_text(profile.get("whatsapp_number"), max_length=40),
+    ):
+        if line:
+            pdf.drawString(40, y, line)
+            y -= 14
+    y -= 12
+    pdf.setFont("Helvetica-Bold", 14)
+    pdf.drawString(40, y, "Order Confirmation")
+    y -= 22
+    pdf.setFont("Helvetica", 11)
+    for label, value in (
+        ("Order ID", order.get("id")),
+        ("Customer Name", details.get("customer_name") or "Unknown"),
+        ("Customer Phone", details.get("customer_phone") or "Unknown"),
+        ("Billing Email", details.get("billing_email") or "Not provided"),
+        ("Billing Address", details.get("billing_address") or "Not provided"),
+        ("Service / Product", details.get("service_needed") or details.get("request") or "Not specified"),
+        ("Amount", order.get("total_amount") or "Pending quote"),
+        ("Payment Status", order.get("payment_status") or "Pending"),
+        ("UPI ID", profile.get("upi_id") or "Not configured"),
+        ("QR Code", profile.get("qr_image_url") or "Not configured"),
+    ):
+        pdf.drawString(40, y, f"{label}: {sanitize_text(str(value), max_length=400)}")
+        y -= 18
+    pdf.showPage()
+    pdf.save()
+    return buffer.getvalue()
 
 cloudinary.config(
     cloud_name=os.getenv("CLOUDINARY_CLOUD_NAME"),
@@ -111,7 +346,12 @@ cloudinary.config(
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await init_db()
+    if not SCHEDULER.running:
+        SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
+        SCHEDULER.start()
     yield
+    if SCHEDULER.running:
+        SCHEDULER.shutdown(wait=False)
     await close_redis_connection()
     await close_database_resources()
     await close_vector_resources()
@@ -192,6 +432,18 @@ class DashboardOverviewPayload(BaseModel):
     knowledge_sources: int
     conversion_rate: int
     recent_leads: list[dict[str, Any]]
+
+
+class ActivityLogPayload(BaseModel):
+    lead_id: str
+    action_type: str
+    note: str | None = None
+
+
+class ScheduledTaskPayload(BaseModel):
+    lead_id: str
+    task_type: str
+    scheduled_time: str
 
 
 def _cache_key_client_me(client_id: str) -> str:
@@ -393,9 +645,9 @@ async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
 async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
     updated_client = await update_client_profile(
         client_id=current_client["client_id"],
-        business_name=payload.business_name,
-        phone=payload.phone,
-        telegram_chat_id=payload.telegram_chat_id,
+        business_name=_validate_admin_text(payload.business_name, field_name="Business name", max_length=200) or current_client["business_name"],
+        phone=_validate_admin_text(payload.phone, field_name="Phone", max_length=40),
+        telegram_chat_id=_validate_admin_text(payload.telegram_chat_id, field_name="Telegram chat ID", max_length=100),
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
@@ -408,9 +660,9 @@ async def save_settings(payload: SettingsPayload, current_client: dict = Depends
 async def save_persona(payload: PersonaPayload, current_client: dict = Depends(get_current_client)) -> dict:
     updated_client = await update_persona_settings(
         client_id=current_client["client_id"],
-        system_prompt=payload.system_prompt,
-        tone=payload.tone,
-        guardrails=payload.guardrails,
+        system_prompt=_validate_admin_text(payload.system_prompt, field_name="System prompt", max_length=4000) or "You are a helpful AI assistant.",
+        tone=_validate_admin_text(payload.tone, field_name="Tone", max_length=50) or "professional",
+        guardrails=_validate_admin_text(payload.guardrails, field_name="Guardrails", max_length=1000),
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
@@ -425,7 +677,10 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
 async def save_integrations(payload: IntegrationPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    updated_client = await update_crm_webhook(current_client["client_id"], payload.crm_webhook_url)
+    updated_client = await update_crm_webhook(
+        current_client["client_id"],
+        _validate_admin_text(payload.crm_webhook_url, field_name="CRM webhook URL", max_length=1000),
+    )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
@@ -437,12 +692,62 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
     updated_client = await update_widget_settings(
         client_id=current_client["client_id"],
         widget_color=payload.widget_color,
-        widget_welcome_msg=payload.widget_welcome_msg,
+        widget_welcome_msg=_validate_admin_text(payload.widget_welcome_msg, field_name="Widget welcome message", max_length=300),
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
     return _serialize_client(updated_client)
+
+
+@app.get("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
+async def read_business_profile(current_client: dict = Depends(get_current_client)) -> dict:
+    profile = await get_business_profile(current_client["client_id"])
+    return {"item": profile or {"client_id": current_client["client_id"]}}
+
+
+@app.put("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
+async def save_business_profile(
+    current_client: dict = Depends(get_current_client),
+    admin_name: str | None = Form(default=None),
+    whatsapp_number: str | None = Form(default=None),
+    office_address: str | None = Form(default=None),
+    support_email: str | None = Form(default=None),
+    bank_account_number: str | None = Form(default=None),
+    ifsc_code: str | None = Form(default=None),
+    bank_name: str | None = Form(default=None),
+    upi_id: str | None = Form(default=None),
+    qr_code_image: UploadFile | None = File(default=None),
+    business_logo: UploadFile | None = File(default=None),
+) -> dict:
+    existing_profile = await get_business_profile(current_client["client_id"]) or {}
+    qr_image_url = existing_profile.get("qr_image_url")
+    logo_image_url = existing_profile.get("logo_image_url")
+
+    if qr_code_image is not None:
+        qr_image_url = await _upload_secure_image(qr_code_image, current_client["client_id"], "payment")
+    if business_logo is not None:
+        logo_image_url = await _upload_secure_image(business_logo, current_client["client_id"], "branding")
+
+    profile = await upsert_business_profile(
+        current_client["client_id"],
+        admin_name=_validate_admin_text(admin_name, field_name="Admin name", max_length=120),
+        whatsapp_number=_validate_admin_text(whatsapp_number, field_name="WhatsApp number", max_length=40),
+        office_address=_validate_admin_text(office_address, field_name="Office address", max_length=500),
+        support_email=_validate_admin_text(support_email, field_name="Support email", max_length=255),
+        bank_account_number=_validate_admin_text(bank_account_number, field_name="Bank account number", max_length=80),
+        ifsc_code=_validate_admin_text(ifsc_code, field_name="IFSC code", max_length=30),
+        bank_name=_validate_admin_text(bank_name, field_name="Bank name", max_length=120),
+        upi_id=_validate_admin_text(upi_id, field_name="UPI ID", max_length=120),
+        qr_image_url=qr_image_url,
+        logo_image_url=logo_image_url,
+    )
+    if not profile:
+        raise HTTPException(status_code=500, detail="Unable to save business profile.")
+
+    sync_result = await _refresh_business_profile_knowledge(current_client, profile)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": profile, "synced_chunks": sync_result.get("indexed_chunks", 0), "warning": sync_result.get("warning")}
 
 
 @app.get("/api/client/leads", dependencies=[Depends(rate_limit_request)])
@@ -451,6 +756,103 @@ async def get_leads(current_client: dict = Depends(get_current_client)) -> dict:
         _cache_key_client_leads(current_client["client_id"]),
         READ_CACHE_MEDIUM_TTL_SECONDS,
         lambda: _load_client_leads(current_client["client_id"]),
+    )
+
+
+@app.get("/api/client/leads/{lead_id}/activity", dependencies=[Depends(rate_limit_request)])
+async def get_lead_activity(lead_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    leads = await list_client_leads(current_client["client_id"])
+    lead = _find_lead(leads, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    return {"items": await list_activity_logs(current_client["client_id"], lead_id)}
+
+
+@app.post("/api/client/leads/activity", dependencies=[Depends(rate_limit_request)])
+async def add_lead_activity(payload: ActivityLogPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    leads = await list_client_leads(current_client["client_id"])
+    lead = _find_lead(leads, payload.lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    item = await create_activity_log(
+        current_client["client_id"],
+        payload.lead_id,
+        _validate_admin_text(payload.action_type, field_name="Action type", max_length=50) or "Chat",
+        _validate_admin_text(payload.note, field_name="Activity note", max_length=2000),
+    )
+    return {"item": item}
+
+
+@app.get("/api/client/scheduled-tasks", dependencies=[Depends(rate_limit_request)])
+async def get_scheduled_tasks(lead_id: str | None = Query(default=None), current_client: dict = Depends(get_current_client)) -> dict:
+    safe_lead_id = _validate_admin_text(lead_id, field_name="Lead ID", max_length=100)
+    return {"items": await list_scheduled_tasks(current_client["client_id"], safe_lead_id)}
+
+
+@app.post("/api/client/scheduled-tasks", dependencies=[Depends(rate_limit_request)])
+async def add_scheduled_task(payload: ScheduledTaskPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    leads = await list_client_leads(current_client["client_id"])
+    lead = _find_lead(leads, payload.lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    item = await create_scheduled_task(
+        current_client["client_id"],
+        payload.lead_id,
+        _validate_admin_text(payload.task_type, field_name="Task type", max_length=50) or "Follow_up_Call",
+        _validate_admin_text(payload.scheduled_time, field_name="Scheduled time", max_length=100) or "",
+    )
+    await _broadcast_to_admins(
+        current_client["client_id"],
+        {
+            "type": "task_created",
+            "leadId": payload.lead_id,
+            "task": item,
+        },
+    )
+    return {"item": item}
+
+
+@app.post("/api/client/scheduled-tasks/{task_id}/complete", dependencies=[Depends(rate_limit_request)])
+async def mark_task_complete(task_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    task = await complete_scheduled_task(task_id)
+    if not task or task.get("client_id") != current_client["client_id"]:
+        raise HTTPException(status_code=404, detail="Task not found.")
+    return {"item": task}
+
+
+@app.get("/api/client/leads/{lead_id}/quotation", dependencies=[Depends(rate_limit_request)])
+async def generate_quote_pdf(lead_id: str, current_client: dict = Depends(get_current_client)) -> Response:
+    leads = await list_client_leads(current_client["client_id"])
+    lead = _find_lead(leads, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    profile = await get_business_profile(current_client["client_id"])
+    if not profile:
+        raise HTTPException(status_code=400, detail="Business profile is not configured.")
+    pdf_bytes = _build_quote_pdf(profile, lead)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=quotation-{lead_id}.pdf"},
+    )
+
+
+@app.get("/api/client/orders/{order_id}/invoice/public")
+async def generate_order_invoice_public(order_id: str, client_id: str = Query(...)) -> Response:
+    client = await get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    order = await get_order_by_id(client_id, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found.")
+    profile = await get_business_profile(client_id)
+    if not profile:
+        raise HTTPException(status_code=400, detail="Business profile is not configured.")
+    pdf_bytes = _build_order_pdf(profile, order)
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f"inline; filename=order-{order_id}.pdf"},
     )
 
 
@@ -538,28 +940,16 @@ async def upload_knowledge(
     text: str | None = Form(default=None),
     source_url: str | None = Form(default=None),
 ) -> dict:
-    asset_url = source_url or ""
-    extracted_text = sanitize_text(text or "", max_length=20000)
+    asset_url = _validate_admin_text(source_url, field_name="Source URL", max_length=1000) or ""
+    extracted_text = _validate_admin_text(text, field_name="Knowledge text", max_length=20000) or ""
 
     if file is not None:
-        file_bytes = await file.read()
-        upload_result = await asyncio.to_thread(
-            cloudinary.uploader.upload,
-            file_bytes,
-            resource_type="auto",
-            folder=f"ai-agent/{current_client['client_id']}",
-            public_id=Path(file.filename or "knowledge").stem,
-            overwrite=True,
-        )
-        asset_url = upload_result.get("secure_url", asset_url)
+        asset_url = await _upload_secure_image(file, current_client["client_id"], "knowledge")
         if not extracted_text:
-            try:
-                extracted_text = file_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                extracted_text = (
-                    f"Knowledge asset uploaded for {current_client['business_name']}. "
-                    f"Original file: {file.filename}. Asset URL: {asset_url}"
-                )
+            extracted_text = (
+                f"Knowledge asset uploaded for {current_client['business_name']}. "
+                f"Asset URL: {asset_url}"
+            )
 
     if not extracted_text and asset_url:
         extracted_text = f"Knowledge reference URL: {asset_url}"
@@ -580,28 +970,40 @@ async def upload_knowledge(
         "status": "indexed",
         "asset_url": asset_url or None,
         "indexed_chunks": result.get("indexed_chunks", 0),
+        "warning": result.get("warning"),
     }
 
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
 async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    safe_url = _validate_admin_text(payload.url, field_name="Target website URL", max_length=1000)
     try:
-        job = await create_knowledge_crawl_job(current_client["client_id"], payload.url)
+        job = await create_knowledge_crawl_job(current_client["client_id"], safe_url or "")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        result = await scrape_website_to_knowledge(current_client["client_id"], payload.url)
+        result = await scrape_website_to_knowledge(current_client["client_id"], safe_url or "")
+        await upsert_knowledge_base_item(
+            current_client["client_id"],
+            result.get("source") or safe_url or "",
+            result.get("detected_category", "generic"),
+            result,
+        )
         if result.get("indexed_chunks", 0):
-            await record_knowledge_source(current_client["client_id"], "scrape", payload.url)
+            await record_knowledge_source(current_client["client_id"], "scrape", safe_url or "")
             await update_knowledge_crawl_job(
                 job["id"],
                 status="success",
-                summary=f"Indexed {result['indexed_chunks']} high-signal chunk(s).",
+                summary=f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s).",
             )
             await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
         else:
-            await update_knowledge_crawl_job(job["id"], status="skipped", summary="No useful knowledge chunks were extracted.")
+            await update_knowledge_crawl_job(
+                job["id"],
+                status="skipped",
+                summary=f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted.",
+            )
         return {"job_id": job["id"], **result}
     except HTTPException as exc:
         await update_knowledge_crawl_job(
@@ -649,8 +1051,8 @@ async def save_knowledge_chunk(
     try:
         updated_chunk = await update_knowledge_chunk(
             chunk_id,
-            source_url=payload.source_url,
-            chunk_text=payload.chunk_text,
+            source_url=_validate_admin_text(payload.source_url, field_name="Source URL", max_length=1000),
+            chunk_text=_validate_admin_text(payload.chunk_text, field_name="Chunk text", max_length=6000) or "",
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

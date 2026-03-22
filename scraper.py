@@ -1,4 +1,8 @@
+import asyncio
+import json
 import os
+import re
+from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
 import httpx
@@ -6,6 +10,7 @@ from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 from env_loader import load_backend_env
+from security import cleanse_untrusted_text
 from vector_store import embed_knowledge
 
 load_backend_env()
@@ -13,17 +18,205 @@ load_backend_env()
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 
 
-def _fallback_chunks(raw_text: str) -> str:
-    lines: list[str] = []
-    for block in raw_text.splitlines():
-        cleaned = " ".join(block.split())
-        if len(cleaned) < 35:
+def _extract_json_ld(soup: BeautifulSoup) -> list[dict]:
+    items: list[dict] = []
+    for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw_text = (script.string or script.get_text() or "").strip()
+        if not raw_text:
             continue
-        lowered = cleaned.lower()
-        if any(token in lowered for token in ("cookie", "privacy policy", "terms of service", "subscribe", "all rights reserved", "follow us")):
+        try:
+            parsed = json.loads(raw_text)
+        except json.JSONDecodeError:
             continue
-        lines.append(cleaned)
-    return "\n".join(lines[:60]).strip()
+        if isinstance(parsed, list):
+            items.extend(item for item in parsed if isinstance(item, dict))
+        elif isinstance(parsed, dict):
+            if isinstance(parsed.get("@graph"), list):
+                items.extend(item for item in parsed["@graph"] if isinstance(item, dict))
+            items.append(parsed)
+    return items
+
+
+def _extract_meta_og_type(soup: BeautifulSoup) -> str:
+    tag = soup.find("meta", attrs={"property": "og:type"})
+    return str(tag.get("content") or "").strip().lower() if tag else ""
+
+
+def _collect_emails(text: str) -> list[str]:
+    return sorted(set(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)))
+
+
+def _collect_phones(text: str) -> list[str]:
+    matches = re.findall(r"(?:\+?\d[\d\s().-]{7,}\d)", text)
+    return sorted(set(" ".join(match.split()) for match in matches if len(re.sub(r"\D", "", match)) >= 10))
+
+
+def _find_map_link(soup: BeautifulSoup, base_url: str) -> str | None:
+    for anchor in soup.find_all("a", href=True):
+        href = urljoin(base_url, str(anchor["href"]).strip())
+        lowered = href.lower()
+        if "google.com/maps" in lowered or "maps.app.goo.gl" in lowered:
+            return href
+    return None
+
+
+def _collect_social_links(soup: BeautifulSoup, base_url: str) -> list[str]:
+    links: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        href = urljoin(base_url, str(anchor["href"]).strip())
+        lowered = href.lower()
+        if any(domain in lowered for domain in ("facebook.com", "instagram.com", "linkedin.com", "x.com", "twitter.com", "youtube.com")):
+            links.append(href)
+    return sorted(set(links))[:6]
+
+
+def _collect_header_footer_context(soup: BeautifulSoup, base_url: str) -> dict[str, object]:
+    header_text = " ".join(element.get_text(" ", strip=True) for element in soup.select("header"))
+    footer_text = " ".join(element.get_text(" ", strip=True) for element in soup.select("footer"))
+    combined = cleanse_untrusted_text(f"{header_text}\n{footer_text}", max_length=6000)
+    logo_tag = soup.select_one("header img, .logo img, [class*='logo'] img")
+    logo_url = urljoin(base_url, str(logo_tag.get("src")).strip()) if logo_tag and logo_tag.get("src") else None
+    return {
+        "support_emails": _collect_emails(combined),
+        "phone_numbers": _collect_phones(combined),
+        "social_links": _collect_social_links(soup, base_url),
+        "logo_url": logo_url,
+        "maps_link": _find_map_link(soup, base_url),
+        "header_footer_text": combined,
+    }
+
+
+def _schema_types(schema_items: list[dict]) -> set[str]:
+    found: set[str] = set()
+    for item in schema_items:
+        item_type = item.get("@type")
+        if isinstance(item_type, list):
+            found.update(str(value) for value in item_type)
+        elif isinstance(item_type, str):
+            found.add(item_type)
+    return {value.lower() for value in found}
+
+
+def _detect_category(soup: BeautifulSoup, schema_items: list[dict], og_type: str, body_text: str) -> str:
+    types = _schema_types(schema_items)
+    lowered = body_text.lower()
+    if "product" in types or og_type == "product":
+        return "product"
+    if "newsarticle" in types or "article" in types or og_type == "article":
+        return "news"
+    if "hotelroom" in types or "lodgingbusiness" in types or "hotel" in lowered or soup.select_one("form[action*='book'], button, a[href*='book']"):
+        if any(token in lowered for token in ("room", "check-in", "check out", "book now", "amenities")):
+            return "hotel"
+    if "localbusiness" in types or "contact us" in lowered or "office address" in lowered:
+        return "local_business"
+    if any(token in lowered for token in ("add to cart", "buy now", "sku", "out of stock", "in stock")):
+        return "product"
+    if any(token in lowered for token in ("published on", "updated on", "author", "breaking news")) and len(lowered.split()) > 120:
+        return "news"
+    return "generic"
+
+
+def _find_schema_item(schema_items: list[dict], type_name: str) -> dict | None:
+    target = type_name.lower()
+    for item in schema_items:
+        item_type = item.get("@type")
+        values = [item_type] if isinstance(item_type, str) else item_type if isinstance(item_type, list) else []
+        if any(str(value).lower() == target for value in values):
+            return item
+    return None
+
+
+def _stringify(value: object) -> str | None:
+    if isinstance(value, str):
+        return value.strip() or None
+    if isinstance(value, (int, float)):
+        return str(value)
+    return None
+
+
+def _extract_image_urls(soup: BeautifulSoup, base_url: str, limit: int = 4) -> list[str]:
+    image_urls: list[str] = []
+    for image in soup.find_all("img", src=True):
+        src = urljoin(base_url, str(image["src"]).strip())
+        if src not in image_urls:
+            image_urls.append(src)
+        if len(image_urls) >= limit:
+            break
+    return image_urls
+
+
+def _extract_product_details(soup: BeautifulSoup, schema_items: list[dict], base_url: str) -> dict[str, object]:
+    item = _find_schema_item(schema_items, "Product") or {}
+    offer = item.get("offers")
+    if isinstance(offer, list) and offer:
+        offer = offer[0]
+    offer = offer if isinstance(offer, dict) else {}
+    title = _stringify(item.get("name")) or _stringify(soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else None) or "Product"
+    description = _stringify(item.get("description")) or cleanse_untrusted_text(" ".join(p.get_text(" ", strip=True) for p in soup.select("main p, article p")[:6]), max_length=1600)
+    price = _stringify(offer.get("price")) or _stringify(item.get("price"))
+    currency = _stringify(offer.get("priceCurrency"))
+    stock = _stringify(offer.get("availability")) or ("In stock" if "in stock" in soup.get_text(" ", strip=True).lower() else None)
+    image = item.get("image")
+    image_url = image[0] if isinstance(image, list) and image else image if isinstance(image, str) else None
+    image_url = urljoin(base_url, image_url) if image_url else (_extract_image_urls(soup, base_url, 1)[0] if _extract_image_urls(soup, base_url, 1) else None)
+    return {
+        "title": title,
+        "price": f"{currency} {price}".strip() if price and currency else price,
+        "description": description,
+        "image_url": image_url,
+        "stock_status": stock,
+        "link": base_url,
+    }
+
+
+def _extract_news_details(soup: BeautifulSoup, schema_items: list[dict], base_url: str) -> dict[str, object]:
+    item = _find_schema_item(schema_items, "NewsArticle") or _find_schema_item(schema_items, "Article") or {}
+    headline = _stringify(item.get("headline")) or _stringify(soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else None) or "News update"
+    author = item.get("author")
+    if isinstance(author, dict):
+        author = author.get("name")
+    publish_date = _stringify(item.get("datePublished")) or _stringify(item.get("dateModified"))
+    body = _stringify(item.get("articleBody")) or cleanse_untrusted_text(" ".join(p.get_text(" ", strip=True) for p in soup.select("article p, main p")[:16]), max_length=5000)
+    image = item.get("image")
+    image_url = image[0] if isinstance(image, list) and image else image if isinstance(image, str) else None
+    image_url = urljoin(base_url, image_url) if image_url else (_extract_image_urls(soup, base_url, 1)[0] if _extract_image_urls(soup, base_url, 1) else None)
+    return {
+        "headline": headline,
+        "author": _stringify(author),
+        "publish_date": publish_date,
+        "article_body": body,
+        "featured_image": image_url,
+        "link": base_url,
+    }
+
+
+def _extract_hotel_details(soup: BeautifulSoup, schema_items: list[dict], base_url: str) -> dict[str, object]:
+    item = _find_schema_item(schema_items, "HotelRoom") or _find_schema_item(schema_items, "LodgingBusiness") or {}
+    page_text = soup.get_text(" ", strip=True)
+    room_type = _stringify(item.get("name")) or _stringify(soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else None) or "Room"
+    price_match = re.search(r"(?:₹|Rs\.?|INR)\s?[\d,]+", page_text)
+    amenities = [li.get_text(" ", strip=True) for li in soup.select("ul li, .amenities li") if len(li.get_text(" ", strip=True)) > 2][:8]
+    return {
+        "room_type": room_type,
+        "price_per_night": price_match.group(0) if price_match else _stringify(item.get("priceRange")),
+        "amenities": amenities,
+        "gallery_images": _extract_image_urls(soup, base_url, 4),
+        "link": base_url,
+    }
+
+
+def _extract_business_details(soup: BeautifulSoup, schema_items: list[dict], base_url: str, header_footer: dict[str, object]) -> dict[str, object]:
+    item = _find_schema_item(schema_items, "LocalBusiness") or {}
+    address = item.get("address")
+    if isinstance(address, dict):
+        address = ", ".join(str(value) for value in address.values() if value)
+    return {
+        "office_address": _stringify(address) or cleanse_untrusted_text(" ".join(element.get_text(" ", strip=True) for element in soup.select("address")[:2]), max_length=500),
+        "maps_link": header_footer.get("maps_link"),
+        "phone_numbers": header_footer.get("phone_numbers") or _collect_phones(soup.get_text(" ", strip=True)),
+        "support_emails": header_footer.get("support_emails") or _collect_emails(soup.get_text(" ", strip=True)),
+        "link": base_url,
+    }
 
 
 async def _extract_high_signal_text(raw_text: str) -> str:
@@ -31,7 +224,7 @@ async def _extract_high_signal_text(raw_text: str) -> str:
     if not candidate_text:
         return ""
     if openai_client is None:
-        return _fallback_chunks(candidate_text)
+        return cleanse_untrusted_text(candidate_text, max_length=24000)
 
     completion = await openai_client.chat.completions.create(
         model="gpt-4o-mini",
@@ -55,41 +248,139 @@ async def _extract_high_signal_text(raw_text: str) -> str:
     return (completion.choices[0].message.content or "").strip()
 
 
+def _format_header_footer_block(header_footer: dict[str, object]) -> str:
+    lines = ["Global business details:"]
+    if header_footer.get("logo_url"):
+        lines.append(f"Logo: {header_footer['logo_url']}")
+    if header_footer.get("support_emails"):
+        lines.append(f"Support Emails: {', '.join(header_footer['support_emails'])}")
+    if header_footer.get("phone_numbers"):
+        lines.append(f"Phone Numbers: {', '.join(header_footer['phone_numbers'])}")
+    if header_footer.get("social_links"):
+        lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
+    if header_footer.get("maps_link"):
+        lines.append(f"Google Maps: {header_footer['maps_link']}")
+    return "\n".join(lines)
+
+
+async def _build_structured_knowledge(
+    category: str,
+    soup: BeautifulSoup,
+    schema_items: list[dict],
+    base_url: str,
+    header_footer: dict[str, object],
+) -> str:
+    if category == "product":
+        product = _extract_product_details(soup, schema_items, base_url)
+        lines = [
+            f"Category: Product",
+            f"Product Title: {product['title']}",
+            f"Price: {product.get('price') or 'Not listed'}",
+            f"Stock Status: {product.get('stock_status') or 'Unknown'}",
+            f"Description: {product.get('description') or 'Not available'}",
+            f"Main Image: {product.get('image_url') or 'Not available'}",
+            f"Buy Link: {product.get('link')}",
+            _format_header_footer_block(header_footer),
+        ]
+        return cleanse_untrusted_text("\n".join(lines), max_length=24000)
+
+    if category == "news":
+        news = _extract_news_details(soup, schema_items, base_url)
+        lines = [
+            "Category: News Article",
+            f"Headline: {news['headline']}",
+            f"Author: {news.get('author') or 'Unknown'}",
+            f"Publish Date: {news.get('publish_date') or 'Unknown'}",
+            f"Featured Image: {news.get('featured_image') or 'Not available'}",
+            f"Read Link: {news.get('link')}",
+            f"Article Body: {news.get('article_body') or 'Not available'}",
+            _format_header_footer_block(header_footer),
+        ]
+        return cleanse_untrusted_text("\n".join(lines), max_length=24000)
+
+    if category == "hotel":
+        hotel = _extract_hotel_details(soup, schema_items, base_url)
+        lines = [
+            "Category: Hotel Room",
+            f"Room Type: {hotel['room_type']}",
+            f"Price per Night: {hotel.get('price_per_night') or 'Not listed'}",
+            f"Amenities: {', '.join(hotel.get('amenities') or []) or 'Not listed'}",
+            f"Gallery Images: {', '.join(hotel.get('gallery_images') or []) or 'Not available'}",
+            f"Booking Link: {hotel.get('link')}",
+            _format_header_footer_block(header_footer),
+        ]
+        return cleanse_untrusted_text("\n".join(lines), max_length=24000)
+
+    if category == "local_business":
+        business = _extract_business_details(soup, schema_items, base_url, header_footer)
+        lines = [
+            "Category: Local Business",
+            f"Office Address: {business.get('office_address') or 'Not available'}",
+            f"Google Maps Link: {business.get('maps_link') or 'Not available'}",
+            f"Phone Numbers: {', '.join(business.get('phone_numbers') or []) or 'Not available'}",
+            f"Support Emails: {', '.join(business.get('support_emails') or []) or 'Not available'}",
+            f"Reference Link: {business.get('link')}",
+            _format_header_footer_block(header_footer),
+        ]
+        return cleanse_untrusted_text("\n".join(lines), max_length=24000)
+
+    body = cleanse_untrusted_text(" ".join(element.get_text(" ", strip=True) for element in soup.select("main, article, section, p, li, h1, h2, h3")[:300]), max_length=22000)
+    ai_summary = await _extract_high_signal_text(body)
+    return cleanse_untrusted_text(
+        "\n".join(
+            [
+                "Category: General Website",
+                ai_summary,
+                _format_header_footer_block(header_footer),
+            ]
+        ),
+        max_length=24000,
+    )
+
+
 async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
     target_url = (url or "").strip()
     if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
+    target_domain = (urlparse(target_url).hostname or "").lower().strip()
+    if not target_domain:
+        raise HTTPException(status_code=400, detail="Provide a valid website domain.")
 
     try:
-        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as http_client:
+        await asyncio.sleep(2)
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as http_client:
             response = await http_client.get(target_url)
             response.raise_for_status()
+            final_url = str(response.url)
+            final_domain = (urlparse(final_url).hostname or "").lower().strip()
+            if final_domain != target_domain:
+                raise HTTPException(status_code=400, detail="Crawler can only process the exact domain you entered.")
 
         soup = BeautifulSoup(response.text, "html.parser")
-        for tag in soup(["script", "style", "noscript"]):
+        for tag in soup(["script", "style", "noscript", "iframe", "object"]):
             tag.decompose()
 
         title = soup.title.string.strip() if soup.title and soup.title.string else target_url
-        for tag in soup(["header", "footer", "nav", "aside", "form", "button"]):
-            tag.decompose()
-
-        candidates = soup.select("main, article, section, p, li, h1, h2, h3, h4, table, tr")
-        text_parts: list[str] = []
-        for element in candidates:
-            text = element.get_text(" ", strip=True)
-            if text and text not in text_parts:
-                text_parts.append(text)
-
-        body = "\n".join(text_parts[:500]).strip()
-        if not body:
+        body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
+        if not body_text:
             raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
 
-        filtered_text = await _extract_high_signal_text(f"Page title: {title}\n\n{body}")
-        if not filtered_text:
+        schema_items = _extract_json_ld(soup)
+        og_type = _extract_meta_og_type(soup)
+        category = _detect_category(soup, schema_items, og_type, body_text)
+        header_footer = _collect_header_footer_context(soup, final_url)
+        structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, header_footer)
+        if not structured_text.strip():
             raise HTTPException(status_code=400, detail="No high-signal business knowledge was found on that page.")
 
-        result = await embed_knowledge(client_id=client_id, text=filtered_text, source=target_url, source_type="scrape")
-        return {"title": title, "indexed_chunks": result.get("indexed_chunks", 0), "source": target_url}
+        result = await embed_knowledge(client_id=client_id, text=structured_text, source=final_url, source_type="scrape")
+        return {
+            "title": title,
+            "indexed_chunks": result.get("indexed_chunks", 0),
+            "source": final_url,
+            "detected_category": category,
+            "warning": result.get("warning"),
+        }
     except HTTPException:
         raise
     except httpx.HTTPError as exc:

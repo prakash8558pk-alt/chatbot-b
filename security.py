@@ -10,6 +10,8 @@ WINDOW_SECONDS = 60
 TAG_BLOCKLIST = re.compile(r"(?is)<\s*(script|iframe|object|embed|style|link|meta)[^>]*>.*?<\s*/\s*\1\s*>")
 TAG_STRIPPER = re.compile(r"(?is)<[^>]+>")
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+SQLI_BLOCKLIST = re.compile(r"(?is)\b(or\s+1\s*=\s*1|union\s+select)\b|--")
+EVENT_HANDLER_BLOCKLIST = re.compile(r"(?is)<\s*img[^>]*onerror\s*=|onload\s*=|onclick\s*=")
 
 
 async def _check_rate_limit(identifier: str) -> None:
@@ -61,3 +63,30 @@ def sanitize_text(value: str | None, *, max_length: int = 4000) -> str:
     sanitized = re.sub(r"\s+", " ", sanitized).strip()
     sanitized = html.escape(sanitized, quote=False)
     return sanitized[:max_length]
+
+
+def contains_blocked_query_pattern(value: str | None) -> bool:
+    if value is None:
+        return False
+    return bool(SQLI_BLOCKLIST.search(value))
+
+
+def contains_blocked_script_markup(value: str | None) -> bool:
+    if value is None:
+        return False
+    return bool(TAG_BLOCKLIST.search(value) or EVENT_HANDLER_BLOCKLIST.search(value))
+
+
+def ensure_safe_text_input(value: str | None, *, field_name: str = "Input", max_length: int = 4000) -> str:
+    if value is None:
+        return ""
+    if contains_blocked_query_pattern(value) or contains_blocked_script_markup(value):
+        raise HTTPException(status_code=400, detail="Invalid characters or scripts detected.")
+    return sanitize_text(value, max_length=max_length)
+
+
+def cleanse_untrusted_text(value: str | None, *, max_length: int = 24000) -> str:
+    cleaned = sanitize_text(value, max_length=max_length)
+    cleaned = SQLI_BLOCKLIST.sub(" ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_length]

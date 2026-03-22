@@ -22,7 +22,7 @@ from chat_memory import (
     update_session_memory,
 )
 from crm_integration import send_crm_lead
-from database import get_client_by_id, get_lead_by_session, save_lead
+from database import cancel_order, create_order, get_business_profile, get_client_by_id, get_lead_by_session, get_order_by_id, list_orders_by_phone, save_lead
 from env_loader import load_backend_env
 from security import sanitize_text
 from telegram import send_telegram_message
@@ -33,6 +33,11 @@ load_backend_env()
 logger = logging.getLogger(__name__)
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
+PUBLIC_BACKEND_URL = (
+    os.getenv("PUBLIC_BACKEND_URL")
+    or os.getenv("RENDER_EXTERNAL_URL")
+    or "https://resultfast-backend.onrender.com"
+).rstrip("/")
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_TTL_SECONDS = 180
 KNOWLEDGE_TIMEOUT_SECONDS = 8
@@ -126,6 +131,44 @@ def _lead_is_complete(name: str | None, phone: str | None, intent_summary: str |
     return bool(_has_meaningful_name(name) and phone and _has_meaningful_intent(intent_summary))
 
 
+def _classify_intent(message: str) -> str:
+    lowered = message.lower()
+    if any(token in lowered for token in ("cancel my order", "cancel order", "show me the payment qr", "payment qr", "how to pay", "upi", "invoice", "order id")):
+        return "action_support"
+    if any(token in lowered for token in ("i want to buy", "buy this", "book this", "place order", "order now", "purchase", "i want this")):
+        return "transactional"
+    return "inquiry"
+
+
+def _extract_email(text: str) -> str | None:
+    match = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", text)
+    return match.group(0) if match else None
+
+
+def _extract_billing_address(text: str) -> str | None:
+    match = re.search(r"(?:address|billing address)\s*[:\-]?\s*(.+)", text, flags=re.I)
+    if match:
+        return sanitize_text(match.group(1), max_length=300)
+    if len(text.split()) > 6 and any(token in text.lower() for token in ("road", "street", "nagar", "city", "address")):
+        return sanitize_text(text, max_length=300)
+    return None
+
+
+def _extract_amount(text: str) -> float | None:
+    match = re.search(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)", text, flags=re.I)
+    if not match:
+        return None
+    try:
+        return float(match.group(1).replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _extract_order_id(text: str) -> str | None:
+    match = re.search(r"\b[0-9a-f]{8}-[0-9a-f-]{27,}\b", text, flags=re.I)
+    return match.group(0) if match else None
+
+
 async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> str:
     cache_key = f"system_prompt_{client_id}"
     cached_prompt = await get_cache_value(cache_key)
@@ -172,8 +215,9 @@ def _build_system_prompt(
         "6. If the phone number looks fake or like a placeholder (for example 1234567890), ask the visitor for a real reachable mobile number.\n"
         "7. Ignore unnecessary personal details that do not help the conversation.\n"
         "8. If remembered context is relevant, continue naturally from it.\n"
-        "9. Never invent unavailable business details.\n"
-        f"10. The current visitor page is: {page_context}\n\n"
+        "9. When knowledge includes image URLs, product links, article links, booking links, or payment links, format the reply cleanly using markdown links and image syntax when useful.\n"
+        "10. Never invent unavailable business details.\n"
+        f"11. The current visitor page is: {page_context}\n\n"
         f"Saved visitor memory:\n{memory_block}\n\n"
         f"Knowledge context:\n{context_block}"
     )
@@ -347,6 +391,105 @@ async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
         return []
 
 
+async def _handle_commerce_flow(
+    client: dict[str, Any],
+    session_id: str,
+    sanitized_user_message: str,
+    current_page: str | None,
+    session_memory: dict[str, Any],
+) -> dict[str, Any] | None:
+    intent_bucket = _classify_intent(sanitized_user_message)
+    remembered_name = sanitize_text(session_memory.get("visitor_name"), max_length=120) or None
+    remembered_phone = _normalize_phone(session_memory.get("visitor_phone"))
+    remembered_need = sanitize_text(session_memory.get("intent_summary"), max_length=300) or None
+
+    if intent_bucket == "action_support":
+        profile = await get_business_profile(client["client_id"])
+        lowered = sanitized_user_message.lower()
+        if any(token in lowered for token in ("payment qr", "how to pay", "upi", "show me the payment qr")) and profile:
+            qr_link = sanitize_text(profile.get("qr_image_url"), max_length=1000)
+            upi_id = sanitize_text(profile.get("upi_id"), max_length=120)
+            if qr_link or upi_id:
+                reply_lines = ["You can pay using the details below:"]
+                if upi_id:
+                    reply_lines.append(f"UPI ID: **{upi_id}**")
+                if qr_link:
+                    reply_lines.append(f"Scan this QR to pay: ![Payment QR]({qr_link})")
+                return {"reply": "\n\n".join(reply_lines), "lead_captured": False}
+
+        if "cancel" in lowered and "order" in lowered:
+            order_id = _extract_order_id(sanitized_user_message)
+            if order_id:
+                order = await cancel_order(client["client_id"], order_id)
+                if order:
+                    return {
+                        "reply": f"Your order `{order_id}` has been cancelled because it was still pending.",
+                        "lead_captured": False,
+                    }
+            if remembered_phone:
+                orders = await list_orders_by_phone(client["client_id"], remembered_phone)
+                if orders:
+                    cancelled = await cancel_order(client["client_id"], orders[0]["id"])
+                    if cancelled:
+                        return {
+                            "reply": f"Your latest pending order `{cancelled['id']}` has been cancelled.",
+                            "lead_captured": False,
+                        }
+            return {
+                "reply": "To cancel an order, please share your Order ID or the same phone number used during checkout.",
+                "lead_captured": False,
+            }
+
+        if "invoice" in lowered:
+            if remembered_phone:
+                orders = await list_orders_by_phone(client["client_id"], remembered_phone)
+                if orders and orders[0].get("invoice_pdf_url"):
+                    return {
+                        "reply": f"Here is your latest invoice: [Download Invoice]({orders[0]['invoice_pdf_url']})",
+                        "lead_captured": False,
+                    }
+            return {"reply": "Please share your order phone number or Order ID so I can find the invoice.", "lead_captured": False}
+
+    if intent_bucket == "transactional":
+        email = _extract_email(sanitized_user_message)
+        billing_address = _extract_billing_address(sanitized_user_message)
+        if not email or not billing_address:
+            return {
+                "reply": "Great! Please provide your email and billing address so I can generate your invoice.",
+                "lead_captured": False,
+            }
+        product_details = {
+            "request": sanitized_user_message,
+            "page_url": current_page,
+            "customer_name": remembered_name,
+            "customer_phone": remembered_phone,
+            "billing_email": email,
+            "billing_address": billing_address,
+            "service_needed": remembered_need or sanitized_user_message,
+        }
+        order = await create_order(
+            client["client_id"],
+            lead_id=(await get_lead_by_session(client["client_id"], session_id) or {}).get("id"),
+            product_details=product_details,
+            total_amount=_extract_amount(sanitized_user_message),
+            invoice_pdf_url=None,
+        )
+        if order:
+            await append_message(session_id, "system", f"Order created: {order['id']}", {"channel": "system"})
+            invoice_link = f"{PUBLIC_BACKEND_URL}/api/client/orders/{order['id']}/invoice/public?client_id={client['client_id']}"
+            return {
+                "reply": (
+                    f"Your order has been created successfully.\n\n"
+                    f"Order ID: **{order['id']}**\n"
+                    f"Invoice: [Download Invoice]({invoice_link})\n\n"
+                    "If you want, I can also show you the payment QR now."
+                ),
+                "lead_captured": False,
+            }
+
+    return None
+
+
 async def generate_ai_reply(
     client_id: str,
     session_id: str,
@@ -384,6 +527,11 @@ async def generate_ai_reply(
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
     session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
     contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
+
+    commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, session_memory)
+    if commerce_result is not None:
+        await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
+        return commerce_result
 
     messages: list[dict[str, Any]] = [
         {

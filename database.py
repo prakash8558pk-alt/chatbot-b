@@ -39,7 +39,19 @@ CLIENT_COLUMN_MIGRATIONS = {
 
 
 def _safe_table_name(table_name: str) -> str:
-    if table_name not in {"clients", "leads", "clients_new", "knowledge_sources", "knowledge_chunks", "knowledge_crawl_jobs"}:
+    if table_name not in {
+        "clients",
+        "leads",
+        "clients_new",
+        "knowledge_sources",
+        "knowledge_chunks",
+        "knowledge_crawl_jobs",
+        "business_profile",
+        "users",
+        "activity_logs",
+        "scheduled_tasks",
+        "knowledge_base",
+    }:
         raise ValueError("Unsupported table name.")
     return table_name
 
@@ -326,6 +338,7 @@ async def init_db() -> None:
             user_phone TEXT,
             intent_summary TEXT,
             chat_history_dump TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(client_id, session_id),
@@ -370,6 +383,100 @@ async def init_db() -> None:
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS business_profile (
+            client_id TEXT PRIMARY KEY,
+            admin_name TEXT,
+            whatsapp_number TEXT,
+            office_address TEXT,
+            support_email TEXT,
+            bank_account_number TEXT,
+            ifsc_code TEXT,
+            bank_name TEXT,
+            upi_id TEXT,
+            qr_image_url TEXT,
+            logo_image_url TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            name TEXT NOT NULL,
+            email TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS activity_logs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            lead_id TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            note TEXT,
+            timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (lead_id) REFERENCES leads (id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS scheduled_tasks (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            lead_id TEXT NOT NULL,
+            task_type TEXT NOT NULL,
+            scheduled_time TEXT NOT NULL,
+            is_completed INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (lead_id) REFERENCES leads (id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_base (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            url TEXT NOT NULL,
+            type TEXT NOT NULL,
+            extracted_data TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            last_crawled TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(client_id, url),
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS orders (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            lead_id TEXT,
+            product_details TEXT NOT NULL,
+            total_amount REAL,
+            payment_status TEXT NOT NULL DEFAULT 'Pending',
+            order_status TEXT NOT NULL DEFAULT 'Active',
+            invoice_pdf_url TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (lead_id) REFERENCES leads (id)
         )
         """
     )
@@ -552,14 +659,20 @@ async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
     order_clause = "ORDER BY datetime(created_at) DESC"
     if await _table_has_column("leads", "updated_at"):
         order_clause = "ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
+    where_clause = "WHERE client_id = ?"
+    if await _table_has_column("leads", "is_active"):
+        where_clause += " AND is_active = 1"
     return await fetch_all(
-        f"SELECT * FROM leads WHERE client_id = ? {order_clause}",
+        f"SELECT * FROM leads {where_clause} {order_clause}",
         (client_id,),
     )
 
 
 async def count_client_leads(client_id: str) -> int:
-    row = await fetch_one("SELECT COUNT(*) AS total FROM leads WHERE client_id = ?", (client_id,))
+    query = "SELECT COUNT(*) AS total FROM leads WHERE client_id = ?"
+    if await _table_has_column("leads", "is_active"):
+        query += " AND is_active = 1"
+    row = await fetch_one(query, (client_id,))
     return int(row["total"]) if row and row.get("total") is not None else 0
 
 
@@ -639,6 +752,21 @@ async def list_knowledge_chunks(client_id: str, page: int = 1, per_page: int = 2
     }
 
 
+async def list_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> list[dict[str, Any]]:
+    normalized_source_type = sanitize_text(source_type, max_length=50)
+    if not normalized_source_type:
+        return []
+    return await fetch_all(
+        """
+        SELECT *
+        FROM knowledge_chunks
+        WHERE client_id = ? AND source_type = ?
+        ORDER BY datetime(updated_at) DESC, updated_at DESC
+        """,
+        (client_id, normalized_source_type),
+    )
+
+
 async def get_knowledge_chunk(chunk_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM knowledge_chunks WHERE id = ?", (chunk_id,))
 
@@ -665,6 +793,16 @@ async def update_knowledge_chunk(
 
 async def delete_knowledge_chunk(chunk_id: str) -> None:
     await execute("DELETE FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def delete_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> None:
+    normalized_source_type = sanitize_text(source_type, max_length=50)
+    if not normalized_source_type:
+        return
+    await execute(
+        "DELETE FROM knowledge_chunks WHERE client_id = ? AND source_type = ?",
+        (client_id, normalized_source_type),
+    )
 
 
 async def create_knowledge_crawl_job(client_id: str, source_url: str) -> dict[str, Any]:
@@ -716,6 +854,285 @@ async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dic
         """,
         (client_id, safe_limit),
     )
+
+
+async def get_business_profile(client_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM business_profile WHERE client_id = ?", (client_id,))
+
+
+async def upsert_business_profile(
+    client_id: str,
+    *,
+    admin_name: str | None,
+    whatsapp_number: str | None,
+    office_address: str | None,
+    support_email: str | None,
+    bank_account_number: str | None,
+    ifsc_code: str | None,
+    bank_name: str | None,
+    upi_id: str | None,
+    qr_image_url: str | None,
+    logo_image_url: str | None,
+) -> dict[str, Any] | None:
+    await execute(
+        """
+        INSERT INTO business_profile (
+            client_id,
+            admin_name,
+            whatsapp_number,
+            office_address,
+            support_email,
+            bank_account_number,
+            ifsc_code,
+            bank_name,
+            upi_id,
+            qr_image_url,
+            logo_image_url,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id) DO UPDATE SET
+            admin_name = excluded.admin_name,
+            whatsapp_number = excluded.whatsapp_number,
+            office_address = excluded.office_address,
+            support_email = excluded.support_email,
+            bank_account_number = excluded.bank_account_number,
+            ifsc_code = excluded.ifsc_code,
+            bank_name = excluded.bank_name,
+            upi_id = excluded.upi_id,
+            qr_image_url = COALESCE(excluded.qr_image_url, business_profile.qr_image_url),
+            logo_image_url = COALESCE(excluded.logo_image_url, business_profile.logo_image_url),
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            client_id,
+            _normalize_text(admin_name, max_length=120),
+            _normalize_text(whatsapp_number, max_length=40),
+            _normalize_text(office_address, max_length=500),
+            _normalize_text(support_email, max_length=255),
+            _normalize_text(bank_account_number, max_length=80),
+            _normalize_text(ifsc_code, max_length=30),
+            _normalize_text(bank_name, max_length=120),
+            _normalize_text(upi_id, max_length=120),
+            _normalize_text(qr_image_url, max_length=1000),
+            _normalize_text(logo_image_url, max_length=1000),
+        ),
+    )
+    return await get_business_profile(client_id)
+
+
+async def create_user_record(client_id: str, role: str, name: str, email: str | None = None) -> dict[str, Any] | None:
+    user_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO users (id, client_id, role, name, email)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            user_id,
+            client_id,
+            sanitize_text(role, max_length=30) or "Agent",
+            _normalize_name(name),
+            _normalize_text(email, max_length=255),
+        ),
+    )
+    return await fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
+
+
+async def list_users(client_id: str) -> list[dict[str, Any]]:
+    return await fetch_all(
+        "SELECT * FROM users WHERE client_id = ? ORDER BY datetime(created_at) DESC, created_at DESC",
+        (client_id,),
+    )
+
+
+async def create_activity_log(client_id: str, lead_id: str, action_type: str, note: str | None) -> dict[str, Any] | None:
+    log_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO activity_logs (id, client_id, lead_id, action_type, note)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            client_id,
+            lead_id,
+            sanitize_text(action_type, max_length=50) or "Chat",
+            _normalize_text(note, max_length=2000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM activity_logs WHERE id = ?", (log_id,))
+
+
+async def list_activity_logs(client_id: str, lead_id: str) -> list[dict[str, Any]]:
+    return await fetch_all(
+        """
+        SELECT *
+        FROM activity_logs
+        WHERE client_id = ? AND lead_id = ?
+        ORDER BY datetime(timestamp) DESC, timestamp DESC
+        """,
+        (client_id, lead_id),
+    )
+
+
+async def create_scheduled_task(client_id: str, lead_id: str, task_type: str, scheduled_time: str) -> dict[str, Any] | None:
+    task_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO scheduled_tasks (id, client_id, lead_id, task_type, scheduled_time, is_completed)
+        VALUES (?, ?, ?, ?, ?, 0)
+        """,
+        (
+            task_id,
+            client_id,
+            lead_id,
+            sanitize_text(task_type, max_length=50) or "Follow_up_Call",
+            sanitize_text(scheduled_time, max_length=100) or scheduled_time,
+        ),
+    )
+    return await fetch_one("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,))
+
+
+async def list_scheduled_tasks(client_id: str, lead_id: str | None = None) -> list[dict[str, Any]]:
+    if lead_id:
+        return await fetch_all(
+            """
+            SELECT *
+            FROM scheduled_tasks
+            WHERE client_id = ? AND lead_id = ?
+            ORDER BY datetime(scheduled_time) ASC, scheduled_time ASC
+            """,
+            (client_id, lead_id),
+        )
+    return await fetch_all(
+        """
+        SELECT *
+        FROM scheduled_tasks
+        WHERE client_id = ?
+        ORDER BY datetime(scheduled_time) ASC, scheduled_time ASC
+        """,
+        (client_id,),
+    )
+
+
+async def complete_scheduled_task(task_id: str) -> dict[str, Any] | None:
+    await execute(
+        "UPDATE scheduled_tasks SET is_completed = 1 WHERE id = ?",
+        (task_id,),
+    )
+    return await fetch_one("SELECT * FROM scheduled_tasks WHERE id = ?", (task_id,))
+
+
+async def list_due_scheduled_tasks() -> list[dict[str, Any]]:
+    return await fetch_all(
+        """
+        SELECT
+            scheduled_tasks.*,
+            leads.user_name,
+            leads.user_phone,
+            leads.intent_summary
+        FROM scheduled_tasks
+        JOIN leads ON leads.id = scheduled_tasks.lead_id
+        WHERE scheduled_tasks.is_completed = 0
+          AND datetime(scheduled_tasks.scheduled_time) <= datetime('now')
+        ORDER BY datetime(scheduled_tasks.scheduled_time) ASC
+        """
+    )
+
+
+async def upsert_knowledge_base_item(client_id: str, url: str, item_type: str, extracted_data: dict[str, Any]) -> dict[str, Any] | None:
+    item_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO knowledge_base (id, client_id, url, type, extracted_data, is_active, last_crawled)
+        VALUES (?, ?, ?, ?, ?, 1, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id, url) DO UPDATE SET
+            type = excluded.type,
+            extracted_data = excluded.extracted_data,
+            is_active = 1,
+            last_crawled = CURRENT_TIMESTAMP
+        """,
+        (
+            item_id,
+            client_id,
+            _normalize_text(url, max_length=1000),
+            sanitize_text(item_type, max_length=50) or "Generic",
+            json.dumps(extracted_data, ensure_ascii=True),
+        ),
+    )
+    return await fetch_one(
+        "SELECT * FROM knowledge_base WHERE client_id = ? AND url = ?",
+        (client_id, _normalize_text(url, max_length=1000)),
+    )
+
+
+async def soft_delete_knowledge_base_item(client_id: str, url: str) -> None:
+    if await _table_has_column("knowledge_base", "is_active"):
+        await execute(
+            "UPDATE knowledge_base SET is_active = 0 WHERE client_id = ? AND url = ?",
+            (client_id, _normalize_text(url, max_length=1000)),
+        )
+
+
+async def create_order(
+    client_id: str,
+    lead_id: str | None,
+    product_details: dict[str, Any],
+    total_amount: float | None,
+    invoice_pdf_url: str | None = None,
+) -> dict[str, Any] | None:
+    order_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO orders (id, client_id, lead_id, product_details, total_amount, payment_status, order_status, invoice_pdf_url, is_active)
+        VALUES (?, ?, ?, ?, ?, 'Pending', 'Active', ?, 1)
+        """,
+        (
+            order_id,
+            client_id,
+            lead_id,
+            json.dumps(product_details, ensure_ascii=True),
+            total_amount,
+            _normalize_text(invoice_pdf_url, max_length=1000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM orders WHERE id = ?", (order_id,))
+
+
+async def get_order_by_id(client_id: str, order_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        "SELECT * FROM orders WHERE client_id = ? AND id = ? AND is_active = 1",
+        (client_id, sanitize_text(order_id, max_length=100)),
+    )
+
+
+async def list_orders_by_phone(client_id: str, phone_number: str) -> list[dict[str, Any]]:
+    normalized_phone = normalize_phone_number(phone_number)
+    if not normalized_phone:
+        return []
+    return await fetch_all(
+        """
+        SELECT orders.*, leads.user_phone, leads.user_name
+        FROM orders
+        LEFT JOIN leads ON leads.id = orders.lead_id
+        WHERE orders.client_id = ? AND orders.is_active = 1 AND leads.user_phone = ?
+        ORDER BY datetime(orders.created_at) DESC, orders.created_at DESC
+        """,
+        (client_id, normalized_phone),
+    )
+
+
+async def cancel_order(client_id: str, order_id: str) -> dict[str, Any] | None:
+    await execute(
+        """
+        UPDATE orders
+        SET order_status = 'Cancelled'
+        WHERE client_id = ? AND id = ? AND payment_status = 'Pending' AND is_active = 1
+        """,
+        (client_id, sanitize_text(order_id, max_length=100)),
+    )
+    return await get_order_by_id(client_id, order_id)
 
 
 async def list_lead_counts_for_last_7_days(client_id: str) -> list[dict[str, Any]]:
