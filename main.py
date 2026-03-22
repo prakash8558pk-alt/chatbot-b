@@ -410,7 +410,7 @@ ADMIN_CONNECTIONS: dict[str, set[WebSocket]] = defaultdict(set)
 
 @app.middleware("http")
 async def public_widget_cors(request: Request, call_next):
-    if request.url.path.startswith("/api/public/widget/"):
+    if request.url.path.startswith("/api/public/widget/") or request.url.path.startswith("/generate-audio"):
         headers = {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET, OPTIONS",
