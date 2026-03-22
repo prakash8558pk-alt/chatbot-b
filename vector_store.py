@@ -1,4 +1,5 @@
 import os
+import logging
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -8,6 +9,7 @@ from database import create_knowledge_chunks
 from env_loader import load_backend_env
 
 load_backend_env()
+logger = logging.getLogger(__name__)
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 vector_index = None
@@ -125,12 +127,23 @@ async def embed_knowledge(client_id: str, text: str, source: str, source_type: s
 
     chunks = chunk_text(text)
     created_chunks = await create_knowledge_chunks(client_id, source, source_type, chunks)
-    indexed_chunks = await upsert_knowledge_records(created_chunks)
-    response: dict[str, Any] = {"indexed_chunks": len(created_chunks), "vector_synced": indexed_chunks, "source": source}
+    indexed_chunks = 0
+    warning_messages: list[str] = []
+
     if openai_client is None:
-        response["warning"] = "OpenAI is not configured."
+        warning_messages.append("OpenAI is not configured.")
     elif vector_index is None:
-        response["warning"] = "Vector index is not configured."
+        warning_messages.append("Vector index is not configured.")
+    else:
+        try:
+            indexed_chunks = await upsert_knowledge_records(created_chunks)
+        except Exception:  # noqa: BLE001
+            logger.exception("Knowledge vector sync failed for client %s source %s", client_id, source)
+            warning_messages.append("Knowledge saved to database, but AI vector sync failed.")
+
+    response: dict[str, Any] = {"indexed_chunks": len(created_chunks), "vector_synced": indexed_chunks, "source": source}
+    if warning_messages:
+        response["warning"] = " ".join(warning_messages)
     return response
 
 

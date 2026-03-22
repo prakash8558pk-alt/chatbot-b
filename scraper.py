@@ -18,6 +18,13 @@ load_backend_env()
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 
 
+def _normalize_domain(hostname: str) -> str:
+    normalized = (hostname or "").strip().lower()
+    if normalized.startswith("www."):
+        normalized = normalized[4:]
+    return normalized
+
+
 def _extract_json_ld(soup: BeautifulSoup) -> list[dict]:
     items: list[dict] = []
     for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
@@ -226,26 +233,29 @@ async def _extract_high_signal_text(raw_text: str) -> str:
     if openai_client is None:
         return cleanse_untrusted_text(candidate_text, max_length=24000)
 
-    completion = await openai_client.chat.completions.create(
-        model="gpt-4o-mini",
-        temperature=0.1,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are a ruthless data extractor. Analyze the provided HTML text. "
-                    "IGNORE all navigation links, footers, disclaimers, cookie policies, and irrelevant filler. "
-                    "Extract ONLY the core business value: Products, Pricing, Features, and FAQs. "
-                    "Format them as distinct, high-signal, bite-sized factual chunks."
-                ),
-            },
-            {
-                "role": "user",
-                "content": candidate_text[:24000],
-            },
-        ],
-    )
-    return (completion.choices[0].message.content or "").strip()
+    try:
+        completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.1,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a ruthless data extractor. Analyze the provided HTML text. "
+                        "IGNORE all navigation links, footers, disclaimers, cookie policies, and irrelevant filler. "
+                        "Extract ONLY the core business value: Products, Pricing, Features, and FAQs. "
+                        "Format them as distinct, high-signal, bite-sized factual chunks."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": candidate_text[:24000],
+                },
+            ],
+        )
+        return (completion.choices[0].message.content or "").strip()
+    except Exception:  # noqa: BLE001
+        return cleanse_untrusted_text(candidate_text, max_length=24000)
 
 
 def _format_header_footer_block(header_footer: dict[str, object]) -> str:
@@ -342,17 +352,24 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
     target_url = (url or "").strip()
     if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
-    target_domain = (urlparse(target_url).hostname or "").lower().strip()
+    target_domain = _normalize_domain(urlparse(target_url).hostname or "")
     if not target_domain:
         raise HTTPException(status_code=400, detail="Provide a valid website domain.")
 
     try:
         await asyncio.sleep(2)
-        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as http_client:
+        async with httpx.AsyncClient(
+            timeout=25.0,
+            follow_redirects=True,
+            headers={
+                "User-Agent": "TrainingAI-Crawler/1.0 (+https://trainingai.in)",
+                "Accept-Language": "en-IN,en;q=0.9",
+            },
+        ) as http_client:
             response = await http_client.get(target_url)
             response.raise_for_status()
             final_url = str(response.url)
-            final_domain = (urlparse(final_url).hostname or "").lower().strip()
+            final_domain = _normalize_domain(urlparse(final_url).hostname or "")
             if final_domain != target_domain:
                 raise HTTPException(status_code=400, detail="Crawler can only process the exact domain you entered.")
 

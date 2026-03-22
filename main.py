@@ -1124,22 +1124,28 @@ async def upload_knowledge(
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
 
-    result = await embed_knowledge(
-        client_id=current_client["client_id"],
-        text=extracted_text,
-        source=asset_url or "manual-entry",
-        source_type="file" if file is not None else "url" if asset_url else "text",
-    )
-    if result.get("indexed_chunks", 0):
-        source_type = "file" if file is not None else "url" if asset_url else "text"
-        await record_knowledge_source(current_client["client_id"], source_type, asset_url or file.filename or "manual-entry")
-        await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    return {
-        "status": "indexed",
-        "asset_url": asset_url or None,
-        "indexed_chunks": result.get("indexed_chunks", 0),
-        "warning": result.get("warning"),
-    }
+    try:
+        result = await embed_knowledge(
+            client_id=current_client["client_id"],
+            text=extracted_text,
+            source=asset_url or "manual-entry",
+            source_type="file" if file is not None else "url" if asset_url else "text",
+        )
+        if result.get("indexed_chunks", 0):
+            source_type = "file" if file is not None else "url" if asset_url else "text"
+            await record_knowledge_source(current_client["client_id"], source_type, asset_url or file.filename or "manual-entry")
+            await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+        return {
+            "status": "indexed",
+            "asset_url": asset_url or None,
+            "indexed_chunks": result.get("indexed_chunks", 0),
+            "warning": result.get("warning"),
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Knowledge save failed for client %s.", current_client["client_id"])
+        raise HTTPException(status_code=500, detail="Knowledge save failed before AI sync completed.") from exc
 
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
