@@ -221,7 +221,7 @@ def _build_system_prompt(
         f"Preferred tone: {tone}.\n"
         f"Guardrails: {guardrails}\n\n"
         "Follow these operating rules:\n"
-        "1. Stay concise and business-focused.\n"
+        "1. Sound natural and human, like a real helpful teammate talking to the visitor.\n"
         "2. Use the knowledge context when it helps.\n"
         "3. If the lead shows intent, ask for or confirm only the missing details among name, phone number, and the work/reason they need help with.\n"
         "4. Remember only high-value details: visitor name, phone number, and what work they need help with.\n"
@@ -229,9 +229,11 @@ def _build_system_prompt(
         "6. If the phone number looks fake or like a placeholder (for example 1234567890), ask the visitor for a real reachable mobile number.\n"
         "7. Ignore unnecessary personal details that do not help the conversation.\n"
         "8. If remembered context is relevant, continue naturally from it and do not repeatedly ask for the same name, phone number, or need.\n"
-        "9. When knowledge includes image URLs, product links, article links, booking links, or payment links, format the reply cleanly using markdown links and image syntax when useful.\n"
-        "10. Never invent unavailable business details.\n"
-        f"11. The current visitor page is: {page_context}\n\n"
+        "9. Keep replies short by default: usually 1 to 3 short sentences unless the visitor asks for more detail.\n"
+        "10. Avoid robotic phrases, filler, or formal repetition.\n"
+        "11. When knowledge includes image URLs, product links, article links, booking links, or payment links, format the reply cleanly using markdown links and image syntax when useful.\n"
+        "12. Never invent unavailable business details.\n"
+        f"13. The current visitor page is: {page_context}\n\n"
         f"Saved visitor memory:\n{memory_block}\n\n"
         f"Knowledge context:\n{context_block}"
     )
@@ -346,11 +348,11 @@ async def generate_tts_audio_bytes(text: str) -> bytes:
 
     response = await asyncio.wait_for(
         openai_client.audio.speech.create(
-            model="gpt-4o-mini-tts",
+            model="tts-1",
             voice="alloy",
             input=sanitized_text,
             response_format="mp3",
-            instructions="Speak in a warm, clear, natural customer-support voice.",
+            speed=1.15,
         ),
         timeout=TTS_TIMEOUT_SECONDS,
     )
@@ -365,13 +367,13 @@ async def _fallback_chat_reply(
     try:
         completion = await _create_chat_completion(
             model="gpt-4o-mini",
-            temperature=0.3,
+            temperature=0.2,
             messages=[
                 {
                     "role": "system",
                     "content": (
                         f"You are the AI assistant for {client.get('business_name') or 'the business'}. "
-                        "Reply clearly, briefly, and helpfully. Do not use tools."
+                        "Reply naturally, briefly, and like a real human support person. Keep it short. Do not use tools."
                     ),
                 },
                 {
