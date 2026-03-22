@@ -8,6 +8,8 @@ from chat_memory import redis
 DEFAULT_RATE_LIMIT = 120
 AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 240
+SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
+SUPER_ADMIN_ME_RATE_LIMIT = 120
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 180
 WINDOW_SECONDS = 60
@@ -39,6 +41,14 @@ async def rate_limit_request(request: Request) -> None:
 
     if path == "/api/auth/me":
         await _check_rate_limit(f"api-auth-me:{client_host}", AUTH_ME_RATE_LIMIT)
+        return
+
+    if path == "/api/super-admin/me":
+        await _check_rate_limit(f"api-super-admin-me:{client_host}", SUPER_ADMIN_ME_RATE_LIMIT)
+        return
+
+    if path == "/api/super-admin/login":
+        await _check_rate_limit(f"api-super-admin-login:{client_host}", SUPER_ADMIN_LOGIN_RATE_LIMIT)
         return
 
     if path in {"/api/auth/login", "/api/auth/register", "/api/auth/check-phone"}:

@@ -230,10 +230,10 @@ async def get_current_client_by_id(client_id: str) -> dict[str, Any] | None:
 
 
 async def login_super_admin(payload: SuperAdminLoginPayload) -> dict[str, str]:
-    email = (payload.email or "").strip()
+    email = (payload.email or "").strip().lower()
     password = payload.password or ""
     admin = await get_super_admin_by_email(email)
-    if not admin or not verify_super_admin_password(password, admin.get("password_hash")):
+    if not admin or not int(admin.get("is_active") or 0) or not verify_super_admin_password(password, admin.get("password_hash")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid super admin email or password.")
     token = create_super_admin_access_token(admin["id"])
     return {
