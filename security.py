@@ -5,7 +5,11 @@ from fastapi import HTTPException, Request, WebSocket, status
 
 from chat_memory import redis
 
-RATE_LIMIT = 20
+DEFAULT_RATE_LIMIT = 120
+AUTH_RATE_LIMIT = 40
+AUTH_ME_RATE_LIMIT = 240
+WEBSOCKET_IP_RATE_LIMIT = 120
+WEBSOCKET_SESSION_RATE_LIMIT = 180
 WINDOW_SECONDS = 60
 TAG_BLOCKLIST = re.compile(r"(?is)<\s*(script|iframe|object|embed|style|link|meta)[^>]*>.*?<\s*/\s*\1\s*>")
 TAG_STRIPPER = re.compile(r"(?is)<[^>]+>")
@@ -14,41 +18,52 @@ SQLI_BLOCKLIST = re.compile(r"(?is)\b(or\s+1\s*=\s*1|union\s+select)\b|--")
 EVENT_HANDLER_BLOCKLIST = re.compile(r"(?is)<\s*img[^>]*onerror\s*=|onload\s*=|onclick\s*=")
 
 
-async def _check_rate_limit(identifier: str) -> None:
+async def _check_rate_limit(identifier: str, limit: int) -> None:
     if redis is None:
         return
     key = f"ratelimit:{identifier}"
     count = await redis.incr(key)
     if int(count) == 1:
         await redis.expire(key, WINDOW_SECONDS)
-    if int(count) > RATE_LIMIT:
+    if int(count) > limit:
         raise HTTPException(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit exceeded. Maximum {RATE_LIMIT} requests per minute.",
+            detail=f"Rate limit exceeded. Maximum {limit} requests per minute.",
         )
 
 
 async def rate_limit_request(request: Request) -> None:
     client_host = request.client.host if request.client else "unknown"
-    await _check_rate_limit(f"api-ip:{client_host}")
+    path = (request.url.path or "").strip().lower()
+    method = (request.method or "GET").upper()
+
+    if path == "/api/auth/me":
+        await _check_rate_limit(f"api-auth-me:{client_host}", AUTH_ME_RATE_LIMIT)
+        return
+
+    if path in {"/api/auth/login", "/api/auth/register", "/api/auth/check-phone"}:
+        await _check_rate_limit(f"api-auth:{method}:{path}:{client_host}", AUTH_RATE_LIMIT)
+        return
+
+    await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
 
 
 async def rate_limit_session(session_id: str, source: str | None = None) -> None:
     scope = source or "session"
-    await _check_rate_limit(f"chat:{scope}:{session_id}")
+    await _check_rate_limit(f"chat:{scope}:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
 
 
 async def rate_limit_websocket_message(websocket: WebSocket, session_id: str) -> bool:
     try:
         client_host = websocket.client.host if websocket.client else "unknown"
-        await _check_rate_limit(f"ws-ip:{client_host}")
-        await _check_rate_limit(f"ws-session:{session_id}")
+        await _check_rate_limit(f"ws-ip:{client_host}", WEBSOCKET_IP_RATE_LIMIT)
+        await _check_rate_limit(f"ws-session:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
         return True
     except HTTPException:
         await websocket.send_json(
             {
                 "type": "system",
-                "content": f"Rate limit reached. Please wait before sending more than {RATE_LIMIT} messages per minute.",
+                "content": f"Rate limit reached. Please wait before sending more messages this minute.",
             }
         )
         return False
