@@ -10,7 +10,16 @@ from passlib.context import CryptContext
 from pydantic import BaseModel
 
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
-from database import create_client, get_client_by_id, get_client_by_phone_number, normalize_phone_number
+from database import (
+    create_client,
+    ensure_client_billing,
+    get_client_by_id,
+    get_client_by_phone_number,
+    get_super_admin_by_email,
+    get_super_admin_by_id,
+    normalize_phone_number,
+    verify_super_admin_password,
+)
 from env_loader import load_backend_env
 
 load_backend_env()
@@ -22,6 +31,7 @@ AUTH_CACHE_TTL_SECONDS = 300
 MPIN_REGEX = re.compile(r"^\d{6}$")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
+super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
@@ -46,6 +56,18 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     client_id: str
     business_name: str
+
+
+class SuperAdminLoginPayload(BaseModel):
+    email: str
+    password: str
+
+
+class SuperAdminTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    admin_id: str
+    name: str
 
 
 def _client_cache_key(client_id: str) -> str:
@@ -82,7 +104,13 @@ def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> bool:
 
 def create_access_token(client_id: str) -> str:
     expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload = {"sub": client_id, "exp": expires_at}
+    payload = {"sub": client_id, "role": "client", "exp": expires_at}
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def create_super_admin_access_token(admin_id: str) -> str:
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    payload = {"sub": admin_id, "role": "super_admin", "exp": expires_at}
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
@@ -95,7 +123,7 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         client_id = payload.get("sub")
-        if not client_id:
+        if payload.get("role") not in {None, "client"} or not client_id:
             raise credentials_error
     except JWTError as exc:
         raise credentials_error from exc
@@ -108,8 +136,29 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     client = await get_client_by_id(str(client_id))
     if not client:
         raise credentials_error
+    await ensure_client_billing(str(client_id))
     await set_json_cache(cache_key, client, AUTH_CACHE_TTL_SECONDS)
     return client
+
+
+async def decode_super_admin_access_token(token: str) -> dict[str, Any]:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired super admin token.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        admin_id = payload.get("sub")
+        if payload.get("role") != "super_admin" or not admin_id:
+            raise credentials_error
+    except JWTError as exc:
+        raise credentials_error from exc
+
+    admin = await get_super_admin_by_id(str(admin_id))
+    if not admin or not int(admin.get("is_active") or 0):
+        raise credentials_error
+    return admin
 
 
 async def check_phone_exists(payload: CheckPhonePayload) -> dict[str, bool]:
@@ -136,6 +185,7 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
         name=payload.name,
         m_pin_hash=_hash_m_pin(payload.m_pin),
     )
+    await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     token = create_access_token(client["client_id"])
@@ -152,6 +202,7 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
     if not client or not _verify_m_pin(payload.m_pin, client.get("m_pin_hash")):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
 
+    await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     token = create_access_token(client["client_id"])
@@ -176,3 +227,21 @@ async def get_current_client(token: Annotated[str, Depends(oauth2_scheme)]) -> d
 
 async def get_current_client_by_id(client_id: str) -> dict[str, Any] | None:
     return await get_client_by_id(client_id)
+
+
+async def login_super_admin(payload: SuperAdminLoginPayload) -> dict[str, str]:
+    email = (payload.email or "").strip()
+    password = payload.password or ""
+    admin = await get_super_admin_by_email(email)
+    if not admin or not verify_super_admin_password(password, admin.get("password_hash")):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid super admin email or password.")
+    token = create_super_admin_access_token(admin["id"])
+    return {
+        "access_token": token,
+        "admin_id": admin["id"],
+        "name": admin["name"],
+    }
+
+
+async def get_current_super_admin(token: Annotated[str, Depends(super_admin_oauth2_scheme)]) -> dict[str, Any]:
+    return await decode_super_admin_access_token(token)

@@ -28,12 +28,16 @@ from auth import (
     CheckPhonePayload,
     LoginPayload,
     RegisterPayload,
+    SuperAdminLoginPayload,
+    SuperAdminTokenResponse,
     TokenResponse,
     check_phone_exists,
     decode_access_token,
     get_current_client,
+    get_current_super_admin,
     invalidate_client_auth_cache,
     login_client,
+    login_super_admin,
     register_client,
 )
 from chat_memory import (
@@ -55,6 +59,8 @@ from chat_memory import (
     close_redis_connection,
 )
 from database import (
+    activate_paid_plan,
+    block_client_access,
     count_client_leads,
     count_knowledge_sources,
     close_database_resources,
@@ -65,12 +71,16 @@ from database import (
     create_scheduled_task,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
+    ensure_client_billing,
     get_business_profile,
+    get_client_billing_snapshot,
     get_client_by_id,
     get_knowledge_chunk,
     get_order_by_id,
+    get_super_admin_by_id,
     init_db,
     list_activity_logs,
+    list_all_client_accounts,
     list_due_scheduled_tasks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
@@ -79,8 +89,11 @@ from database import (
     list_client_leads,
     list_scheduled_tasks,
     record_knowledge_source,
+    sync_client_billing_state,
+    unblock_client_access,
     upsert_knowledge_base_item,
     upsert_business_profile,
+    update_super_admin_credentials,
     update_knowledge_chunk,
     update_knowledge_crawl_job,
     update_client_profile,
@@ -446,6 +459,25 @@ class ScheduledTaskPayload(BaseModel):
     scheduled_time: str
 
 
+class BillingCheckoutPayload(BaseModel):
+    plan_code: str
+    success_url: str | None = None
+    cancel_url: str | None = None
+
+
+class SuperAdminAccessPayload(BaseModel):
+    plan_code: str = "monthly"
+    duration_months: int = 1
+    action: str = "approve"
+    note: str | None = None
+
+
+class SuperAdminCredentialPayload(BaseModel):
+    email: str
+    name: str
+    password: str | None = None
+
+
 def _cache_key_client_me(client_id: str) -> str:
     return f"client:{client_id}:me"
 
@@ -542,8 +574,9 @@ async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
     return {"items": await list_knowledge_crawl_jobs(client_id)}
 
 
-def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
+async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
+    billing = await get_client_billing_snapshot(client["client_id"])
     return {
         "client_id": client["client_id"],
         "name": sanitize_text(client.get("name"), max_length=120) or None,
@@ -559,7 +592,21 @@ def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or None,
         "tone": sanitize_text(client.get("tone"), max_length=50),
         "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
+        "billing": billing,
     }
+
+
+async def _ensure_client_access(current_client: dict[str, Any]) -> dict[str, Any]:
+    billing = await ensure_client_billing(current_client["client_id"])
+    if billing.get("access_blocked"):
+        raise HTTPException(
+            status_code=402,
+            detail={
+                "message": "Your free trial or paid plan is inactive. Please renew billing to continue.",
+                "billing": billing,
+            },
+        )
+    return billing
 
 
 async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
@@ -632,13 +679,81 @@ async def login(payload: LoginPayload) -> dict[str, str]:
     return await login_client(payload)
 
 
+@app.post("/api/super-admin/login", response_model=SuperAdminTokenResponse, dependencies=[Depends(rate_limit_request)])
+async def super_admin_login(payload: SuperAdminLoginPayload) -> dict[str, str]:
+    return await login_super_admin(payload)
+
+
+@app.get("/api/super-admin/me", dependencies=[Depends(rate_limit_request)])
+async def super_admin_me(current_admin: dict = Depends(get_current_super_admin)) -> dict:
+    return {
+        "id": current_admin["id"],
+        "email": sanitize_text(current_admin.get("email"), max_length=255),
+        "name": sanitize_text(current_admin.get("name"), max_length=120),
+    }
+
+
+@app.get("/api/super-admin/clients", dependencies=[Depends(rate_limit_request)])
+async def super_admin_clients(current_admin: dict = Depends(get_current_super_admin)) -> dict:
+    _ = current_admin
+    return {"items": await list_all_client_accounts()}
+
+
+@app.post("/api/super-admin/clients/{client_id}/access", dependencies=[Depends(rate_limit_request)])
+async def super_admin_manage_access(
+    client_id: str,
+    payload: SuperAdminAccessPayload,
+    current_admin: dict = Depends(get_current_super_admin),
+) -> dict:
+    _ = current_admin
+    client = await get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    action = (payload.action or "approve").strip().lower()
+    if action == "block":
+        billing = await block_client_access(client_id, payload.note)
+    elif action == "unblock":
+        billing = await unblock_client_access(client_id)
+    else:
+        safe_duration = min(max(payload.duration_months, 1), 12)
+        billing = await activate_paid_plan(client_id, payload.plan_code, safe_duration)
+    await _invalidate_client_read_caches(client_id, phone_number=client.get("phone_number"))
+    return {"client_id": client_id, "billing": billing}
+
+
+@app.put("/api/super-admin/account", dependencies=[Depends(rate_limit_request)])
+async def super_admin_update_account(
+    payload: SuperAdminCredentialPayload,
+    current_admin: dict = Depends(get_current_super_admin),
+) -> dict:
+    updated = await update_super_admin_credentials(
+        current_admin["id"],
+        email=payload.email,
+        name=payload.name,
+        password=payload.password,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="Super admin account not found.")
+    return {
+        "id": updated["id"],
+        "email": sanitize_text(updated.get("email"), max_length=255),
+        "name": sanitize_text(updated.get("name"), max_length=120),
+    }
+
+
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
 async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
     return await _get_or_set_json_cache(
         _cache_key_client_me(current_client["client_id"]),
-        READ_CACHE_LONG_TTL_SECONDS,
+        READ_CACHE_SHORT_TTL_SECONDS,
         lambda: _serialize_client(current_client),
     )
+
+
+@app.get("/api/client/billing/status", dependencies=[Depends(rate_limit_request)])
+async def get_billing_status(current_client: dict = Depends(get_current_client)) -> dict:
+    billing = await sync_client_billing_state(current_client["client_id"])
+    return {"item": billing}
 
 
 @app.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
@@ -652,7 +767,7 @@ async def save_settings(payload: SettingsPayload, current_client: dict = Depends
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
-    return _serialize_client(updated_client)
+    return await _serialize_client(updated_client)
 
 
 
@@ -672,7 +787,7 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
     else:
         await delete_cache_value(cache_key)
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
-    return _serialize_client(updated_client)
+    return await _serialize_client(updated_client)
 
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
@@ -684,7 +799,7 @@ async def save_integrations(payload: IntegrationPayload, current_client: dict = 
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
-    return _serialize_client(updated_client)
+    return await _serialize_client(updated_client)
 
 
 @app.put("/api/client/widget-settings", dependencies=[Depends(rate_limit_request)])
@@ -697,7 +812,7 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
-    return _serialize_client(updated_client)
+    return await _serialize_client(updated_client)
 
 
 @app.get("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
@@ -752,6 +867,7 @@ async def save_business_profile(
 
 @app.get("/api/client/leads", dependencies=[Depends(rate_limit_request)])
 async def get_leads(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     return await _get_or_set_json_cache(
         _cache_key_client_leads(current_client["client_id"]),
         READ_CACHE_MEDIUM_TTL_SECONDS,
@@ -858,6 +974,7 @@ async def generate_order_invoice_public(order_id: str, client_id: str = Query(..
 
 @app.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])
 async def get_analytics(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     return await _get_or_set_json_cache(
         _cache_key_client_analytics(current_client["client_id"]),
         READ_CACHE_MEDIUM_TTL_SECONDS,
@@ -867,6 +984,7 @@ async def get_analytics(current_client: dict = Depends(get_current_client)) -> d
 
 @app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])
 async def get_dashboard_overview(current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
+    await _ensure_client_access(current_client)
     payload = await _get_or_set_json_cache(
         _cache_key_client_dashboard(current_client["client_id"]),
         READ_CACHE_SHORT_TTL_SECONDS,
@@ -877,11 +995,13 @@ async def get_dashboard_overview(current_client: dict = Depends(get_current_clie
 
 @app.get("/api/client/live-chat/sessions", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_sessions(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     return {"items": await list_active_sessions(current_client["client_id"])}
 
 
 @app.get("/api/client/live-chat/history", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_history(session_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     sessions = await list_active_sessions(current_client["client_id"])
     if not any(session.get("session_id") == session_id for session in sessions):
         raise HTTPException(status_code=404, detail="Session not found.")
@@ -940,6 +1060,7 @@ async def upload_knowledge(
     text: str | None = Form(default=None),
     source_url: str | None = Form(default=None),
 ) -> dict:
+    await _ensure_client_access(current_client)
     asset_url = _validate_admin_text(source_url, field_name="Source URL", max_length=1000) or ""
     extracted_text = _validate_admin_text(text, field_name="Knowledge text", max_length=20000) or ""
 
@@ -976,6 +1097,7 @@ async def upload_knowledge(
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
 async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     safe_url = _validate_admin_text(payload.url, field_name="Target website URL", max_length=1000)
     try:
         job = await create_knowledge_crawl_job(current_client["client_id"], safe_url or "")
@@ -1019,6 +1141,7 @@ async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depend
 
 @app.get("/api/client/knowledge/jobs", dependencies=[Depends(rate_limit_request)])
 async def get_knowledge_jobs(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     return await _get_or_set_json_cache(
         _cache_key_knowledge_jobs(current_client["client_id"]),
         READ_CACHE_SHORT_TTL_SECONDS,
@@ -1032,6 +1155,7 @@ async def get_knowledge_chunks(
     per_page: int = Query(default=25, ge=1, le=100),
     current_client: dict = Depends(get_current_client),
 ) -> dict:
+    await _ensure_client_access(current_client)
     return await _get_or_set_json_cache(
         _cache_key_knowledge_chunks(current_client["client_id"], page, per_page),
         READ_CACHE_SHORT_TTL_SECONDS,
@@ -1045,6 +1169,7 @@ async def save_knowledge_chunk(
     payload: KnowledgeChunkPayload,
     current_client: dict = Depends(get_current_client),
 ) -> dict:
+    await _ensure_client_access(current_client)
     chunk = await get_knowledge_chunk(chunk_id)
     if not chunk or chunk.get("client_id") != current_client["client_id"]:
         raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
@@ -1065,6 +1190,7 @@ async def save_knowledge_chunk(
 
 @app.delete("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
 async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
     chunk = await get_knowledge_chunk(chunk_id)
     if not chunk or chunk.get("client_id") != current_client["client_id"]:
         raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
@@ -1081,6 +1207,17 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
 @app.websocket("/ws/chat/{client_id}/{session_id}")
 async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
     await websocket.accept()
+    billing = await sync_client_billing_state(client_id)
+    if billing.get("access_blocked"):
+        await _safe_send(
+            websocket,
+            {
+                "type": "assistant",
+                "content": "This workspace is temporarily unavailable because the trial or plan has expired.",
+            },
+        )
+        await websocket.close(code=1008)
+        return
     client_ip = websocket.client.host if websocket.client else "unknown"
     VISITOR_CONNECTIONS[session_id] = websocket
     VISITOR_CLIENTS[session_id] = client_id

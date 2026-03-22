@@ -4,10 +4,12 @@ import re
 import sqlite3
 import uuid
 from asyncio import Lock, to_thread
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
 from env_loader import load_backend_env
+from passlib.context import CryptContext
 from security import sanitize_text
 
 try:
@@ -23,6 +25,18 @@ TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 
 DB_INIT_LOCK = Lock()
 REMOTE_CLIENT = None
+SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["bcrypt"], deprecated="auto")
+DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "prnk8p@gmail.com")
+DEFAULT_SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "prnk8p@#P")
+DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
+TRIAL_DAYS = 7
+PLAN_PRICES = {
+    "trial": 0,
+    "monthly": 500,
+    "quarterly": 1499,
+    "half_yearly": 2499,
+    "yearly": 3999,
+}
 
 CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "name"): "ALTER TABLE clients ADD COLUMN name TEXT",
@@ -47,10 +61,13 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_chunks",
         "knowledge_crawl_jobs",
         "business_profile",
+        "client_billing",
         "users",
+        "super_admins",
         "activity_logs",
         "scheduled_tasks",
         "knowledge_base",
+        "orders",
     }:
         raise ValueError("Unsupported table name.")
     return table_name
@@ -188,6 +205,36 @@ def _normalize_widget_color(value: str | None) -> str:
     if len(candidate) == 7 and candidate.startswith("#") and all(character in "0123456789abcdefABCDEF" for character in candidate[1:]):
         return candidate
     return "#007bff"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _to_iso(value: datetime | None) -> str | None:
+    if value is None:
+        return None
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_datetime(value: str | None) -> datetime | None:
+    candidate = (value or "").strip()
+    if not candidate:
+        return None
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _normalize_plan_code(value: str | None) -> str:
+    candidate = (value or "").strip().lower()
+    if candidate not in PLAN_PRICES:
+        return "trial"
+    return candidate
 
 
 async def _ensure_column(table_name: str, column_name: str) -> None:
@@ -407,6 +454,26 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS client_billing (
+            client_id TEXT PRIMARY KEY,
+            plan_code TEXT NOT NULL DEFAULT 'trial',
+            billing_status TEXT NOT NULL DEFAULT 'trial_active',
+            trial_started_at TEXT,
+            trial_ends_at TEXT,
+            current_period_start TEXT,
+            current_period_end TEXT,
+            payment_required INTEGER NOT NULL DEFAULT 0,
+            access_blocked INTEGER NOT NULL DEFAULT 0,
+            blocked_reason TEXT,
+            approved_months INTEGER NOT NULL DEFAULT 0,
+            last_payment_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -415,6 +482,19 @@ async def init_db() -> None:
             email TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS super_admins (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            name TEXT NOT NULL,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
@@ -480,6 +560,11 @@ async def init_db() -> None:
         )
         """
     )
+    await ensure_super_admin_account(
+        email=DEFAULT_SUPER_ADMIN_EMAIL,
+        password=DEFAULT_SUPER_ADMIN_PASSWORD,
+        name=DEFAULT_SUPER_ADMIN_NAME,
+    )
 
 
 async def create_client(
@@ -537,6 +622,7 @@ async def create_client(
     client = await get_client_by_phone_number(normalized_phone_number)
     if client is None:
         raise ValueError("Unable to create client.")
+    await ensure_client_billing(client["client_id"])
     return client
 
 
@@ -549,6 +635,190 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
 
 async def get_client_by_id(client_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM clients WHERE client_id = ?", (client_id,))
+
+
+async def get_client_billing(client_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM client_billing WHERE client_id = ?", (client_id,))
+
+
+def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
+    now = _utc_now()
+    trial_ends_at = _parse_datetime((row or {}).get("trial_ends_at"))
+    current_period_end = _parse_datetime((row or {}).get("current_period_end"))
+    access_blocked = bool((row or {}).get("access_blocked"))
+    payment_required = bool((row or {}).get("payment_required"))
+    billing_status = sanitize_text((row or {}).get("billing_status"), max_length=50) or "trial_active"
+    active_until = current_period_end or trial_ends_at
+    if access_blocked:
+        billing_status = "blocked"
+        payment_required = True
+    elif current_period_end and current_period_end >= now:
+        billing_status = "active"
+        payment_required = False
+    elif trial_ends_at and trial_ends_at >= now:
+        billing_status = "trial_active"
+        payment_required = False
+    else:
+        billing_status = "payment_due"
+        payment_required = True
+    days_remaining = 0
+    if active_until:
+        days_remaining = max(0, int((active_until - now).total_seconds() // 86400))
+    return {
+        "plan_code": _normalize_plan_code((row or {}).get("plan_code")),
+        "billing_status": billing_status,
+        "trial_started_at": (row or {}).get("trial_started_at"),
+        "trial_ends_at": (row or {}).get("trial_ends_at"),
+        "current_period_start": (row or {}).get("current_period_start"),
+        "current_period_end": (row or {}).get("current_period_end"),
+        "payment_required": payment_required,
+        "access_blocked": access_blocked or billing_status == "payment_due",
+        "blocked_reason": sanitize_text((row or {}).get("blocked_reason"), max_length=255) or None,
+        "approved_months": int((row or {}).get("approved_months") or 0),
+        "last_payment_at": (row or {}).get("last_payment_at"),
+        "days_remaining": days_remaining,
+        "active_until": _to_iso(active_until),
+        "plan_price_inr": PLAN_PRICES.get(_normalize_plan_code((row or {}).get("plan_code")), 0),
+    }
+
+
+async def ensure_client_billing(client_id: str) -> dict[str, Any]:
+    existing = await get_client_billing(client_id)
+    if existing:
+        return _build_billing_snapshot(existing)
+    trial_started_at = _utc_now()
+    trial_ends_at = trial_started_at + timedelta(days=TRIAL_DAYS)
+    await execute(
+        """
+        INSERT INTO client_billing (
+            client_id,
+            plan_code,
+            billing_status,
+            trial_started_at,
+            trial_ends_at,
+            payment_required,
+            access_blocked,
+            approved_months,
+            updated_at
+        )
+        VALUES (?, 'trial', 'trial_active', ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)
+        """,
+        (client_id, _to_iso(trial_started_at), _to_iso(trial_ends_at)),
+    )
+    created = await get_client_billing(client_id)
+    return _build_billing_snapshot(created)
+
+
+async def get_client_billing_snapshot(client_id: str) -> dict[str, Any]:
+    existing = await get_client_billing(client_id)
+    if not existing:
+        return await ensure_client_billing(client_id)
+    return _build_billing_snapshot(existing)
+
+
+async def sync_client_billing_state(client_id: str) -> dict[str, Any]:
+    existing = await get_client_billing(client_id)
+    if not existing:
+        return await ensure_client_billing(client_id)
+    snapshot = _build_billing_snapshot(existing)
+    await execute(
+        """
+        UPDATE client_billing
+        SET billing_status = ?, payment_required = ?, access_blocked = ?, blocked_reason = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            snapshot["billing_status"],
+            1 if snapshot["payment_required"] else 0,
+            1 if snapshot["access_blocked"] else 0,
+            snapshot["blocked_reason"] or ("Trial expired. Upgrade required." if snapshot["billing_status"] == "payment_due" else None),
+            client_id,
+        ),
+    )
+    refreshed = await get_client_billing(client_id)
+    return _build_billing_snapshot(refreshed)
+
+
+async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dict[str, Any]:
+    safe_plan_code = _normalize_plan_code(plan_code)
+    safe_months = max(months, 1)
+    now = _utc_now()
+    current = await get_client_billing(client_id)
+    if not current:
+        await ensure_client_billing(client_id)
+        current = await get_client_billing(client_id)
+    current_period_end = _parse_datetime((current or {}).get("current_period_end"))
+    base_time = current_period_end if current_period_end and current_period_end > now else now
+    next_end = base_time + timedelta(days=30 * safe_months)
+    await execute(
+        """
+        UPDATE client_billing
+        SET plan_code = ?, billing_status = 'active', current_period_start = ?, current_period_end = ?, payment_required = 0,
+            access_blocked = 0, blocked_reason = NULL, approved_months = ?, last_payment_at = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (safe_plan_code, _to_iso(now), _to_iso(next_end), safe_months, _to_iso(now), client_id),
+    )
+    await update_subscription_status(client_id, "active")
+    return await sync_client_billing_state(client_id)
+
+
+async def block_client_access(client_id: str, reason: str | None) -> dict[str, Any]:
+    await ensure_client_billing(client_id)
+    await execute(
+        """
+        UPDATE client_billing
+        SET access_blocked = 1, payment_required = 1, billing_status = 'blocked', blocked_reason = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (_normalize_text(reason, max_length=255) or "Blocked by super admin.", client_id),
+    )
+    await update_subscription_status(client_id, "blocked")
+    return await sync_client_billing_state(client_id)
+
+
+async def unblock_client_access(client_id: str) -> dict[str, Any]:
+    await ensure_client_billing(client_id)
+    await execute(
+        """
+        UPDATE client_billing
+        SET access_blocked = 0, blocked_reason = NULL, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (client_id,),
+    )
+    return await sync_client_billing_state(client_id)
+
+
+async def list_all_client_accounts() -> list[dict[str, Any]]:
+    rows = await fetch_all(
+        """
+        SELECT
+            clients.client_id,
+            clients.name,
+            clients.business_name,
+            clients.phone_number,
+            clients.email,
+            clients.subscription_status,
+            client_billing.plan_code,
+            client_billing.billing_status,
+            client_billing.trial_ends_at,
+            client_billing.current_period_end,
+            client_billing.payment_required,
+            client_billing.access_blocked,
+            client_billing.blocked_reason,
+            client_billing.approved_months,
+            client_billing.updated_at
+        FROM clients
+        LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
+        ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
+        """
+    )
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        billing_snapshot = await get_client_billing_snapshot(row["client_id"])
+        items.append({**row, "billing": billing_snapshot})
+    return items
 
 
 async def get_client_by_email(email: str | None) -> dict[str, Any] | None:
@@ -653,6 +923,82 @@ async def update_subscription_status(client_id: str, subscription_status: str) -
         (sanitize_text(subscription_status, max_length=50) or "trial", client_id),
     )
     return await get_client_by_id(client_id)
+
+
+async def ensure_super_admin_account(email: str, password: str, name: str) -> dict[str, Any] | None:
+    safe_email = _normalize_text(email, max_length=255)
+    safe_name = _normalize_name(name)
+    safe_password = (password or "").strip()
+    if not safe_email or not safe_password:
+        return None
+    existing = await fetch_one("SELECT * FROM super_admins WHERE email = ?", (safe_email,))
+    if existing:
+        if not existing.get("password_hash"):
+            password_hash = SUPER_ADMIN_PASSWORD_CONTEXT.hash(safe_password)
+            await execute(
+                """
+                UPDATE super_admins
+                SET password_hash = ?, name = ?, is_active = 1, updated_at = CURRENT_TIMESTAMP
+                WHERE email = ?
+                """,
+                (password_hash, safe_name, safe_email),
+            )
+            return await fetch_one("SELECT * FROM super_admins WHERE email = ?", (safe_email,))
+        return existing
+    admin_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO super_admins (id, email, password_hash, name, is_active)
+        VALUES (?, ?, ?, ?, 1)
+        """,
+        (admin_id, safe_email, SUPER_ADMIN_PASSWORD_CONTEXT.hash(safe_password), safe_name),
+    )
+    return await fetch_one("SELECT * FROM super_admins WHERE id = ?", (admin_id,))
+
+
+async def get_super_admin_by_email(email: str) -> dict[str, Any] | None:
+    safe_email = _normalize_text(email, max_length=255)
+    if not safe_email:
+        return None
+    return await fetch_one("SELECT * FROM super_admins WHERE email = ?", (safe_email,))
+
+
+async def get_super_admin_by_id(admin_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM super_admins WHERE id = ?", (sanitize_text(admin_id, max_length=100),))
+
+
+def verify_super_admin_password(password: str, password_hash: str | None) -> bool:
+    if not password_hash or not password:
+        return False
+    return SUPER_ADMIN_PASSWORD_CONTEXT.verify(password, password_hash)
+
+
+async def update_super_admin_credentials(admin_id: str, *, email: str, password: str | None, name: str) -> dict[str, Any] | None:
+    existing = await get_super_admin_by_id(admin_id)
+    if not existing:
+        return None
+    safe_email = _normalize_text(email, max_length=255) or existing["email"]
+    safe_name = _normalize_name(name) or existing["name"]
+    if password:
+        password_hash = SUPER_ADMIN_PASSWORD_CONTEXT.hash(password.strip())
+        await execute(
+            """
+            UPDATE super_admins
+            SET email = ?, password_hash = ?, name = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (safe_email, password_hash, safe_name, admin_id),
+        )
+    else:
+        await execute(
+            """
+            UPDATE super_admins
+            SET email = ?, name = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (safe_email, safe_name, admin_id),
+        )
+    return await get_super_admin_by_id(admin_id)
 
 
 async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
