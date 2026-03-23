@@ -9,6 +9,7 @@ from jose import JWTError, jwt
 from passlib.context import CryptContext
 from pydantic import BaseModel
 
+from chat_memory import redis
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
     create_client,
@@ -29,6 +30,8 @@ JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
 AUTH_CACHE_TTL_SECONDS = 300
 MPIN_REGEX = re.compile(r"^\d{6}$")
+FAILED_AUTH_MAX_ATTEMPTS = 5
+FAILED_AUTH_WINDOW_SECONDS = 15 * 60
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
@@ -76,6 +79,36 @@ def _client_cache_key(client_id: str) -> str:
 
 def _phone_cache_key(phone_number: str) -> str:
     return f"auth:phone:{phone_number}"
+
+
+def _client_failed_login_key(phone_number: str) -> str:
+    return f"auth:failed:client:{phone_number}"
+
+
+def _super_admin_failed_login_key(email: str) -> str:
+    return f"auth:failed:super-admin:{email}"
+
+
+async def _ensure_not_locked(key: str, message: str) -> None:
+    if redis is None:
+        return
+    attempts = await redis.get(key)
+    if attempts is not None and int(attempts) >= FAILED_AUTH_MAX_ATTEMPTS:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
+
+
+async def _record_failed_auth_attempt(key: str) -> None:
+    if redis is None:
+        return
+    count = await redis.incr(key)
+    if int(count) == 1:
+        await redis.expire(key, FAILED_AUTH_WINDOW_SECONDS)
+
+
+async def _clear_failed_auth_attempts(key: str) -> None:
+    if redis is None:
+        return
+    await redis.delete(key)
 
 
 def _validate_phone_number(phone_number: str) -> str:
@@ -198,10 +231,14 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
 
 async def login_client(payload: LoginPayload) -> dict[str, str]:
     phone_number = _validate_phone_number(payload.phone_number)
+    failed_key = _client_failed_login_key(phone_number)
+    await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
     client = await get_client_by_phone_number(phone_number)
     if not client or not _verify_m_pin(payload.m_pin, client.get("m_pin_hash")):
+        await _record_failed_auth_attempt(failed_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
 
+    await _clear_failed_auth_attempts(failed_key)
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
@@ -232,9 +269,13 @@ async def get_current_client_by_id(client_id: str) -> dict[str, Any] | None:
 async def login_super_admin(payload: SuperAdminLoginPayload) -> dict[str, str]:
     email = (payload.email or "").strip().lower()
     password = payload.password or ""
+    failed_key = _super_admin_failed_login_key(email)
+    await _ensure_not_locked(failed_key, "Too many failed super admin login attempts. Please wait and try again.")
     admin = await get_super_admin_by_email(email)
     if not admin or not int(admin.get("is_active") or 0) or not verify_super_admin_password(password, admin.get("password_hash")):
+        await _record_failed_auth_attempt(failed_key)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid super admin email or password.")
+    await _clear_failed_auth_attempts(failed_key)
     token = create_super_admin_access_token(admin["id"])
     return {
         "access_token": token,

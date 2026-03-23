@@ -10,8 +10,10 @@ AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 240
 SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
 SUPER_ADMIN_ME_RATE_LIMIT = 120
+WIDGET_UPLOAD_RATE_LIMIT = 12
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 180
+WEBSOCKET_CONNECT_RATE_LIMIT = 40
 WINDOW_SECONDS = 60
 TAG_BLOCKLIST = re.compile(r"(?is)<\s*(script|iframe|object|embed|style|link|meta)[^>]*>.*?<\s*/\s*\1\s*>")
 TAG_STRIPPER = re.compile(r"(?is)<[^>]+>")
@@ -55,6 +57,10 @@ async def rate_limit_request(request: Request) -> None:
         await _check_rate_limit(f"api-auth:{method}:{path}:{client_host}", AUTH_RATE_LIMIT)
         return
 
+    if path.startswith("/api/public/widget/") and path.endswith("/upload"):
+        await _check_rate_limit(f"api-widget-upload:{client_host}", WIDGET_UPLOAD_RATE_LIMIT)
+        return
+
     await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
 
 
@@ -76,6 +82,20 @@ async def rate_limit_websocket_message(websocket: WebSocket, session_id: str) ->
                 "content": f"Rate limit reached. Please wait before sending more messages this minute.",
             }
         )
+        return False
+
+
+async def rate_limit_websocket_connect(websocket: WebSocket, scope: str) -> bool:
+    try:
+        client_host = websocket.client.host if websocket.client else "unknown"
+        await _check_rate_limit(f"ws-connect-ip:{client_host}", WEBSOCKET_CONNECT_RATE_LIMIT)
+        await _check_rate_limit(f"ws-connect-scope:{scope}", WEBSOCKET_CONNECT_RATE_LIMIT)
+        return True
+    except HTTPException:
+        try:
+            await websocket.close(code=1013)
+        except Exception:  # noqa: BLE001
+            return False
         return False
 
 

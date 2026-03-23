@@ -108,7 +108,14 @@ from database import (
 from env_loader import load_backend_env
 from payment import router as payment_router
 from scraper import scrape_website_to_knowledge
-from security import cleanse_untrusted_text, ensure_safe_text_input, rate_limit_request, rate_limit_websocket_message, sanitize_text
+from security import (
+    cleanse_untrusted_text,
+    ensure_safe_text_input,
+    rate_limit_request,
+    rate_limit_websocket_connect,
+    rate_limit_websocket_message,
+    sanitize_text,
+)
 from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 
@@ -170,6 +177,12 @@ def _safe_widget_color(value: str | None) -> str:
 
 ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+WIDGET_ALLOWED_FILENAME_EXTENSIONS = {
+    "image/jpeg": {".jpg", ".jpeg"},
+    "image/png": {".png"},
+    "image/webp": {".webp"},
+    "application/pdf": {".pdf"},
+}
 
 
 def _validate_admin_text(value: str | None, *, field_name: str, max_length: int) -> str | None:
@@ -252,6 +265,10 @@ async def _upload_secure_widget_asset(file: UploadFile, client_id: str) -> tuple
     allowed_types = ALLOWED_IMAGE_MIME_TYPES | {"application/pdf"}
     if provided_type not in allowed_types or detected_type not in allowed_types or provided_type != detected_type:
         raise HTTPException(status_code=400, detail="Only JPEG, PNG, WEBP, or PDF files are allowed.")
+    extension = Path((file.filename or "").strip()).suffix.lower()
+    allowed_extensions = WIDGET_ALLOWED_FILENAME_EXTENSIONS.get(detected_type, set())
+    if not extension or extension not in allowed_extensions:
+        raise HTTPException(status_code=400, detail="The uploaded file extension does not match the detected file type.")
 
     upload_result = await asyncio.to_thread(
         cloudinary.uploader.upload,
@@ -1285,6 +1302,7 @@ async def get_widget_history(client_id: str, session_id: str = Query(default="")
 
 @app.post("/api/public/widget/{client_id}/upload", dependencies=[Depends(rate_limit_request)])
 async def upload_widget_asset(
+    request: Request,
     client_id: str,
     file: UploadFile = File(...),
     session_id: str = Form(default=""),
@@ -1292,6 +1310,9 @@ async def upload_widget_asset(
     client = await get_client_by_id(client_id)
     if not client:
         raise HTTPException(status_code=404, detail="Client not found.")
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
     safe_session_id = sanitize_text(session_id, max_length=120)
     asset_url, asset_type = await _upload_secure_widget_asset(file, client_id)
     if safe_session_id:
@@ -1459,6 +1480,8 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
 @app.websocket("/ws/chat/{client_id}/{session_id}")
 async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
     await websocket.accept()
+    if not await rate_limit_websocket_connect(websocket, f"widget:{client_id}:{session_id}"):
+        return
     current_client = await get_client_by_id(client_id)
     if not current_client:
         await websocket.close(code=1008)
@@ -1663,6 +1686,8 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
         return
 
     await websocket.accept()
+    if not await rate_limit_websocket_connect(websocket, f"admin:{client_id}"):
+        return
     ADMIN_CONNECTIONS[client_id].add(websocket)
     try:
         await _send_session_snapshot(client_id)
