@@ -27,6 +27,7 @@ from chat_memory import (
 )
 from crm_integration import send_crm_lead
 from database import cancel_order, create_order, get_business_profile, get_client_by_id, get_lead_by_session, get_order_by_id, list_orders_by_phone, save_lead
+from database import list_recent_widget_uploads
 from env_loader import load_backend_env
 from security import sanitize_text
 from telegram import send_telegram_message
@@ -281,6 +282,7 @@ def _build_system_prompt(
     session_memory: dict[str, Any],
     contact_memory: dict[str, Any],
     ip_memory: dict[str, Any],
+    recent_uploads: list[dict[str, Any]],
     language_instruction: str,
 ) -> str:
     tone = (client.get("tone") or "professional").strip().lower()
@@ -306,6 +308,12 @@ def _build_system_prompt(
         memory_lines.append(f"Remembered visitor phone from IP history (up to 5 days): {ip_memory['visitor_phone']}")
     if ip_memory.get("intent_summary"):
         memory_lines.append(f"Remembered visitor need from IP history (up to 5 days): {ip_memory['intent_summary']}")
+    for upload in recent_uploads[:5]:
+        asset_url = sanitize_text(upload.get("asset_url"), max_length=1000)
+        asset_type = sanitize_text(upload.get("asset_type"), max_length=80) or "file"
+        original_name = sanitize_text(upload.get("original_name"), max_length=255) or "attachment"
+        if asset_url:
+            memory_lines.append(f"Recent uploaded asset: {original_name} ({asset_type}) -> {asset_url}")
     memory_block = "\n".join(memory_lines) if memory_lines else "No useful visitor memory saved yet."
     return (
         f"{system_prompt}\n\n"
@@ -553,6 +561,7 @@ async def _handle_commerce_flow(
     sanitized_user_message: str,
     current_page: str | None,
     session_memory: dict[str, Any],
+    recent_uploads: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     intent_bucket = _classify_intent(sanitized_user_message)
     remembered_name = sanitize_text(session_memory.get("visitor_name"), max_length=120) or None
@@ -562,6 +571,22 @@ async def _handle_commerce_flow(
     if intent_bucket == "action_support":
         profile = await get_business_profile(client["client_id"])
         lowered = sanitized_user_message.lower()
+        if any(token in lowered for token in ("photo", "image", "pic", "screenshot", "document", "pdf", "file", "show upload", "show image")):
+            if recent_uploads:
+                latest_upload = recent_uploads[0]
+                asset_url = sanitize_text(latest_upload.get("asset_url"), max_length=1000)
+                asset_type = sanitize_text(latest_upload.get("asset_type"), max_length=80) or ""
+                original_name = sanitize_text(latest_upload.get("original_name"), max_length=255) or "attachment"
+                if asset_url:
+                    if asset_type == "application/pdf":
+                        return {
+                            "reply": f"Yeh latest document hai: [{original_name}]({asset_url})",
+                            "lead_captured": False,
+                        }
+                    return {
+                        "reply": f"Yeh latest image hai: ![{original_name}]({asset_url})",
+                        "lead_captured": False,
+                    }
         if any(token in lowered for token in ("payment qr", "how to pay", "upi", "show me the payment qr")) and profile:
             qr_link = sanitize_text(profile.get("qr_image_url"), max_length=1000)
             upi_id = sanitize_text(profile.get("upi_id"), max_length=120)
@@ -694,6 +719,7 @@ async def generate_ai_reply(
     context_chunks = context_result if isinstance(context_result, list) else []
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
     contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
+    recent_uploads = await list_recent_widget_uploads(client_id, session_id)
     merged_name = _pick_memory_value(
         session_memory.get("visitor_name"),
         contact_memory.get("visitor_name"),
@@ -737,7 +763,7 @@ async def generate_ai_reply(
             await append_message(session_id, "assistant", cached_reply, {"status": "cached-fast-reply"})
             return {"reply": cached_reply, "lead_captured": False}
 
-    commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory)
+    commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory, recent_uploads)
     if commerce_result is not None:
         await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
         return commerce_result
@@ -753,6 +779,7 @@ async def generate_ai_reply(
                 merged_memory,
                 contact_memory,
                 ip_memory,
+                recent_uploads,
                 language_instruction,
             ),
         }

@@ -66,6 +66,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_crawl_jobs",
         "business_profile",
         "widget_preferences",
+        "widget_uploads",
         "client_billing",
         "users",
         "super_admins",
@@ -480,6 +481,20 @@ async def init_db() -> None:
             teaser_text TEXT,
             welcome_mode TEXT NOT NULL DEFAULT 'smart',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS widget_uploads (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            asset_url TEXT NOT NULL,
+            asset_type TEXT NOT NULL,
+            original_name TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
@@ -966,6 +981,49 @@ async def update_widget_settings(
 
 async def get_widget_preferences(client_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM widget_preferences WHERE client_id = ?", (client_id,))
+
+
+async def create_widget_upload(
+    client_id: str,
+    session_id: str,
+    asset_url: str,
+    asset_type: str,
+    original_name: str | None = None,
+) -> dict[str, Any] | None:
+    upload_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO widget_uploads (id, client_id, session_id, asset_url, asset_type, original_name)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            upload_id,
+            client_id,
+            sanitize_text(session_id, max_length=120) or session_id,
+            _normalize_text(asset_url, max_length=1000),
+            sanitize_text(asset_type, max_length=80) or "application/octet-stream",
+            _normalize_text(original_name, max_length=255),
+        ),
+    )
+    return await fetch_one("SELECT * FROM widget_uploads WHERE id = ?", (upload_id,))
+
+
+async def list_recent_widget_uploads(client_id: str, session_id: str, limit: int = 8) -> list[dict[str, Any]]:
+    safe_limit = min(max(limit, 1), 20)
+    return await fetch_all(
+        """
+        SELECT *
+        FROM widget_uploads
+        WHERE client_id = ? AND session_id = ?
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ?
+        """,
+        (
+            client_id,
+            sanitize_text(session_id, max_length=120) or session_id,
+            safe_limit,
+        ),
+    )
 
 
 async def update_crm_webhook(client_id: str, crm_webhook_url: str | None) -> dict[str, Any] | None:

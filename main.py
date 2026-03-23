@@ -69,6 +69,7 @@ from database import (
     create_knowledge_crawl_job,
     create_order,
     create_scheduled_task,
+    create_widget_upload,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
     ensure_client_billing,
@@ -1217,6 +1218,13 @@ async def upload_widget_asset(
     safe_session_id = sanitize_text(session_id, max_length=120)
     asset_url, asset_type = await _upload_secure_widget_asset(file, client_id)
     if safe_session_id:
+        await create_widget_upload(
+            client_id=client_id,
+            session_id=safe_session_id,
+            asset_url=asset_url,
+            asset_type=asset_type,
+            original_name=sanitize_text(file.filename, max_length=120) or "attachment",
+        )
         await append_message(
             safe_session_id,
             "system",
