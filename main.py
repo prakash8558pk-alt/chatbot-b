@@ -70,6 +70,7 @@ from database import (
     create_order,
     create_scheduled_task,
     create_widget_upload,
+    get_plan_leads_limit,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
     ensure_client_billing,
@@ -678,6 +679,20 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
     billing = await get_client_billing_snapshot(client["client_id"])
     widget_preferences = await get_widget_preferences(client["client_id"]) or {}
+    leads_limit = int(billing.get("leads_limit") or 0)
+    leads_used = await count_client_leads(client["client_id"]) if leads_limit > 0 else 0
+    effective_billing = {
+        **billing,
+        "leads_limit": leads_limit,
+        "leads_used": leads_used,
+    }
+    if billing.get("billing_status") == "active" and leads_limit > 0 and leads_used >= leads_limit:
+        effective_billing = {
+            **effective_billing,
+            "payment_required": True,
+            "access_blocked": True,
+            "blocked_reason": f"Lead limit reached ({leads_used}/{leads_limit}).",
+        }
     return {
         "client_id": client["client_id"],
         "name": sanitize_text(client.get("name"), max_length=120) or None,
@@ -697,12 +712,30 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "widget_welcome_mode": sanitize_text(widget_preferences.get("welcome_mode"), max_length=20) or "smart",
         "tone": sanitize_text(client.get("tone"), max_length=50),
         "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
-        "billing": billing,
+        "billing": effective_billing,
     }
 
 
 async def _ensure_client_access(current_client: dict[str, Any]) -> dict[str, Any]:
-    billing = await ensure_client_billing(current_client["client_id"])
+    billing = await sync_client_billing_state(current_client["client_id"])
+    leads_limit = int(billing.get("leads_limit") or 0)
+    if billing.get("billing_status") == "active" and leads_limit > 0:
+        leads_used = await count_client_leads(current_client["client_id"])
+        if leads_used >= leads_limit:
+            raise HTTPException(
+                status_code=402,
+                detail={
+                    "message": "Your lead limit has been reached. Please renew or upgrade your plan to continue.",
+                    "billing": {
+                        **billing,
+                        "payment_required": True,
+                        "access_blocked": True,
+                        "blocked_reason": f"Lead limit reached ({leads_used}/{leads_limit}).",
+                        "leads_limit": leads_limit,
+                        "leads_used": leads_used,
+                    },
+                },
+            )
     if billing.get("access_blocked"):
         raise HTTPException(
             status_code=402,
@@ -1382,13 +1415,18 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
 @app.websocket("/ws/chat/{client_id}/{session_id}")
 async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> None:
     await websocket.accept()
-    billing = await sync_client_billing_state(client_id)
-    if billing.get("access_blocked"):
+    current_client = await get_client_by_id(client_id)
+    if not current_client:
+        await websocket.close(code=1008)
+        return
+    try:
+        billing = await _ensure_client_access(current_client)
+    except HTTPException:
         await _safe_send(
             websocket,
             {
                 "type": "assistant",
-                "content": "This workspace is temporarily unavailable because the trial or plan has expired.",
+                "content": "This workspace is temporarily unavailable because the plan is inactive or the lead limit has been reached.",
             },
         )
         await websocket.close(code=1008)

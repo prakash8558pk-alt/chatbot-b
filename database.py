@@ -710,6 +710,15 @@ async def get_client_billing(client_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM client_billing WHERE client_id = ?", (client_id,))
 
 
+def get_plan_leads_limit(plan_code: str | None) -> int:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized == "pro":
+        return 150
+    if normalized == "agency":
+        return 2000
+    return 0
+
+
 def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
     now = _utc_now()
     trial_ends_at = _parse_datetime((row or {}).get("trial_ends_at"))
@@ -749,6 +758,7 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "days_remaining": days_remaining,
         "active_until": _to_iso(active_until),
         "plan_price_inr": PLAN_PRICES.get(normalized_plan_code, 0),
+        "leads_limit": get_plan_leads_limit(normalized_plan_code),
     }
 
 
