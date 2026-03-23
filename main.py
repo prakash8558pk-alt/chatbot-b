@@ -19,6 +19,7 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.responses import JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfgen import canvas
@@ -119,16 +120,41 @@ READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
 HUMAN_MODE_IDLE_TIMEOUT_SECONDS = 120
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
-ALLOWED_ORIGINS = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "http://localhost:3001",
-    "http://127.0.0.1:3001",
-    "https://trainingai.in",
-    "https://www.trainingai.in",
-    "https://resultfast-frontend.vercel.app",
-    "https://result-fast-frontend.vercel.app",
-]
+def _parse_csv_env(value: str | None) -> list[str]:
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def _load_allowed_origins() -> list[str]:
+    defaults = [
+        "http://localhost:3000",
+        "http://127.0.0.1:3000",
+        "http://localhost:3001",
+        "http://127.0.0.1:3001",
+        "https://trainingai.in",
+        "https://www.trainingai.in",
+        "https://resultfast-frontend.vercel.app",
+        "https://result-fast-frontend.vercel.app",
+    ]
+    return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("CORS_ALLOWED_ORIGINS"))))
+
+
+def _load_allowed_hosts() -> list[str]:
+    defaults = [
+        "trainingai.in",
+        "www.trainingai.in",
+        "resultfast-backend.onrender.com",
+        "localhost",
+        "127.0.0.1",
+        "*.vercel.app",
+        "*.onrender.com",
+    ]
+    return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("ALLOWED_HOSTS"))))
+
+
+ALLOWED_ORIGINS = _load_allowed_origins()
+ALLOWED_HOSTS = _load_allowed_hosts()
 SCHEDULER = AsyncIOScheduler(timezone="Asia/Kolkata")
 STARTUP_READY = asyncio.Event()
 STARTUP_ERROR: str | None = None
@@ -433,11 +459,12 @@ async def lifespan(_: FastAPI):
     await close_vector_resources()
 
 
-app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan)
+app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=ALLOWED_ORIGINS,
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=None,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -449,6 +476,23 @@ app.include_router(whatsapp_router)
 VISITOR_CONNECTIONS: dict[str, WebSocket] = {}
 VISITOR_CLIENTS: dict[str, str] = {}
 ADMIN_CONNECTIONS: dict[str, set[WebSocket]] = defaultdict(set)
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = (request.url.path or "").strip().lower()
+
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+
+    if path.startswith("/api/") or path in {"/health"}:
+        response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
+        response.headers.setdefault("Cache-Control", "no-store")
+
+    return response
 
 
 @app.middleware("http")
