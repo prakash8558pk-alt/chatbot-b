@@ -532,7 +532,7 @@ class BillingCheckoutPayload(BaseModel):
 
 
 class SuperAdminAccessPayload(BaseModel):
-    plan_code: str = "monthly"
+    plan_code: str = "pro"
     duration_months: int = 1
     action: str = "approve"
     note: str | None = None

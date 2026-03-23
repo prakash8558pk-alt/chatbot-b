@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import re
 import sqlite3
@@ -36,10 +37,18 @@ DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
 TRIAL_DAYS = 7
 PLAN_PRICES = {
     "trial": 0,
-    "monthly": 500,
-    "quarterly": 1499,
-    "half_yearly": 2499,
-    "yearly": 3999,
+    "pro": 199,
+    "agency": 499,
+}
+PLAN_CODE_ALIASES = {
+    "free": "trial",
+    "trial": "trial",
+    "monthly": "pro",
+    "pro": "pro",
+    "quarterly": "agency",
+    "half_yearly": "agency",
+    "yearly": "agency",
+    "agency": "agency",
 }
 
 CLIENT_COLUMN_MIGRATIONS = {
@@ -252,9 +261,7 @@ def _parse_datetime(value: str | None) -> datetime | None:
 
 def _normalize_plan_code(value: str | None) -> str:
     candidate = (value or "").strip().lower()
-    if candidate not in PLAN_PRICES:
-        return "trial"
-    return candidate
+    return PLAN_CODE_ALIASES.get(candidate, "trial")
 
 
 async def _ensure_column(table_name: str, column_name: str) -> None:
@@ -521,6 +528,21 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS cashfree_payments (
+            id TEXT PRIMARY KEY,
+            cf_order_id TEXT NOT NULL UNIQUE,
+            client_id TEXT NOT NULL,
+            plan_tier TEXT NOT NULL,
+            order_amount INTEGER NOT NULL,
+            payment_source TEXT NOT NULL DEFAULT 'cashfree',
+            paid_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -710,9 +732,10 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         payment_required = True
     days_remaining = 0
     if active_until:
-        days_remaining = max(0, int((active_until - now).total_seconds() // 86400))
+        days_remaining = max(0, math.ceil((active_until - now).total_seconds() / 86400))
+    normalized_plan_code = _normalize_plan_code((row or {}).get("plan_code"))
     return {
-        "plan_code": _normalize_plan_code((row or {}).get("plan_code")),
+        "plan_code": normalized_plan_code,
         "billing_status": billing_status,
         "trial_started_at": (row or {}).get("trial_started_at"),
         "trial_ends_at": (row or {}).get("trial_ends_at"),
@@ -725,7 +748,7 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "last_payment_at": (row or {}).get("last_payment_at"),
         "days_remaining": days_remaining,
         "active_until": _to_iso(active_until),
-        "plan_price_inr": PLAN_PRICES.get(_normalize_plan_code((row or {}).get("plan_code")), 0),
+        "plan_price_inr": PLAN_PRICES.get(normalized_plan_code, 0),
     }
 
 
@@ -783,7 +806,16 @@ async def sync_client_billing_state(client_id: str) -> dict[str, Any]:
         ),
     )
     refreshed = await get_client_billing(client_id)
-    return _build_billing_snapshot(refreshed)
+    snapshot = _build_billing_snapshot(refreshed)
+    subscription_status = "trial"
+    if snapshot["billing_status"] == "active":
+        subscription_status = snapshot["plan_code"]
+    elif snapshot["billing_status"] == "blocked":
+        subscription_status = "blocked"
+    elif snapshot["billing_status"] == "payment_due":
+        subscription_status = "payment_due"
+    await update_subscription_status(client_id, subscription_status)
+    return snapshot
 
 
 async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dict[str, Any]:
@@ -806,7 +838,7 @@ async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dic
         """,
         (safe_plan_code, _to_iso(now), _to_iso(next_end), safe_months, _to_iso(now), client_id),
     )
-    await update_subscription_status(client_id, "active")
+    await update_subscription_status(client_id, safe_plan_code)
     return await sync_client_billing_state(client_id)
 
 
@@ -834,7 +866,12 @@ async def unblock_client_access(client_id: str) -> dict[str, Any]:
         """,
         (client_id,),
     )
-    return await sync_client_billing_state(client_id)
+    snapshot = await sync_client_billing_state(client_id)
+    if snapshot["billing_status"] == "active":
+        await update_subscription_status(client_id, snapshot["plan_code"])
+    elif snapshot["billing_status"] == "trial_active":
+        await update_subscription_status(client_id, "trial")
+    return snapshot
 
 
 async def list_all_client_accounts() -> list[dict[str, Any]]:
@@ -855,9 +892,23 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
             client_billing.access_blocked,
             client_billing.blocked_reason,
             client_billing.approved_months,
-            client_billing.updated_at
+            client_billing.last_payment_at,
+            client_billing.updated_at,
+            latest_payment.cf_order_id AS last_cf_order_id,
+            latest_payment.order_amount AS last_payment_amount,
+            latest_payment.payment_source AS last_payment_source,
+            latest_payment.paid_at AS last_paid_at
         FROM clients
         LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
+        LEFT JOIN (
+            SELECT p1.client_id, p1.cf_order_id, p1.order_amount, p1.payment_source, p1.paid_at
+            FROM cashfree_payments p1
+            INNER JOIN (
+                SELECT client_id, MAX(paid_at) AS latest_paid_at
+                FROM cashfree_payments
+                GROUP BY client_id
+            ) p2 ON p2.client_id = p1.client_id AND p2.latest_paid_at = p1.paid_at
+        ) latest_payment ON latest_payment.client_id = clients.client_id
         ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
         """
     )

@@ -29,8 +29,8 @@ class CheckoutPayload(BaseModel):
 
 
 PLAN_CONFIG = {
-    "monthly": {"amount": 50000, "interval": "month", "months": 1, "label": "AI Agent Monthly Plan"},
-    "yearly": {"amount": 399900, "interval": "year", "months": 12, "label": "AI Agent Yearly Plan"},
+    "pro": {"amount": 19900, "interval": "month", "months": 1, "label": "TrainingAI Pro Plan"},
+    "agency": {"amount": 49900, "interval": "month", "months": 1, "label": "TrainingAI Agency Plan"},
 }
 
 
@@ -46,7 +46,7 @@ async def create_checkout_session(payload: CheckoutPayload, request: Request, cu
     base_origin = origin.rstrip("/")
     success_url = payload.success_url or f"{base_origin}/dashboard/billing?status=success"
     cancel_url = payload.cancel_url or f"{base_origin}/dashboard/billing?status=cancelled"
-    safe_plan_code = (payload.plan_code or "monthly").strip().lower()
+    safe_plan_code = (payload.plan_code or "pro").strip().lower()
     plan = PLAN_CONFIG.get(safe_plan_code)
     if not plan:
         raise HTTPException(status_code=400, detail="Unsupported plan selected.")
@@ -101,14 +101,14 @@ async def stripe_webhook(request: Request) -> dict:
     plan_code = (
         event_object.get("metadata", {}).get("plan_code")
         or event_object.get("subscription_details", {}).get("metadata", {}).get("plan_code")
-        or "monthly"
+        or "pro"
     )
     if client_id:
         cache_keys = [key.format(client_id=client_id) for key in CACHE_KEYS_TEMPLATE]
         if event_type in {"checkout.session.completed", "customer.subscription.created", "customer.subscription.updated"}:
             status_value = event_object.get("status") or "active"
             if status_value in {"active", "paid", "complete", "completed"}:
-                months = 12 if plan_code == "yearly" else 1
+                months = 1
                 await activate_paid_plan(client_id, plan_code, months)
             updated_client = await update_subscription_status(client_id, status_value)
             await delete_cache_values(cache_keys)
