@@ -44,8 +44,8 @@ PUBLIC_BACKEND_URL = (
     or "https://resultfast-backend.onrender.com"
 ).rstrip("/")
 CACHE_TTL_SECONDS = 60 * 60 * 24
-READ_CACHE_TTL_SECONDS = 180
-FAST_REPLY_CACHE_TTL_SECONDS = 90
+READ_CACHE_TTL_SECONDS = 600
+FAST_REPLY_CACHE_TTL_SECONDS = 600
 KNOWLEDGE_TIMEOUT_SECONDS = 8
 AI_TIMEOUT_SECONDS = 20
 TTS_TIMEOUT_SECONDS = 20
@@ -232,6 +232,101 @@ def _prefers_hindi_style(message: str) -> bool:
             "hindi",
         )
     )
+
+
+def _is_greeting_or_smalltalk(message: str) -> bool:
+    lowered = message.lower().strip()
+    compact = re.sub(r"[^\w\u0900-\u097F]+", " ", lowered).strip()
+    return compact in {
+        "hi",
+        "hello",
+        "hey",
+        "hii",
+        "helo",
+        "namaste",
+        "namaskar",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "thanks",
+        "thank you",
+        "ok",
+        "okay",
+        "haan",
+        "ji",
+        "hlo",
+    }
+
+
+def _build_instant_reply(client: dict[str, Any], user_message: str) -> str | None:
+    lowered = user_message.lower().strip()
+    business_name = sanitize_text(client.get("business_name"), max_length=120) or "our team"
+
+    if _is_greeting_or_smalltalk(user_message):
+        if _prefers_hindi_style(user_message):
+            return f"Namaste, main {business_name} se hoon. Aapko kis kaam mein help chahiye?"
+        return f"Hi, you are connected with {business_name}. What would you like help with today?"
+
+    if lowered in {"thanks", "thank you", "thx", "ok thanks", "okay thanks"}:
+        if _prefers_hindi_style(user_message):
+            return "Zaroor. Agar aapko pricing, service, ya support mein help chahiye ho to batayiye."
+        return "You're welcome. If you need help with pricing, services, or support, just tell me."
+
+    return None
+
+
+def _looks_like_lead_signal(message: str) -> bool:
+    lowered = message.lower()
+    if re.search(r"(?:\+?\d[\d\s\-()]{8,}\d)", message):
+        return True
+    return any(
+        token in lowered
+        for token in (
+            "my name is",
+            "mera naam",
+            "call me",
+            "phone number",
+            "mobile number",
+            "contact me",
+            "whatsapp",
+            "website banana",
+            "website banwana",
+            "app banwana",
+            "mujhe",
+            "hame",
+            "need",
+            "service chahiye",
+            "price chahiye",
+            "kaam",
+            "project",
+        )
+    )
+
+
+def _should_query_knowledge(message: str) -> bool:
+    if _is_greeting_or_smalltalk(message):
+        return False
+    if len(message.strip()) < 4:
+        return False
+    return _classify_intent(message) == "inquiry"
+
+
+def _should_use_lead_tools(message: str, merged_memory: dict[str, Any]) -> bool:
+    if _classify_intent(message) in {"transactional", "action_support"}:
+        return True
+    if _looks_like_lead_signal(message):
+        return True
+    if not _lead_is_complete(
+        merged_memory.get("visitor_name"),
+        _normalize_phone(merged_memory.get("visitor_phone")),
+        merged_memory.get("intent_summary"),
+    ):
+        lowered = message.lower()
+        return any(
+            token in lowered
+            for token in ("price", "pricing", "cost", "contact", "call", "service", "website", "app", "support", "demo")
+        )
+    return False
 
 
 def _extract_email(text: str) -> str | None:
@@ -536,6 +631,8 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
 
 
 async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
+    if not _should_query_knowledge(user_message):
+        return []
     cache_key = _knowledge_cache_key(client_id, user_message)
     cached_chunks = await get_json_cache(cache_key)
     if isinstance(cached_chunks, list):
@@ -550,6 +647,29 @@ async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
     except asyncio.TimeoutError:
         logger.warning("Knowledge query timed out for client %s.", client_id)
         return []
+
+
+async def _background_lead_enrichment(
+    client: dict[str, Any],
+    client_id: str,
+    session_id: str,
+    current_page: str | None,
+    client_ip: str | None,
+) -> None:
+    try:
+        updated_history = await get_recent_messages(session_id)
+        extracted = await _extract_lead_with_tool(updated_history)
+        if extracted:
+            await _capture_lead_if_available(
+                client,
+                session_id,
+                current_page,
+                updated_history,
+                extracted,
+                client_ip=client_ip,
+            )
+    except Exception:  # noqa: BLE001
+        logger.exception("Background lead enrichment failed for client %s session %s.", client_id, session_id)
     except Exception:  # noqa: BLE001
         logger.exception("Knowledge query failed for client %s.", client_id)
         return []
@@ -702,16 +822,22 @@ async def generate_ai_reply(
         await append_message(session_id, "assistant", guard_reply, {"status": "guarded"})
         return {"reply": guard_reply, "lead_captured": False}
 
+    instant_reply = _build_instant_reply(client, sanitized_user_message)
+    if instant_reply:
+        await append_message(session_id, "assistant", instant_reply, {"status": "instant-reply"})
+        return {"reply": instant_reply, "lead_captured": False}
+
     session_memory_result = await get_session_memory(session_id)
     session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
     ip_memory_result = await get_ip_memory(client_id, client_ip)
     ip_memory = ip_memory_result if isinstance(ip_memory_result, dict) else {}
     remembered_phone = _normalize_phone(session_memory.get("visitor_phone")) or _normalize_phone(ip_memory.get("visitor_phone"))
-    history_result, context_result, prompt_result, contact_memory_result = await gather(
+    history_result, context_result, prompt_result, contact_memory_result, recent_uploads_result = await gather(
         get_recent_messages(session_id),
         _safe_query_knowledge(client_id, sanitized_user_message),
         _get_cached_system_prompt(client_id, client),
         get_contact_memory(client_id, remembered_phone),
+        list_recent_widget_uploads(client_id, session_id),
         return_exceptions=True,
     )
 
@@ -719,7 +845,7 @@ async def generate_ai_reply(
     context_chunks = context_result if isinstance(context_result, list) else []
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
     contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
-    recent_uploads = await list_recent_widget_uploads(client_id, session_id)
+    recent_uploads = recent_uploads_result if isinstance(recent_uploads_result, list) else []
     merged_name = _pick_memory_value(
         session_memory.get("visitor_name"),
         contact_memory.get("visitor_name"),
@@ -768,6 +894,8 @@ async def generate_ai_reply(
         await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
         return commerce_result
 
+    use_lead_tools = _should_use_lead_tools(sanitized_user_message, merged_memory)
+
     messages: list[dict[str, Any]] = [
         {
             "role": "system",
@@ -788,12 +916,14 @@ async def generate_ai_reply(
         messages.append({"role": item["role"], "content": item["content"]})
 
     try:
-        first_completion = await _create_chat_completion(
-            model="gpt-4o-mini",
-            messages=messages,
-            tools=[LEAD_TOOL],
-            temperature=0.4,
-        )
+        completion_kwargs = {
+            "model": "gpt-4o-mini",
+            "messages": messages,
+            "temperature": 0.25,
+        }
+        if use_lead_tools:
+            completion_kwargs["tools"] = [LEAD_TOOL]
+        first_completion = await _create_chat_completion(**completion_kwargs)
     except asyncio.TimeoutError:
         logger.warning("Primary AI completion timed out for client %s session %s.", client_id, session_id)
         fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
@@ -858,7 +988,7 @@ async def generate_ai_reply(
             final_completion = await _create_chat_completion(
                 model="gpt-4o-mini",
                 messages=messages,
-                temperature=0.4,
+                temperature=0.2,
             )
             reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
         except asyncio.TimeoutError:
@@ -876,17 +1006,7 @@ async def generate_ai_reply(
     await append_message(session_id, "assistant", reply)
     if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
         await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
-    updated_history = await get_recent_messages(session_id)
-    if not lead_captured:
-        extracted = await _extract_lead_with_tool(updated_history)
-        if extracted:
-            lead_captured = await _capture_lead_if_available(
-                client,
-                session_id,
-                current_page,
-                updated_history,
-                extracted,
-                client_ip=client_ip,
-            )
+    if not lead_captured and _looks_like_lead_signal(sanitized_user_message):
+        asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
 
     return {"reply": reply, "lead_captured": lead_captured}
