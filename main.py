@@ -75,6 +75,7 @@ from database import (
     get_business_profile,
     get_client_billing_snapshot,
     get_client_by_id,
+    get_widget_preferences,
     get_knowledge_chunk,
     get_order_by_id,
     get_super_admin_by_id,
@@ -444,6 +445,10 @@ class IntegrationPayload(BaseModel):
 class WidgetSettingsPayload(BaseModel):
     widget_color: str = "#007bff"
     widget_welcome_msg: str | None = None
+    widget_teaser_mode: str = "auto"
+    widget_teaser_title: str | None = None
+    widget_teaser_text: str | None = None
+    widget_welcome_mode: str = "smart"
 
 
 class ScrapePayload(BaseModel):
@@ -631,6 +636,7 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
 async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
     billing = await get_client_billing_snapshot(client["client_id"])
+    widget_preferences = await get_widget_preferences(client["client_id"]) or {}
     return {
         "client_id": client["client_id"],
         "name": sanitize_text(client.get("name"), max_length=120) or None,
@@ -644,6 +650,10 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "crm_webhook_url": client.get("crm_webhook_url"),
         "widget_color": _safe_widget_color(client.get("widget_color")),
         "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or None,
+        "widget_teaser_mode": sanitize_text(widget_preferences.get("teaser_mode"), max_length=20) or "auto",
+        "widget_teaser_title": sanitize_text(widget_preferences.get("teaser_title"), max_length=120) or None,
+        "widget_teaser_text": sanitize_text(widget_preferences.get("teaser_text"), max_length=240) or None,
+        "widget_welcome_mode": sanitize_text(widget_preferences.get("welcome_mode"), max_length=20) or "smart",
         "tone": sanitize_text(client.get("tone"), max_length=50),
         "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
         "billing": billing,
@@ -889,6 +899,10 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
         client_id=current_client["client_id"],
         widget_color=payload.widget_color,
         widget_welcome_msg=_validate_admin_text(payload.widget_welcome_msg, field_name="Widget welcome message", max_length=300),
+        widget_teaser_mode=payload.widget_teaser_mode,
+        widget_teaser_title=_validate_admin_text(payload.widget_teaser_title, field_name="Widget teaser title", max_length=120),
+        widget_teaser_text=_validate_admin_text(payload.widget_teaser_text, field_name="Widget teaser text", max_length=240),
+        widget_welcome_mode=payload.widget_welcome_mode,
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
@@ -1119,12 +1133,17 @@ async def get_widget_config(client_id: str) -> dict:
         client = await get_client_by_id(client_id)
         if not client:
             raise HTTPException(status_code=404, detail="Client not found.")
+        widget_preferences = await get_widget_preferences(client_id) or {}
         safe_business_name = sanitize_text(client["business_name"], max_length=200) or "Business"
         return {
             "primary_color": _safe_widget_color(client.get("widget_color")),
             "widget_color": _safe_widget_color(client.get("widget_color")),
             "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or f"Hi, welcome to {safe_business_name}. How can I help you today?",
             "business_name": safe_business_name,
+            "widget_teaser_mode": sanitize_text(widget_preferences.get("teaser_mode"), max_length=20) or "auto",
+            "widget_teaser_title": sanitize_text(widget_preferences.get("teaser_title"), max_length=120) or None,
+            "widget_teaser_text": sanitize_text(widget_preferences.get("teaser_text"), max_length=240) or None,
+            "widget_welcome_mode": sanitize_text(widget_preferences.get("welcome_mode"), max_length=20) or "smart",
         }
 
     return await _get_or_set_json_cache(

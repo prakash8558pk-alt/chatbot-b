@@ -65,6 +65,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_chunks",
         "knowledge_crawl_jobs",
         "business_profile",
+        "widget_preferences",
         "client_billing",
         "users",
         "super_admins",
@@ -209,6 +210,20 @@ def _normalize_widget_color(value: str | None) -> str:
     if len(candidate) == 7 and candidate.startswith("#") and all(character in "0123456789abcdefABCDEF" for character in candidate[1:]):
         return candidate
     return "#007bff"
+
+
+def _normalize_widget_mode(value: str | None) -> str:
+    candidate = (value or "auto").strip().lower()
+    if candidate not in {"auto", "custom"}:
+        return "auto"
+    return candidate
+
+
+def _normalize_welcome_mode(value: str | None) -> str:
+    candidate = (value or "smart").strip().lower()
+    if candidate not in {"smart", "custom"}:
+        return "smart"
+    return candidate
 
 
 def _utc_now() -> datetime:
@@ -451,6 +466,19 @@ async def init_db() -> None:
             upi_id TEXT,
             qr_image_url TEXT,
             logo_image_url TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS widget_preferences (
+            client_id TEXT PRIMARY KEY,
+            teaser_mode TEXT NOT NULL DEFAULT 'auto',
+            teaser_title TEXT,
+            teaser_text TEXT,
+            welcome_mode TEXT NOT NULL DEFAULT 'smart',
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -897,6 +925,10 @@ async def update_widget_settings(
     client_id: str,
     widget_color: str,
     widget_welcome_msg: str | None,
+    widget_teaser_mode: str | None = None,
+    widget_teaser_title: str | None = None,
+    widget_teaser_text: str | None = None,
+    widget_welcome_mode: str | None = None,
 ) -> dict[str, Any] | None:
     await execute(
         """
@@ -910,7 +942,30 @@ async def update_widget_settings(
             client_id,
         ),
     )
+    await execute(
+        """
+        INSERT INTO widget_preferences (client_id, teaser_mode, teaser_title, teaser_text, welcome_mode, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id) DO UPDATE SET
+            teaser_mode = excluded.teaser_mode,
+            teaser_title = excluded.teaser_title,
+            teaser_text = excluded.teaser_text,
+            welcome_mode = excluded.welcome_mode,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            client_id,
+            _normalize_widget_mode(widget_teaser_mode),
+            _normalize_text(widget_teaser_title, max_length=120),
+            _normalize_text(widget_teaser_text, max_length=240),
+            _normalize_welcome_mode(widget_welcome_mode),
+        ),
+    )
     return await get_client_by_id(client_id)
+
+
+async def get_widget_preferences(client_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM widget_preferences WHERE client_id = ?", (client_id,))
 
 
 async def update_crm_webhook(client_id: str, crm_webhook_url: str | None) -> dict[str, Any] | None:
