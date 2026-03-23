@@ -162,6 +162,10 @@ def _looks_like_webp(file_bytes: bytes) -> bool:
     return len(file_bytes) >= 12 and file_bytes[:4] == b"RIFF" and file_bytes[8:12] == b"WEBP"
 
 
+def _looks_like_pdf(file_bytes: bytes) -> bool:
+    return file_bytes.startswith(b"%PDF-")
+
+
 def _detected_image_mime_type(file_bytes: bytes) -> str | None:
     if _looks_like_jpeg(file_bytes):
         return "image/jpeg"
@@ -169,6 +173,15 @@ def _detected_image_mime_type(file_bytes: bytes) -> str | None:
         return "image/png"
     if _looks_like_webp(file_bytes):
         return "image/webp"
+    return None
+
+
+def _detected_widget_asset_type(file_bytes: bytes) -> str | None:
+    image_type = _detected_image_mime_type(file_bytes)
+    if image_type:
+        return image_type
+    if _looks_like_pdf(file_bytes):
+        return "application/pdf"
     return None
 
 
@@ -197,6 +210,33 @@ async def _upload_secure_image(file: UploadFile, client_id: str, folder_name: st
     if not secure_url:
         raise HTTPException(status_code=500, detail="Image upload failed.")
     return secure_url
+
+
+async def _upload_secure_widget_asset(file: UploadFile, client_id: str) -> tuple[str, str]:
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Upload file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
+
+    provided_type = (file.content_type or "").lower().strip()
+    detected_type = _detected_widget_asset_type(file_bytes)
+    allowed_types = ALLOWED_IMAGE_MIME_TYPES | {"application/pdf"}
+    if provided_type not in allowed_types or detected_type not in allowed_types or provided_type != detected_type:
+        raise HTTPException(status_code=400, detail="Only JPEG, PNG, WEBP, or PDF files are allowed.")
+
+    upload_result = await asyncio.to_thread(
+        cloudinary.uploader.upload,
+        file_bytes,
+        resource_type="raw" if detected_type == "application/pdf" else "image",
+        folder=f"ai-agent/{client_id}/widget-uploads",
+        public_id=uuid.uuid4().hex,
+        overwrite=True,
+    )
+    secure_url = str(upload_result.get("secure_url") or "").strip()
+    if not secure_url:
+        raise HTTPException(status_code=500, detail="File upload failed.")
+    return secure_url, detected_type
 
 
 def _normalize_domain(value: str) -> str | None:
@@ -414,7 +454,7 @@ async def public_widget_cors(request: Request, call_next):
     if request.url.path.startswith("/api/public/widget/") or request.url.path.startswith("/generate-audio"):
         headers = {
             "Access-Control-Allow-Origin": "*",
-            "Access-Control-Allow-Methods": "GET, OPTIONS",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
         if request.method == "OPTIONS":
@@ -1151,6 +1191,43 @@ async def get_widget_config(client_id: str) -> dict:
         READ_CACHE_LONG_TTL_SECONDS,
         load_widget_config,
     )
+
+
+@app.get("/api/public/widget/{client_id}/history", dependencies=[Depends(rate_limit_request)])
+async def get_widget_history(client_id: str, session_id: str = Query(default="")) -> dict:
+    safe_session_id = sanitize_text(session_id, max_length=120)
+    if not safe_session_id:
+        return {"items": []}
+    client = await get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    history = await get_recent_messages(safe_session_id)
+    return {"items": history[-24:]}
+
+
+@app.post("/api/public/widget/{client_id}/upload", dependencies=[Depends(rate_limit_request)])
+async def upload_widget_asset(
+    client_id: str,
+    file: UploadFile = File(...),
+    session_id: str = Form(default=""),
+) -> dict:
+    client = await get_client_by_id(client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    safe_session_id = sanitize_text(session_id, max_length=120)
+    asset_url, asset_type = await _upload_secure_widget_asset(file, client_id)
+    if safe_session_id:
+        await append_message(
+            safe_session_id,
+            "system",
+            f"Visitor uploaded a file: {sanitize_text(file.filename, max_length=120) or 'attachment'}",
+            {"asset_url": asset_url, "asset_type": asset_type, "channel": "upload"},
+        )
+    return {
+        "url": asset_url,
+        "content_type": asset_type,
+        "filename": sanitize_text(file.filename, max_length=120) or "attachment",
+    }
 
 @app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
 async def upload_knowledge(

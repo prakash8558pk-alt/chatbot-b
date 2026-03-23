@@ -16,8 +16,9 @@ if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN")
         token=os.getenv("UPSTASH_REDIS_REST_TOKEN"),
     )
 
-MAX_MESSAGES = 10
-SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24
+MAX_MESSAGES = 24
+SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
+SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 
@@ -64,6 +65,15 @@ async def _hset_many(key: str, values: dict[str, Any]) -> None:
         await redis.hset(key, field, "" if value is None else str(value))
 
 
+async def _touch_session_ttl(session_id: str) -> None:
+    if redis is None:
+        return
+    await redis.expire(_messages_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+    await redis.expire(_meta_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+    await redis.expire(_memory_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+    await redis.expire(_human_mode_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+
+
 async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
@@ -96,6 +106,7 @@ async def append_message(
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
     )
+    await _touch_session_ttl(session_id)
 
 
 async def update_session_memory(
@@ -118,6 +129,7 @@ async def update_session_memory(
         payload["intent_summary"] = intent_summary
     await _hset_many(_memory_key(session_id), payload)
     await redis.expire(_memory_key(session_id), SESSION_MEMORY_TTL_SECONDS)
+    await _touch_session_ttl(session_id)
 
 
 async def get_session_memory(session_id: str) -> dict[str, Any]:
@@ -198,6 +210,7 @@ async def set_current_page(session_id: str, page_url: str) -> None:
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
     )
+    await _touch_session_ttl(session_id)
 
 
 async def get_current_page(session_id: str) -> str | None:
@@ -227,6 +240,7 @@ async def register_active_session(
             "last_seen": datetime.now(timezone.utc).isoformat(),
         },
     )
+    await _touch_session_ttl(session_id)
 
 
 async def unregister_active_session(client_id: str, session_id: str) -> None:
@@ -264,6 +278,7 @@ async def set_human_mode(session_id: str, enabled: bool) -> None:
     if enabled:
         payload["human_mode_last_active_at"] = datetime.now(timezone.utc).isoformat()
     await _hset_many(_meta_key(session_id), payload)
+    await _touch_session_ttl(session_id)
 
 
 async def get_human_mode(session_id: str) -> bool:
@@ -285,6 +300,7 @@ async def mark_human_activity(session_id: str) -> None:
             "human_mode_last_active_at": timestamp,
         },
     )
+    await _touch_session_ttl(session_id)
 
 
 async def get_human_last_active(session_id: str) -> str | None:
