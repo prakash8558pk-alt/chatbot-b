@@ -1133,7 +1133,6 @@ async def get_widget_config(client_id: str) -> dict:
         load_widget_config,
     )
 
-
 @app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
 async def upload_knowledge(
     current_client: dict = Depends(get_current_client),
@@ -1167,7 +1166,9 @@ async def upload_knowledge(
         )
         if result.get("indexed_chunks", 0):
             source_type = "file" if file is not None else "url" if asset_url else "text"
-            await record_knowledge_source(current_client["client_id"], source_type, asset_url or file.filename or "manual-entry")
+            # FIXED: Added check for file to prevent 'NoneType' error
+            safe_filename = file.filename if file is not None else "manual-entry"
+            await record_knowledge_source(current_client["client_id"], source_type, asset_url or safe_filename)
             await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
         return {
             "status": "indexed",
