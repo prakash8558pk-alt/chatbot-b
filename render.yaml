@@ -15,3 +15,7 @@ services:
     rootDir: whatsapp-gateway
     buildCommand: npm install
     startCommand: npm run start
+    disk:
+      name: whatsapp-session-data
+      mountPath: /opt/render/project/src/.session-store
+      sizeGB: 1

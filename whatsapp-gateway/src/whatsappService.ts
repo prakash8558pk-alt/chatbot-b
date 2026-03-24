@@ -384,7 +384,7 @@ export async function getWhatsAppQrState(clientId: string) {
 }
 
 export async function getWhatsAppConnectionState(clientId: string) {
-  const state = getOrCreateState(clientId);
+  const state = await initializeWhatsApp(clientId);
 
   return {
     clientId: state.clientId,
