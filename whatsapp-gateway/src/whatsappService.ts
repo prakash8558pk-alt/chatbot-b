@@ -21,6 +21,7 @@ type InboundJob = {
   jid: string;
   text: string;
   pushName: string | null;
+  messageId: string | null;
 };
 
 type GatewayState = {
@@ -47,6 +48,7 @@ const SESSION_ROOT =
   path.join(process.cwd(), ".session-store", "whatsapp");
 const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const INTERNAL_SECRET = (process.env.WHATSAPP_INTERNAL_SECRET || "").trim();
+const GATEWAY_KEY = (process.env.WHATSAPP_GATEWAY_KEY || "").trim();
 
 function randomInt(min: number, max: number) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -202,18 +204,36 @@ async function enqueueOutboundMessage(clientId: string, jid: string, text: strin
   await processOutboundQueue(state);
 }
 
-async function forwardIncomingMessage(clientId: string, phoneNumber: string, message: string, pushName?: string | null) {
-  const response = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/incoming`, {
+async function forwardIncomingMessage(
+  clientId: string,
+  phoneNumber: string,
+  message: string,
+  pushName?: string | null,
+  remoteJid?: string | null,
+  messageId?: string | null,
+) {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+  };
+
+  if (GATEWAY_KEY) {
+    headers["x-gateway-key"] = GATEWAY_KEY;
+  }
+
+  if (INTERNAL_SECRET) {
+    headers["x-whatsapp-internal-secret"] = INTERNAL_SECRET;
+  }
+
+  const response = await fetch(`${BACKEND_BASE_URL}/api/whatsapp/webhook`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-whatsapp-internal-secret": INTERNAL_SECRET,
-    },
+    headers,
     body: JSON.stringify({
       client_id: clientId,
       phone_number: phoneNumber,
       message,
       push_name: pushName || undefined,
+      remote_jid: remoteJid || undefined,
+      message_id: messageId || undefined,
     }),
   });
 
@@ -239,7 +259,14 @@ async function processInboundQueue(state: GatewayState) {
         continue;
       }
       try {
-        await forwardIncomingMessage(state.clientId, job.jid.replace("@s.whatsapp.net", ""), job.text, job.pushName);
+        await forwardIncomingMessage(
+          state.clientId,
+          job.jid.replace("@s.whatsapp.net", ""),
+          job.text,
+          job.pushName,
+          job.jid,
+          job.messageId,
+        );
       } catch (error) {
         logger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
       }
@@ -330,6 +357,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
         jid: remoteJid,
         text,
         pushName: item.pushName || null,
+        messageId: item.key?.id || null,
       });
     }
 

@@ -45,6 +45,8 @@ class WhatsAppIncomingPayload(BaseModel):
     phone_number: str
     message: str
     push_name: str | None = None
+    remote_jid: str | None = None
+    message_id: str | None = None
 
 
 def _normalize_phone(value: str | None) -> str:
@@ -57,6 +59,20 @@ def _require_internal_whatsapp_key(request: Request) -> None:
     provided = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
     if not expected or provided != expected:
         raise HTTPException(status_code=403, detail="Invalid internal WhatsApp secret.")
+
+
+def _require_gateway_whatsapp_key(request: Request) -> None:
+    gateway_expected = (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
+    internal_expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
+    provided_gateway = (request.headers.get("x-gateway-key") or "").strip()
+    provided_internal = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
+
+    if gateway_expected and provided_gateway == gateway_expected:
+        return
+    if internal_expected and provided_internal == internal_expected:
+        return
+
+    raise HTTPException(status_code=403, detail="Invalid WhatsApp gateway secret.")
 
 
 def _get_whatsapp_gateway_url() -> str:
@@ -111,8 +127,84 @@ def _serialize_message(item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) -> dict:
+    client_id = sanitize_text(payload.client_id, max_length=100) or ""
+    normalized_phone = _normalize_phone(payload.phone_number)
+    safe_message = ensure_safe_text_input(payload.message, field_name="WhatsApp incoming message", max_length=4000)
+    sender_name = sanitize_text(payload.push_name, max_length=120)
+    remote_jid = sanitize_text(payload.remote_jid, max_length=120)
+    message_id = sanitize_text(payload.message_id, max_length=120)
+
+    if not client_id or not normalized_phone or not safe_message:
+        raise HTTPException(status_code=400, detail="client_id, phone_number, and message are required.")
+
+    await append_whatsapp_message(
+        client_id,
+        normalized_phone,
+        direction="incoming",
+        content=safe_message,
+        sender_name=sender_name or normalized_phone,
+        unread_increment=True,
+        metadata={
+            "sender_type": "visitor",
+            "remote_jid": remote_jid,
+            "message_id": message_id,
+        },
+    )
+
+    bot_enabled = await get_whatsapp_bot_mode(client_id, normalized_phone)
+    human_takeover_active = await is_whatsapp_human_takeover_active(client_id, normalized_phone)
+    if not bot_enabled or human_takeover_active:
+        return {
+            "status": "stored_only",
+            "bot_enabled": bot_enabled,
+            "human_takeover_active": human_takeover_active,
+        }
+
+    result = await generate_ai_reply(
+        client_id=client_id,
+        session_id=f"whatsapp:{normalized_phone}",
+        user_message=safe_message,
+        page_url="whatsapp",
+    )
+    reply = sanitize_text(result.get("reply"), max_length=4000) or ""
+    if not reply:
+        return {"status": "stored_only", "reason": "empty_ai_reply"}
+
+    await append_whatsapp_message(
+        client_id,
+        normalized_phone,
+        direction="outgoing",
+        content=reply,
+        sender_name=sender_name or normalized_phone,
+        metadata={"sender_type": "ai"},
+    )
+    gateway_result = await _call_whatsapp_gateway(
+        "POST",
+        "/api/whatsapp/manual-send",
+        json_body={
+            "clientId": client_id,
+            "phoneNumber": normalized_phone,
+            "message": reply,
+            "kind": "ai_reply",
+        },
+    )
+    return {
+        "status": "replied",
+        "bot_enabled": bot_enabled,
+        "human_takeover_active": human_takeover_active,
+        "gateway": gateway_result,
+    }
+
+
 @router.get("/api/client/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
 async def get_client_whatsapp_chats(current_client: dict = Depends(get_current_client)) -> dict:
+    items = await list_whatsapp_chats(current_client["client_id"])
+    return {"items": items}
+
+
+@router.get("/api/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
+async def get_whatsapp_chats(current_client: dict = Depends(get_current_client)) -> dict:
     items = await list_whatsapp_chats(current_client["client_id"])
     return {"items": items}
 
@@ -179,63 +271,10 @@ async def update_client_whatsapp_bot_mode(
 @router.post("/api/internal/whatsapp/incoming")
 async def receive_internal_whatsapp_incoming(payload: WhatsAppIncomingPayload, request: Request) -> dict:
     _require_internal_whatsapp_key(request)
-    client_id = sanitize_text(payload.client_id, max_length=100) or ""
-    normalized_phone = _normalize_phone(payload.phone_number)
-    safe_message = ensure_safe_text_input(payload.message, field_name="WhatsApp incoming message", max_length=4000)
-    sender_name = sanitize_text(payload.push_name, max_length=120)
-    if not client_id or not normalized_phone or not safe_message:
-        raise HTTPException(status_code=400, detail="client_id, phone_number, and message are required.")
+    return await _handle_incoming_whatsapp_message(payload)
 
-    await append_whatsapp_message(
-        client_id,
-        normalized_phone,
-        direction="incoming",
-        content=safe_message,
-        sender_name=sender_name or normalized_phone,
-        unread_increment=True,
-        metadata={"sender_type": "visitor"},
-    )
 
-    bot_enabled = await get_whatsapp_bot_mode(client_id, normalized_phone)
-    human_takeover_active = await is_whatsapp_human_takeover_active(client_id, normalized_phone)
-    if not bot_enabled or human_takeover_active:
-        return {
-            "status": "stored_only",
-            "bot_enabled": bot_enabled,
-            "human_takeover_active": human_takeover_active,
-        }
-
-    result = await generate_ai_reply(
-        client_id=client_id,
-        session_id=f"whatsapp:{normalized_phone}",
-        user_message=safe_message,
-        page_url="whatsapp",
-    )
-    reply = sanitize_text(result.get("reply"), max_length=4000) or ""
-    if not reply:
-        return {"status": "stored_only", "reason": "empty_ai_reply"}
-
-    await append_whatsapp_message(
-        client_id,
-        normalized_phone,
-        direction="outgoing",
-        content=reply,
-        sender_name=sender_name or normalized_phone,
-        metadata={"sender_type": "ai"},
-    )
-    gateway_result = await _call_whatsapp_gateway(
-        "POST",
-        "/api/whatsapp/manual-send",
-        json_body={
-            "clientId": client_id,
-            "phoneNumber": normalized_phone,
-            "message": reply,
-            "kind": "ai_reply",
-        },
-    )
-    return {
-        "status": "replied",
-        "bot_enabled": bot_enabled,
-        "human_takeover_active": human_takeover_active,
-        "gateway": gateway_result,
-    }
+@router.post("/api/whatsapp/webhook")
+async def receive_whatsapp_webhook(payload: WhatsAppIncomingPayload, request: Request) -> dict:
+    _require_gateway_whatsapp_key(request)
+    return await _handle_incoming_whatsapp_message(payload)
