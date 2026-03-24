@@ -54,6 +54,7 @@ from chat_memory import (
     register_active_session,
     set_cache_value,
     set_current_page,
+    set_handover_request,
     set_json_cache,
     set_human_mode,
     unregister_active_session,
@@ -1587,6 +1588,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     if not ADMIN_CONNECTIONS.get(client_id) or not human_mode_active:
                         try:
                             await set_human_mode(session_id, False)
+                            await set_handover_request(session_id, False)
                             if not human_mode_active:
                                 auto_resume_message = "The AI assistant has resumed because the human agent was inactive."
                                 await append_message(session_id, "system", auto_resume_message, {"channel": "system"})
@@ -1650,6 +1652,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                     )
                     if result.get("handover_requested"):
                         handover_message = result.get("handover_reason") or "Visitor may need a human agent."
+                        await set_handover_request(session_id, True, handover_message)
                         await append_message(session_id, "system", f"Handover alert: {handover_message}", {"channel": "system"})
                         await _broadcast_to_admins(
                             client_id,
@@ -1660,6 +1663,8 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                                 "createdAt": datetime.now(timezone.utc).isoformat(),
                             },
                         )
+                    else:
+                        await set_handover_request(session_id, False)
                     await _send_session_snapshot(client_id)
                 except Exception:  # noqa: BLE001
                     logger.exception("Assistant mirror failed for client %s session %s.", client_id, session_id)
@@ -1732,6 +1737,7 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                     system_message = "An agent has joined the chat."
                     event_timestamp = datetime.now(timezone.utc).isoformat()
                     await set_human_mode(session_id, True)
+                    await set_handover_request(session_id, False)
                     await mark_human_activity(session_id)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
@@ -1745,6 +1751,7 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                     system_message = "The AI assistant has resumed the chat."
                     event_timestamp = datetime.now(timezone.utc).isoformat()
                     await set_human_mode(session_id, False)
+                    await set_handover_request(session_id, False)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
                     await _broadcast_to_admins(
@@ -1759,6 +1766,7 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                         continue
                     event_timestamp = datetime.now(timezone.utc).isoformat()
                     await mark_human_activity(session_id)
+                    await set_handover_request(session_id, False)
                     await append_message(session_id, "assistant", message, {"channel": "human"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": message, "createdAt": event_timestamp})
                     await _broadcast_to_admins(

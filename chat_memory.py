@@ -311,6 +311,23 @@ async def get_human_last_active(session_id: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+async def set_handover_request(session_id: str, requested: bool, reason: str | None = None) -> None:
+    if redis is None:
+        return
+    payload = {
+        "handover_requested": "1" if requested else "0",
+        "last_seen": datetime.now(timezone.utc).isoformat(),
+    }
+    if requested:
+        payload["handover_requested_at"] = datetime.now(timezone.utc).isoformat()
+        payload["handover_reason"] = reason or "Visitor may need human support."
+    else:
+        payload["handover_requested_at"] = ""
+        payload["handover_reason"] = ""
+    await _hset_many(_meta_key(session_id), payload)
+    await _touch_session_ttl(session_id)
+
+
 async def get_cache_value(key: str) -> str | None:
     if redis is None:
         return None
