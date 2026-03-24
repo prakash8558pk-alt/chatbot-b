@@ -46,6 +46,10 @@ type GatewayState = {
   reconnectTimer: NodeJS.Timeout | null;
 };
 
+type InitializeOptions = {
+  forceNewSession?: boolean;
+};
+
 const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "info" });
 const sessions = new Map<string, GatewayState>();
 const SESSION_ROOT =
@@ -170,6 +174,40 @@ async function getSessionDir(clientId: string) {
   const dir = path.join(SESSION_ROOT, safeClientId);
   await ensureDir(dir);
   return dir;
+}
+
+async function clearSessionDir(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  if (!safeClientId) {
+    return;
+  }
+  const dir = path.join(SESSION_ROOT, safeClientId);
+  await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function resetStateSession(state: GatewayState, options?: { removeSession?: boolean }) {
+  if (state.reconnectTimer) {
+    clearTimeout(state.reconnectTimer);
+    state.reconnectTimer = null;
+  }
+
+  try {
+    (state.socket as any)?.ws?.close?.();
+  } catch {}
+
+  state.socket = null;
+  state.connected = false;
+  state.phone = null;
+  state.qrCodeDataUrl = null;
+  state.lastQrAt = null;
+  state.outboundQueue = [];
+  state.inboundQueue = [];
+  state.outboundProcessing = false;
+  state.inboundProcessing = false;
+
+  if (options?.removeSession) {
+    await clearSessionDir(state.clientId);
+  }
 }
 
 async function syncStatusToBackend(state: GatewayState) {
@@ -449,10 +487,14 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
       state.lastError = loggedOut
-        ? "WhatsApp session logged out"
+        ? "WhatsApp session expired. Please connect again and scan a fresh QR."
         : statusCode === DisconnectReason.connectionLost || statusCode === 408
           ? "WhatsApp pairing expired. Refresh and scan the latest QR."
           : "WhatsApp disconnected";
+
+      if (loggedOut) {
+        await resetStateSession(state, { removeSession: true });
+      }
 
       await syncStatusToBackend(state);
       logger.warn({ clientId: state.clientId, statusCode, loggedOut }, "WhatsApp connection closed");
@@ -585,9 +627,15 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
   });
 }
 
-export async function initializeWhatsApp(clientId: string, ownNumber?: string) {
+export async function initializeWhatsApp(clientId: string, ownNumber?: string, options?: InitializeOptions) {
   const state = getOrCreateState(clientId);
   state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
+
+  if (options?.forceNewSession) {
+    await resetStateSession(state, { removeSession: true });
+    state.lastError = null;
+    await syncStatusToBackend(state);
+  }
 
   // Status/QR polling can call initialize repeatedly while the socket is still
   // handshaking. Reusing any live socket avoids Baileys session replacement

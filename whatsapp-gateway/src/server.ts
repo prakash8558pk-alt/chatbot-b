@@ -49,7 +49,7 @@ app.post("/api/whatsapp/init", async (req, res) => {
       return res.status(400).json({ error: "clientId is required" });
     }
 
-    await initializeWhatsApp(clientId, ownNumber);
+    await initializeWhatsApp(clientId, ownNumber, { forceNewSession: true });
 
     return res.json({
       ok: true,
