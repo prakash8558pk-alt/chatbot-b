@@ -103,18 +103,18 @@ async function getSessionDir(clientId: string) {
 }
 
 async function syncStatusToBackend(state: GatewayState) {
-  if (!INTERNAL_SECRET) {
+  if (!INTERNAL_SECRET && !GATEWAY_KEY) {
     return;
   }
 
   try {
     await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/status-sync`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-whatsapp-internal-secret": INTERNAL_SECRET,
-        ...(GATEWAY_KEY ? { "x-gateway-key": GATEWAY_KEY } : {}),
-      },
+        headers: {
+          "Content-Type": "application/json",
+          ...(INTERNAL_SECRET ? { "x-whatsapp-internal-secret": INTERNAL_SECRET } : {}),
+          ...(GATEWAY_KEY ? { "x-gateway-key": GATEWAY_KEY } : {}),
+        },
       body: JSON.stringify({
         client_id: state.clientId,
         status: state.connected
@@ -512,7 +512,7 @@ export async function initializeWhatsApp(clientId: string, ownNumber?: string) {
       },
       printQRInTerminal: false,
       markOnlineOnConnect: false,
-      syncFullHistory: false,
+      syncFullHistory: true,
       logger,
       defaultQueryTimeoutMs: 60_000,
       connectTimeoutMs: 60_000,
