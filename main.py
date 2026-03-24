@@ -6,8 +6,8 @@ import logging
 import uuid
 from io import BytesIO
 from contextlib import asynccontextmanager
-from collections import defaultdict
-from datetime import datetime, timezone
+from collections import Counter, defaultdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -660,6 +660,11 @@ class SessionPayload(BaseModel):
     session_id: str
 
 
+class LiveChatAdminMessagePayload(BaseModel):
+    session_id: str
+    message: str
+
+
 class KnowledgeChunkPayload(BaseModel):
     source_url: str | None = None
     chunk_text: str
@@ -809,8 +814,171 @@ async def _load_client_leads(client_id: str) -> dict[str, Any]:
     return {"items": await list_client_leads(client_id)}
 
 
+QUESTION_PREFIXES = (
+    "what",
+    "how",
+    "when",
+    "where",
+    "why",
+    "which",
+    "who",
+    "can",
+    "could",
+    "do",
+    "does",
+    "did",
+    "is",
+    "are",
+    "will",
+    "would",
+    "price",
+    "pricing",
+    "cost",
+    "kya",
+    "kaise",
+    "kab",
+    "kahan",
+    "kitna",
+    "kitne",
+    "kitni",
+    "kyu",
+    "kyun",
+    "mujhe",
+    "tell me",
+    "i want to know",
+    "looking for",
+    "need",
+)
+QUESTION_IGNORED_PREFIXES = ("shared image:", "shared document:", "uploaded ")
+ANALYTICS_QUESTION_WINDOW_DAYS = 30
+
+
+def _parse_json_list(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if not isinstance(value, str) or not value.strip():
+        return []
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError:
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+def _is_recent_analytics_timestamp(value: str | None, *, window_days: int = ANALYTICS_QUESTION_WINDOW_DAYS) -> bool:
+    parsed = _parse_iso_datetime(value)
+    if parsed is None:
+        return False
+    return parsed >= datetime.now(timezone.utc) - timedelta(days=window_days)
+
+
+def _extract_top_questions(histories: list[tuple[str, list[dict[str, Any]]]]) -> tuple[list[dict[str, Any]], int]:
+    counts: Counter[str] = Counter()
+    labels: dict[str, str] = {}
+    session_map: dict[str, set[str]] = defaultdict(set)
+    seen_messages: set[tuple[str, str, str]] = set()
+
+    for session_id, history in histories:
+        for entry in history:
+            role = str(entry.get("role") or "").strip().lower()
+            if role not in {"user", "visitor"}:
+                continue
+
+            raw_content = sanitize_text(entry.get("content"), max_length=500) or ""
+            content = " ".join(raw_content.split()).strip()
+            if len(content) < 8:
+                continue
+
+            lowered = content.lower()
+            if lowered.startswith(QUESTION_IGNORED_PREFIXES):
+                continue
+
+            looks_like_question = (
+                "?" in content
+                or lowered.startswith(QUESTION_PREFIXES)
+                or any(f" {prefix} " in lowered for prefix in (" price ", " pricing ", " cost ", " kya ", " kaise ", " kab ", " kitna "))
+            )
+            if not looks_like_question:
+                continue
+
+            normalized = re.sub(r"[^a-z0-9\s]", " ", lowered)
+            normalized = " ".join(normalized.split())
+            if len(normalized) < 6:
+                continue
+
+            created_at = sanitize_text(entry.get("created_at"), max_length=80) or ""
+            dedupe_key = (session_id, normalized, created_at)
+            if dedupe_key in seen_messages:
+                continue
+            seen_messages.add(dedupe_key)
+
+            label = content.rstrip(" .!")
+            if "?" not in label:
+                label = f"{label}?"
+
+            counts[normalized] += 1
+            session_map[normalized].add(session_id)
+            labels.setdefault(normalized, label)
+
+    top_items: list[dict[str, Any]] = []
+    for normalized, count in counts.most_common(5):
+        top_items.append(
+            {
+                "question": labels.get(normalized, normalized),
+                "count": count,
+                "sessions": len(session_map.get(normalized, set())),
+            }
+        )
+    return top_items, sum(counts.values())
+
+
 async def _load_client_analytics(client_id: str) -> dict[str, Any]:
-    return {"items": await list_lead_counts_for_last_7_days(client_id)}
+    lead_counts, leads, active_sessions = await asyncio.gather(
+        list_lead_counts_for_last_7_days(client_id),
+        list_client_leads(client_id),
+        list_active_sessions(client_id),
+    )
+
+    histories: list[tuple[str, list[dict[str, Any]]]] = []
+    lead_session_ids: set[str] = set()
+
+    for lead in leads:
+        session_id = sanitize_text(lead.get("session_id"), max_length=120) or ""
+        if not session_id:
+            continue
+        activity_at = sanitize_text(lead.get("updated_at"), max_length=80) or sanitize_text(lead.get("created_at"), max_length=80)
+        if activity_at and not _is_recent_analytics_timestamp(activity_at):
+            continue
+        history = _parse_json_list(lead.get("chat_history_dump"))
+        if not history:
+            continue
+        histories.append((session_id, history))
+        lead_session_ids.add(session_id)
+
+    active_session_histories = await asyncio.gather(
+        *(get_recent_messages(sanitize_text(session.get("session_id"), max_length=120) or "") for session in active_sessions if sanitize_text(session.get("session_id"), max_length=120)),
+        return_exceptions=True,
+    )
+
+    active_session_ids = [sanitize_text(session.get("session_id"), max_length=120) or "" for session in active_sessions]
+    for session_id, history_result in zip(active_session_ids, active_session_histories):
+        if not session_id or session_id in lead_session_ids or isinstance(history_result, Exception):
+            continue
+        history = [item for item in history_result if isinstance(item, dict)] if isinstance(history_result, list) else []
+        if history:
+            histories.append((session_id, history))
+
+    top_questions, tracked_questions = _extract_top_questions(histories)
+    return {
+        "items": lead_counts,
+        "top_questions": top_questions,
+        "summary": {
+            "total_leads": len(leads),
+            "active_sessions": len(active_sessions),
+            "tracked_questions": tracked_questions,
+            "analyzed_conversations": len(histories),
+        },
+    }
 
 
 async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
@@ -982,6 +1150,43 @@ async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
     socket = VISITOR_CONNECTIONS.get(session_id)
     if socket:
         await _safe_send(socket, payload)
+
+
+async def _ensure_live_chat_session_access(client_id: str, session_id: str) -> None:
+    safe_session_id = sanitize_text(session_id, max_length=120) or ""
+    if not safe_session_id:
+        raise HTTPException(status_code=400, detail="Session is required.")
+
+    if VISITOR_CLIENTS.get(safe_session_id) == client_id:
+        return
+
+    sessions = await list_active_sessions(client_id)
+    if not any((sanitize_text(item.get("session_id"), max_length=120) or "") == safe_session_id for item in sessions):
+        raise HTTPException(status_code=404, detail="Session not found.")
+
+
+async def _send_live_chat_admin_message(client_id: str, session_id: str, message: str) -> dict[str, Any]:
+    safe_session_id = sanitize_text(session_id, max_length=120) or ""
+    safe_message = _validate_admin_text(message, field_name="Live chat reply", max_length=4000) or ""
+    if not safe_session_id or not safe_message:
+        raise HTTPException(status_code=400, detail="Session and message are required.")
+
+    event_timestamp = datetime.now(timezone.utc).isoformat()
+    await set_human_mode(safe_session_id, True)
+    await mark_human_activity(safe_session_id)
+    await set_handover_request(safe_session_id, False)
+    await append_message(safe_session_id, "assistant", safe_message, {"channel": "human"})
+    await _notify_visitor(safe_session_id, {"type": "assistant", "content": safe_message, "createdAt": event_timestamp})
+
+    admin_payload = {
+        "type": "admin_message",
+        "sessionId": safe_session_id,
+        "content": safe_message,
+        "createdAt": event_timestamp,
+    }
+    await _broadcast_to_admins(client_id, admin_payload)
+    await _send_session_snapshot(client_id)
+    return admin_payload
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
@@ -1458,8 +1663,18 @@ async def get_live_chat_history(session_id: str, current_client: dict = Depends(
     return {"items": await get_recent_messages(session_id)}
 
 
+@app.post("/api/client/live-chat/send", dependencies=[Depends(rate_limit_request)])
+async def send_live_chat_message(payload: LiveChatAdminMessagePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    await _ensure_live_chat_session_access(current_client["client_id"], payload.session_id)
+    item = await _send_live_chat_admin_message(current_client["client_id"], payload.session_id, payload.message)
+    return {"item": item}
+
+
 @app.post("/api/client/live-chat/takeover", dependencies=[Depends(rate_limit_request)])
 async def takeover_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    await _ensure_live_chat_session_access(current_client["client_id"], payload.session_id)
     await set_human_mode(payload.session_id, True)
     system_message = "An agent has joined the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
@@ -1473,6 +1688,8 @@ async def takeover_session(payload: SessionPayload, current_client: dict = Depen
 
 @app.post("/api/client/live-chat/release", dependencies=[Depends(rate_limit_request)])
 async def release_session(payload: SessionPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    await _ensure_live_chat_session_access(current_client["client_id"], payload.session_id)
     await set_human_mode(payload.session_id, False)
     system_message = "The AI assistant has resumed the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
@@ -2021,15 +2238,8 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
                     message = sanitize_text(payload.get("message"), max_length=4000)
                     if not message:
                         continue
-                    event_timestamp = datetime.now(timezone.utc).isoformat()
-                    await mark_human_activity(session_id)
-                    await set_handover_request(session_id, False)
-                    await append_message(session_id, "assistant", message, {"channel": "human"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": message, "createdAt": event_timestamp})
-                    await _broadcast_to_admins(
-                        client_id,
-                        {"type": "assistant_message", "sessionId": session_id, "content": message, "createdAt": event_timestamp},
-                    )
+                    await _ensure_live_chat_session_access(client_id, session_id)
+                    await _send_live_chat_admin_message(client_id, session_id, message)
             except Exception:  # noqa: BLE001
                 logger.exception("Admin websocket message loop failed for client %s.", client_id)
                 await _safe_send(websocket, {"type": "system", "content": "Live chat hit a temporary error. Please retry."})
