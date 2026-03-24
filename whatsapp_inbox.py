@@ -67,6 +67,9 @@ def _require_gateway_whatsapp_key(request: Request) -> None:
     provided_gateway = (request.headers.get("x-gateway-key") or "").strip()
     provided_internal = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
 
+    if not gateway_expected and not internal_expected:
+        return
+
     if gateway_expected and provided_gateway == gateway_expected:
         return
     if internal_expected and provided_internal == internal_expected:

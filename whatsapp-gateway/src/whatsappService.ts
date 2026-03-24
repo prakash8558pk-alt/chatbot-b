@@ -237,7 +237,30 @@ async function forwardIncomingMessage(
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+  let data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+
+  if (!response.ok && INTERNAL_SECRET) {
+    const fallbackResponse = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/incoming`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-whatsapp-internal-secret": INTERNAL_SECRET,
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        phone_number: phoneNumber,
+        message,
+        push_name: pushName || undefined,
+        remote_jid: remoteJid || undefined,
+        message_id: messageId || undefined,
+      }),
+    });
+
+    data = (await fallbackResponse.json().catch(() => ({}))) as Record<string, unknown>;
+    if (fallbackResponse.ok) {
+      return data;
+    }
+  }
 
   if (!response.ok) {
     throw new Error((data as any)?.detail || "AI reply request failed");
