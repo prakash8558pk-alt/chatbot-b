@@ -49,7 +49,12 @@ const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "info" });
 const sessions = new Map<string, GatewayState>();
 const SESSION_ROOT =
   process.env.WHATSAPP_SESSION_DIR ||
-  path.join(process.cwd(), ".session-store", "whatsapp");
+  // Render mounts the persistent disk at /opt/render/project/src/.session-store,
+  // while this service runs from /opt/render/project/src/whatsapp-gateway.
+  // Use the mounted parent path so Baileys auth survives deploys/restarts.
+  (process.env.RENDER
+    ? path.join("/opt/render/project/src", ".session-store", "whatsapp")
+    : path.join(process.cwd(), ".session-store", "whatsapp"));
 const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const INTERNAL_SECRET = (process.env.WHATSAPP_INTERNAL_SECRET || "").trim();
 const GATEWAY_KEY = (process.env.WHATSAPP_GATEWAY_KEY || "").trim();
@@ -402,86 +407,94 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
   });
 
   socket.ev.on("messages.upsert", async (payload) => {
-    const messages = payload.messages || [];
+    try {
+      const messages = payload.messages || [];
 
-    for (const item of messages) {
-      if (item.key?.fromMe) {
-        continue;
+      for (const item of messages) {
+        if (item.key?.fromMe) {
+          continue;
+        }
+        const remoteJid = item.key?.remoteJid;
+        if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
+          continue;
+        }
+
+        const text = extractMessageText(item.message);
+        if (!text) {
+          continue;
+        }
+
+        console.log(
+          "[WA GATEWAY RECEIVED]",
+          JSON.stringify(
+            {
+              clientId: state.clientId,
+              remoteJid: item.key?.remoteJid || null,
+              fromMe: item.key?.fromMe || false,
+              messageId: item.key?.id || null,
+              pushName: item.pushName || null,
+              text,
+              messageTimestamp: item.messageTimestamp || null,
+            },
+            null,
+            2,
+          ),
+        );
+
+        state.inboundQueue.push({
+          jid: remoteJid,
+          text,
+          pushName: item.pushName || null,
+          messageId: item.key?.id || null,
+          direction: "incoming",
+          senderType: "visitor",
+          createdAt:
+            typeof item.messageTimestamp === "number"
+              ? new Date(item.messageTimestamp * 1000).toISOString()
+              : null,
+          isHistory: false,
+        });
       }
-      const remoteJid = item.key?.remoteJid;
-      if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
-        continue;
-      }
 
-      const text = extractMessageText(item.message);
-      if (!text) {
-        continue;
-      }
-
-      console.log(
-        "[WA GATEWAY RECEIVED]",
-        JSON.stringify(
-          {
-            clientId: state.clientId,
-            remoteJid: item.key?.remoteJid || null,
-            fromMe: item.key?.fromMe || false,
-            messageId: item.key?.id || null,
-            pushName: item.pushName || null,
-            text,
-            messageTimestamp: item.messageTimestamp || null,
-          },
-          null,
-          2,
-        ),
-      );
-
-      state.inboundQueue.push({
-        jid: remoteJid,
-        text,
-        pushName: item.pushName || null,
-        messageId: item.key?.id || null,
-        direction: "incoming",
-        senderType: "visitor",
-        createdAt:
-          typeof item.messageTimestamp === "number"
-            ? new Date(item.messageTimestamp * 1000).toISOString()
-            : null,
-        isHistory: false,
-      });
+      await processInboundQueue(state);
+    } catch (error) {
+      logger.error({ clientId: state.clientId, error }, "WhatsApp messages.upsert handler failed");
     }
-
-    await processInboundQueue(state);
   });
 
   socket.ev.on("messaging-history.set", async ({ messages }) => {
-    for (const item of messages || []) {
-      const remoteJid = item.key?.remoteJid;
-      if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
-        continue;
+    try {
+      for (const item of messages || []) {
+        const remoteJid = item.key?.remoteJid;
+        if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
+          continue;
+        }
+
+        const text = extractMessageText(item.message);
+        if (!text) {
+          continue;
+        }
+
+        const rawTimestamp = item.messageTimestamp as number | { low?: number } | undefined;
+        const timestampSeconds =
+          typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
+
+        state.inboundQueue.push({
+          jid: remoteJid,
+          text,
+          pushName: item.pushName || null,
+          messageId: item.key?.id || null,
+          direction: item.key?.fromMe ? "outgoing" : "incoming",
+          senderType: item.key?.fromMe ? "human" : "visitor",
+          createdAt: timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null,
+          isHistory: true,
+        });
       }
 
-      const text = extractMessageText(item.message);
-      if (!text) {
-        continue;
-      }
-
-      const rawTimestamp = item.messageTimestamp as number | { low?: number } | undefined;
-      const timestampSeconds =
-        typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
-
-      state.inboundQueue.push({
-        jid: remoteJid,
-        text,
-        pushName: item.pushName || null,
-        messageId: item.key?.id || null,
-        direction: item.key?.fromMe ? "outgoing" : "incoming",
-        senderType: item.key?.fromMe ? "human" : "visitor",
-        createdAt: timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null,
-        isHistory: true,
-      });
+      await processInboundQueue(state);
+    } catch (error) {
+      logger.error({ clientId: state.clientId, error }, "WhatsApp messaging-history.set handler failed");
     }
-
-    await processInboundQueue(state);
   });
 }
 
