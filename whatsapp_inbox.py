@@ -90,6 +90,22 @@ def _get_whatsapp_gateway_key() -> str:
     return (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
 
 
+def _normalize_gateway_http_exception(exc: HTTPException) -> HTTPException:
+    detail = str(exc.detail or "").strip()
+    lowered = detail.lower()
+
+    if exc.status_code >= 500 and "not connected yet" in lowered:
+        return HTTPException(
+            status_code=409,
+            detail="WhatsApp is disconnected right now. Reconnect WhatsApp from the status panel, then send the message again.",
+        )
+
+    if exc.status_code >= 500 and "valid whatsapp phone number is required" in lowered:
+        return HTTPException(status_code=400, detail="A valid WhatsApp phone number is required.")
+
+    return exc
+
+
 async def _call_whatsapp_gateway(
     method: str,
     path: str,
@@ -118,7 +134,9 @@ async def _call_whatsapp_gateway(
         data = {"error": (response.text or "").strip() or "WhatsApp gateway returned a non-JSON response."}
     if response.status_code >= 400:
         detail = data.get("error") if isinstance(data, dict) else "WhatsApp gateway request failed."
-        raise HTTPException(status_code=response.status_code, detail=detail or "WhatsApp gateway request failed.")
+        raise _normalize_gateway_http_exception(
+            HTTPException(status_code=response.status_code, detail=detail or "WhatsApp gateway request failed.")
+        )
     return data if isinstance(data, dict) else {}
 
 
