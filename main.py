@@ -315,8 +315,14 @@ async def _call_whatsapp_gateway(
     gateway_key = _get_whatsapp_gateway_key()
     if gateway_key:
         headers["x-gateway-key"] = gateway_key
-    async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
-        response = await client.request(method, url, params=params, json=json_body, headers=headers)
+    try:
+        async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
+            response = await client.request(method, url, params=params, json=json_body, headers=headers)
+    except httpx.RequestError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="WhatsApp gateway is not reachable. Deploy the WhatsApp gateway service and set WHATSAPP_GATEWAY_URL correctly.",
+        ) from exc
     data = response.json() if response.content else {}
     if response.status_code >= 400:
         detail = data.get("error") if isinstance(data, dict) else "WhatsApp gateway request failed."
@@ -1187,11 +1193,19 @@ async def init_client_whatsapp(current_client: dict = Depends(get_current_client
 @app.get("/api/client/whatsapp/qr", dependencies=[Depends(rate_limit_request)])
 async def get_client_whatsapp_qr(current_client: dict = Depends(get_current_client)) -> dict:
     account = await get_whatsapp_account(current_client["client_id"])
-    gateway_state = await _call_whatsapp_gateway(
-        "GET",
-        "/api/whatsapp/qr",
-        params={"clientId": current_client["client_id"]},
-    )
+    try:
+        gateway_state = await _call_whatsapp_gateway(
+            "GET",
+            "/api/whatsapp/qr",
+            params={"clientId": current_client["client_id"]},
+        )
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            item = _serialize_whatsapp_account(account)
+            item["gateway_reachable"] = False
+            item["last_error"] = str(exc.detail)
+            return {"item": item}
+        raise
     item = _serialize_whatsapp_account(account, gateway_state)
     item["gateway_reachable"] = True
     return {"item": item}
