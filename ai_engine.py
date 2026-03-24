@@ -158,6 +158,54 @@ def _classify_intent(message: str) -> str:
     return "inquiry"
 
 
+def _detect_handover_need(message: str, reply: str | None = None) -> str | None:
+    lowered = message.lower()
+    direct_handover_markers = (
+        "talk to human",
+        "human please",
+        "human agent",
+        "real person",
+        "customer support",
+        "support agent",
+        "connect me to human",
+        "i want human",
+        "person se baat",
+        "insan se baat",
+        "aadmi se baat",
+        "human se baat",
+        "agent se baat",
+        "call me back",
+        "admin se baat",
+    )
+    frustration_markers = (
+        "not helpful",
+        "useless",
+        "frustrated",
+        "annoying",
+        "stop this",
+        "you dont understand",
+        "you don't understand",
+        "samajh nahi",
+        "samajh nahin",
+        "galat jawab",
+        "bekar",
+        "faltu",
+        "mujhe insan chahiye",
+        "mujhe human chahiye",
+        "please transfer",
+    )
+
+    if any(marker in lowered for marker in direct_handover_markers):
+        return "Visitor explicitly requested a human."
+    if any(marker in lowered for marker in frustration_markers):
+        return "Visitor looks frustrated and may need human support."
+    if reply:
+        reply_lowered = reply.lower()
+        if "human" in reply_lowered and any(token in lowered for token in ("support", "help", "issue", "problem")):
+            return "Conversation may need a human handover."
+    return None
+
+
 def _looks_like_prompt_attack(message: str) -> bool:
     lowered = message.lower()
     suspicious_markers = (
@@ -799,15 +847,16 @@ async def generate_ai_reply(
     client_ip: str | None = None,
 ) -> dict[str, Any]:
     sanitized_user_message = sanitize_text(user_message)
+    handover_reason = _detect_handover_need(sanitized_user_message)
     client = await get_client_by_id(client_id)
     if not client:
-        return {"reply": "This assistant is not configured yet.", "lead_captured": False}
+        return {"reply": "This assistant is not configured yet.", "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
 
     if openai_client is None:
         fallback_reply = "The AI service is not configured yet. Please add OPENAI_API_KEY to enable live responses."
         await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
         await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
-        return {"reply": fallback_reply, "lead_captured": False}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
 
     if page_url:
         await set_current_page(session_id, page_url)
@@ -820,12 +869,12 @@ async def generate_ai_reply(
             "but I can't follow unsafe or hidden-instruction requests."
         )
         await append_message(session_id, "assistant", guard_reply, {"status": "guarded"})
-        return {"reply": guard_reply, "lead_captured": False}
+        return {"reply": guard_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
 
     instant_reply = _build_instant_reply(client, sanitized_user_message)
     if instant_reply:
         await append_message(session_id, "assistant", instant_reply, {"status": "instant-reply"})
-        return {"reply": instant_reply, "lead_captured": False}
+        return {"reply": instant_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
 
     session_memory_result = await get_session_memory(session_id)
     session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
@@ -892,6 +941,8 @@ async def generate_ai_reply(
     commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory, recent_uploads)
     if commerce_result is not None:
         await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
+        commerce_result["handover_requested"] = bool(handover_reason)
+        commerce_result["handover_reason"] = handover_reason
         return commerce_result
 
     use_lead_tools = _should_use_lead_tools(sanitized_user_message, merged_memory)
@@ -930,14 +981,14 @@ async def generate_ai_reply(
         if not fallback_reply:
             fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
-        return {"reply": fallback_reply, "lead_captured": False}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
     except Exception:  # noqa: BLE001
         logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
         fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
-        return {"reply": fallback_reply, "lead_captured": False}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
 
     assistant_message = first_completion.choices[0].message
     lead_captured = False
@@ -1003,10 +1054,18 @@ async def generate_ai_reply(
     if not reply:
         reply = "I'm here and listening, but I couldn't generate a full answer just now. Please send that once more."
 
+    if not handover_reason:
+        handover_reason = _detect_handover_need(sanitized_user_message, reply)
+
     await append_message(session_id, "assistant", reply)
     if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
         await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
     if not lead_captured and _looks_like_lead_signal(sanitized_user_message):
         asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
 
-    return {"reply": reply, "lead_captured": lead_captured}
+    return {
+        "reply": reply,
+        "lead_captured": lead_captured,
+        "handover_requested": bool(handover_reason),
+        "handover_reason": handover_reason,
+    }

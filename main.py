@@ -1648,6 +1648,18 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str) -> 
                             "createdAt": datetime.now(timezone.utc).isoformat(),
                         },
                     )
+                    if result.get("handover_requested"):
+                        handover_message = result.get("handover_reason") or "Visitor may need a human agent."
+                        await append_message(session_id, "system", f"Handover alert: {handover_message}", {"channel": "system"})
+                        await _broadcast_to_admins(
+                            client_id,
+                            {
+                                "type": "handover_alert",
+                                "sessionId": session_id,
+                                "content": handover_message,
+                                "createdAt": datetime.now(timezone.utc).isoformat(),
+                            },
+                        )
                     await _send_session_snapshot(client_id)
                 except Exception:  # noqa: BLE001
                     logger.exception("Assistant mirror failed for client %s session %s.", client_id, session_id)
