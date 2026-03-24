@@ -14,12 +14,13 @@ import pino from "pino";
 type OutboundJob = {
   jid: string;
   text: string;
-  kind: "ai_reply" | "lead_alert";
+  kind: "ai_reply" | "lead_alert" | "manual_reply";
 };
 
 type InboundJob = {
   jid: string;
   text: string;
+  pushName: string | null;
 };
 
 type GatewayState = {
@@ -165,25 +166,28 @@ async function processOutboundQueue(state: GatewayState) {
       if (!job || !state.socket || !state.connected) {
         continue;
       }
-
-      await delay(randomInt(8000, 15000));
-
       try {
-        await state.socket.presenceSubscribe(job.jid);
-      } catch {}
+        await delay(randomInt(8000, 15000));
 
-      try {
-        await state.socket.sendPresenceUpdate("composing", job.jid);
-      } catch {}
+        try {
+          await state.socket.presenceSubscribe(job.jid);
+        } catch {}
 
-      await delay(randomInt(3000, 6000));
+        try {
+          await state.socket.sendPresenceUpdate("composing", job.jid);
+        } catch {}
 
-      try {
-        await state.socket.sendPresenceUpdate("paused", job.jid);
-      } catch {}
+        await delay(randomInt(3000, 6000));
 
-      await state.socket.sendMessage(job.jid, { text: job.text });
-      logger.info({ clientId: state.clientId, jid: job.jid, kind: job.kind }, "WhatsApp outbound message sent");
+        try {
+          await state.socket.sendPresenceUpdate("paused", job.jid);
+        } catch {}
+
+        await state.socket.sendMessage(job.jid, { text: job.text });
+        logger.info({ clientId: state.clientId, jid: job.jid, kind: job.kind }, "WhatsApp outbound message sent");
+      } catch (error) {
+        logger.error({ clientId: state.clientId, jid: job.jid, kind: job.kind, error }, "WhatsApp outbound queue item failed");
+      }
     }
   } finally {
     state.outboundProcessing = false;
@@ -196,8 +200,8 @@ async function enqueueOutboundMessage(clientId: string, jid: string, text: strin
   await processOutboundQueue(state);
 }
 
-async function requestAiReply(clientId: string, sessionId: string, message: string) {
-  const response = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/ai-reply`, {
+async function forwardIncomingMessage(clientId: string, phoneNumber: string, message: string, pushName?: string | null) {
+  const response = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/incoming`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
@@ -205,17 +209,13 @@ async function requestAiReply(clientId: string, sessionId: string, message: stri
     },
     body: JSON.stringify({
       client_id: clientId,
-      session_id: sessionId,
+      phone_number: phoneNumber,
       message,
-      page_url: "whatsapp",
+      push_name: pushName || undefined,
     }),
   });
 
-  const data = (await response.json().catch(() => ({}))) as {
-    reply?: string;
-    handover_requested?: boolean;
-    handover_reason?: string;
-  };
+  const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
 
   if (!response.ok) {
     throw new Error((data as any)?.detail || "AI reply request failed");
@@ -236,12 +236,10 @@ async function processInboundQueue(state: GatewayState) {
       if (!job) {
         continue;
       }
-
-      const result = await requestAiReply(state.clientId, job.jid.replace("@s.whatsapp.net", ""), job.text);
-      const reply = String(result.reply || "").trim();
-
-      if (reply) {
-        await enqueueOutboundMessage(state.clientId, job.jid, reply, "ai_reply");
+      try {
+        await forwardIncomingMessage(state.clientId, job.jid.replace("@s.whatsapp.net", ""), job.text, job.pushName);
+      } catch (error) {
+        logger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
       }
     }
   } finally {
@@ -318,6 +316,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       state.inboundQueue.push({
         jid: remoteJid,
         text,
+        pushName: item.pushName || null,
       });
     }
 
@@ -411,6 +410,25 @@ export async function sendLeadAlert(clientId: string, message: string, phoneNumb
 
   await enqueueOutboundMessage(state.clientId, targetJid, message, "lead_alert");
 
+  return {
+    queued: true,
+    target: targetJid.replace("@s.whatsapp.net", ""),
+  };
+}
+
+export async function sendManualMessage(clientId: string, message: string, phoneNumber: string, kind: "manual_reply" | "ai_reply" = "manual_reply") {
+  const state = await initializeWhatsApp(clientId);
+  const targetJid = toJid(phoneNumber);
+
+  if (!state.connected || !state.socket) {
+    throw new Error("WhatsApp is not connected yet.");
+  }
+
+  if (!targetJid) {
+    throw new Error("A valid WhatsApp phone number is required.");
+  }
+
+  await enqueueOutboundMessage(state.clientId, targetJid, message, kind);
   return {
     queued: true,
     target: targetJid.replace("@s.whatsapp.net", ""),

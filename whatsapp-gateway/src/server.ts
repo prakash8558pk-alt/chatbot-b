@@ -1,6 +1,6 @@
 import express from "express";
 import cors from "cors";
-import { getWhatsAppConnectionState, getWhatsAppQrState, initializeWhatsApp, sendLeadAlert } from "./whatsappService.js";
+import { getWhatsAppConnectionState, getWhatsAppQrState, initializeWhatsApp, sendLeadAlert, sendManualMessage } from "./whatsappService.js";
 
 const app = express();
 
@@ -107,6 +107,28 @@ app.post("/api/whatsapp/lead-alert", async (req, res) => {
     console.error("Lead alert failed:", error);
     return res.status(500).json({
       error: "Failed to queue WhatsApp lead alert",
+      details: error?.message || "Unknown error",
+    });
+  }
+});
+
+app.post("/api/whatsapp/manual-send", async (req, res) => {
+  try {
+    const clientId = String(req.body?.clientId || "").trim();
+    const phoneNumber = String(req.body?.phoneNumber || "").trim();
+    const message = String(req.body?.message || "").trim();
+    const kind = String(req.body?.kind || "manual_reply").trim() === "ai_reply" ? "ai_reply" : "manual_reply";
+
+    if (!clientId || !phoneNumber || !message) {
+      return res.status(400).json({ error: "clientId, phoneNumber, and message are required" });
+    }
+
+    const item = await sendManualMessage(clientId, message, phoneNumber, kind);
+    return res.json(item);
+  } catch (error: any) {
+    console.error("Manual WhatsApp send failed:", error);
+    return res.status(500).json({
+      error: "Failed to queue manual WhatsApp message",
       details: error?.message || "Unknown error",
     });
   }

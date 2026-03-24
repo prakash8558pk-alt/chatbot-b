@@ -923,6 +923,7 @@ async def generate_ai_reply(
         "visitor_phone": merged_phone,
         "intent_summary": merged_intent,
     }
+    is_whatsapp_channel = str(current_page or "").lower().startswith("whatsapp")
     language_instruction = (
         "Reply in natural Hindi or easy Hinglish because the visitor is speaking in Hindi/Hinglish. "
         "Use simple, human-sounding wording that feels like a real person speaking naturally. "
@@ -930,6 +931,11 @@ async def generate_ai_reply(
         if _prefers_hindi_style(sanitized_user_message)
         else "Reply in the same language the visitor is using. Keep the wording natural and conversational."
     )
+    if is_whatsapp_channel:
+        language_instruction += (
+            " This is a WhatsApp conversation. Reply like a real human support agent: warm, brief, natural, and practical. "
+            "Do not mention being an AI or bot."
+        )
 
     reply_cache_key = _reply_cache_key(client_id, current_page, sanitized_user_message)
     if _is_fast_path_candidate(sanitized_user_message):

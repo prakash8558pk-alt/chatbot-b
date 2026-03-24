@@ -122,6 +122,7 @@ from security import (
 )
 from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
+from whatsapp_inbox import router as whatsapp_inbox_router
 
 load_backend_env()
 logger = logging.getLogger(__name__)
@@ -566,6 +567,7 @@ app.add_middleware(
 app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(payment_router)
 app.include_router(whatsapp_router)
+app.include_router(whatsapp_inbox_router)
 
 VISITOR_CONNECTIONS: dict[str, WebSocket] = {}
 VISITOR_CLIENTS: dict[str, str] = {}

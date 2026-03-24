@@ -21,6 +21,8 @@ SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
+WHATSAPP_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 7
+WHATSAPP_MAX_MESSAGES = 120
 
 
 def _messages_key(session_id: str) -> str:
@@ -50,6 +52,30 @@ def _contact_memory_key(client_id: str, phone_number: str) -> str:
 def _ip_memory_key(client_id: str, client_ip: str) -> str:
     safe_ip = (client_ip or "unknown").replace(":", "_")
     return f"client:{client_id}:ip:{safe_ip}"
+
+
+def _wa_phone_key(phone_number: str) -> str:
+    return "".join(character for character in str(phone_number or "") if character.isdigit()) or "unknown"
+
+
+def _wa_chats_key(client_id: str) -> str:
+    return f"wa:client:{client_id}:chats"
+
+
+def _wa_messages_key(client_id: str, phone_number: str) -> str:
+    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:messages"
+
+
+def _wa_meta_key(client_id: str, phone_number: str) -> str:
+    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:meta"
+
+
+def _wa_bot_key(client_id: str, phone_number: str) -> str:
+    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:bot"
+
+
+def _wa_takeover_key(client_id: str, phone_number: str) -> str:
+    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:takeover"
 
 
 def _normalize_value(value: Any) -> Any:
@@ -326,6 +352,194 @@ async def set_handover_request(session_id: str, requested: bool, reason: str | N
         payload["handover_reason"] = ""
     await _hset_many(_meta_key(session_id), payload)
     await _touch_session_ttl(session_id)
+
+
+async def _touch_whatsapp_ttl(client_id: str, phone_number: str) -> None:
+    if redis is None:
+        return
+    safe_phone = _wa_phone_key(phone_number)
+    await redis.expire(_wa_chats_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS)
+    await redis.expire(_wa_messages_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
+    await redis.expire(_wa_meta_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
+    await redis.expire(_wa_bot_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
+
+
+async def append_whatsapp_message(
+    client_id: str,
+    phone_number: str,
+    *,
+    direction: str,
+    content: str,
+    sender_name: str | None = None,
+    avatar_url: str | None = None,
+    unread_increment: bool = False,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if redis is None:
+        created_at = datetime.now(timezone.utc).isoformat()
+        return {
+            "direction": direction,
+            "content": content,
+            "created_at": created_at,
+            "metadata": metadata or {},
+        }
+
+    created_at = datetime.now(timezone.utc).isoformat()
+    safe_phone = _wa_phone_key(phone_number)
+    item = {
+        "phone_number": safe_phone,
+        "direction": direction,
+        "content": content,
+        "created_at": created_at,
+        "metadata": metadata or {},
+    }
+    messages_key = _wa_messages_key(client_id, safe_phone)
+    meta_key = _wa_meta_key(client_id, safe_phone)
+    await redis.sadd(_wa_chats_key(client_id), safe_phone)
+    await redis.rpush(messages_key, json.dumps(item, ensure_ascii=True))
+    await redis.ltrim(messages_key, -WHATSAPP_MAX_MESSAGES, -1)
+
+    existing_unread = await redis.hget(meta_key, "unread_count")
+    unread_count = int(_normalize_value(existing_unread) or "0")
+    if unread_increment:
+        unread_count += 1
+
+    await _hset_many(
+        meta_key,
+        {
+            "phone_number": safe_phone,
+            "sender_name": sender_name or safe_phone,
+            "avatar_url": avatar_url or "",
+            "last_message": content,
+            "last_direction": direction,
+            "last_seen": created_at,
+            "unread_count": unread_count,
+        },
+    )
+    await _touch_whatsapp_ttl(client_id, safe_phone)
+    return item
+
+
+async def list_whatsapp_messages(client_id: str, phone_number: str) -> list[dict[str, Any]]:
+    if redis is None:
+        return []
+    entries = await redis.lrange(_wa_messages_key(client_id, phone_number), 0, -1)
+    messages: list[dict[str, Any]] = []
+    for entry in entries or []:
+        normalized = _normalize_value(entry)
+        if isinstance(normalized, str):
+            try:
+                messages.append(json.loads(normalized))
+            except json.JSONDecodeError:
+                continue
+    return messages[-WHATSAPP_MAX_MESSAGES:]
+
+
+async def get_whatsapp_chat_meta(client_id: str, phone_number: str) -> dict[str, Any]:
+    if redis is None:
+        return {}
+    metadata = await redis.hgetall(_wa_meta_key(client_id, phone_number))
+    return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+
+
+async def mark_whatsapp_chat_read(client_id: str, phone_number: str) -> None:
+    if redis is None:
+        return
+    await _hset_many(_wa_meta_key(client_id, phone_number), {"unread_count": 0})
+    await _touch_whatsapp_ttl(client_id, phone_number)
+
+
+async def set_whatsapp_bot_mode(client_id: str, phone_number: str, enabled: bool) -> None:
+    if redis is None:
+        return
+    await redis.set(_wa_bot_key(client_id, phone_number), "1" if enabled else "0")
+    await redis.expire(_wa_bot_key(client_id, phone_number), WHATSAPP_HISTORY_TTL_SECONDS)
+    await _hset_many(
+        _wa_meta_key(client_id, phone_number),
+        {
+            "bot_enabled": "1" if enabled else "0",
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_whatsapp_ttl(client_id, phone_number)
+
+
+async def get_whatsapp_bot_mode(client_id: str, phone_number: str) -> bool:
+    if redis is None:
+        return True
+    value = await redis.get(_wa_bot_key(client_id, phone_number))
+    normalized = _normalize_value(value)
+    if normalized is None:
+        return True
+    return str(normalized) == "1"
+
+
+async def set_whatsapp_human_takeover(client_id: str, phone_number: str, *, ttl_seconds: int) -> str:
+    if redis is None:
+        return datetime.now(timezone.utc).isoformat()
+    until = datetime.now(timezone.utc).timestamp() + max(ttl_seconds, 1)
+    await redis.setex(_wa_takeover_key(client_id, phone_number), ttl_seconds, str(until))
+    expires_at = datetime.fromtimestamp(until, tz=timezone.utc).isoformat()
+    await _hset_many(
+        _wa_meta_key(client_id, phone_number),
+        {
+            "human_takeover_until": expires_at,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_whatsapp_ttl(client_id, phone_number)
+    return expires_at
+
+
+async def clear_whatsapp_human_takeover(client_id: str, phone_number: str) -> None:
+    if redis is None:
+        return
+    await redis.delete(_wa_takeover_key(client_id, phone_number))
+    await _hset_many(_wa_meta_key(client_id, phone_number), {"human_takeover_until": ""})
+    await _touch_whatsapp_ttl(client_id, phone_number)
+
+
+async def get_whatsapp_human_takeover_until(client_id: str, phone_number: str) -> str | None:
+    if redis is None:
+        return None
+    value = await redis.get(_wa_takeover_key(client_id, phone_number))
+    normalized = _normalize_value(value)
+    if normalized is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(str(normalized)), tz=timezone.utc).isoformat()
+    except (TypeError, ValueError):
+        return None
+
+
+async def is_whatsapp_human_takeover_active(client_id: str, phone_number: str) -> bool:
+    return bool(await get_whatsapp_human_takeover_until(client_id, phone_number))
+
+
+async def list_whatsapp_chats(client_id: str) -> list[dict[str, Any]]:
+    if redis is None:
+        return []
+    phone_numbers = await redis.smembers(_wa_chats_key(client_id))
+    items: list[dict[str, Any]] = []
+    for raw_phone in phone_numbers or []:
+        phone_number = _normalize_value(raw_phone)
+        if not isinstance(phone_number, str):
+            continue
+        metadata = await get_whatsapp_chat_meta(client_id, phone_number)
+        item = {
+            "phone_number": phone_number,
+            "display_name": metadata.get("sender_name") or phone_number,
+            "avatar_url": metadata.get("avatar_url") or None,
+            "last_message": metadata.get("last_message") or "",
+            "last_direction": metadata.get("last_direction") or "incoming",
+            "last_seen": metadata.get("last_seen") or "",
+            "unread_count": int(metadata.get("unread_count") or 0),
+            "bot_enabled": await get_whatsapp_bot_mode(client_id, phone_number),
+            "human_takeover_until": await get_whatsapp_human_takeover_until(client_id, phone_number),
+        }
+        items.append(item)
+    items.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
+    return items
 
 
 async def get_cache_value(key: str) -> str | None:
