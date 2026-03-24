@@ -37,6 +37,7 @@ type GatewayState = {
   inboundQueue: InboundJob[];
   outboundProcessing: boolean;
   inboundProcessing: boolean;
+  reconnectTimer: NodeJS.Timeout | null;
 };
 
 const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "info" });
@@ -149,6 +150,7 @@ function getOrCreateState(clientId: string) {
     inboundQueue: [],
     outboundProcessing: false,
     inboundProcessing: false,
+    reconnectTimer: null,
   };
   sessions.set(safeClientId, fresh);
   return fresh;
@@ -280,16 +282,27 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
     if (connection === "close") {
       state.connected = false;
       state.phone = null;
+      state.socket = null;
 
       const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
       const loggedOut = statusCode === DisconnectReason.loggedOut;
-      state.lastError = loggedOut ? "WhatsApp session logged out" : "WhatsApp disconnected";
+      state.lastError = loggedOut
+        ? "WhatsApp session logged out"
+        : statusCode === DisconnectReason.connectionLost || statusCode === 408
+          ? "WhatsApp pairing expired. Refresh and scan the latest QR."
+          : "WhatsApp disconnected";
 
       await syncStatusToBackend(state);
       logger.warn({ clientId: state.clientId, statusCode, loggedOut }, "WhatsApp connection closed");
 
+      if (state.reconnectTimer) {
+        clearTimeout(state.reconnectTimer);
+        state.reconnectTimer = null;
+      }
+
       if (!loggedOut) {
-        setTimeout(() => {
+        state.reconnectTimer = setTimeout(() => {
+          state.reconnectTimer = null;
           void initializeWhatsApp(state.clientId, state.ownNumber || undefined);
         }, 3000);
       }
@@ -327,6 +340,10 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
 export async function initializeWhatsApp(clientId: string, ownNumber?: string) {
   const state = getOrCreateState(clientId);
   state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
+
+  if (state.socket && (state.connected || Boolean(state.qrCodeDataUrl))) {
+    return state;
+  }
 
   if (state.bootPromise) {
     await state.bootPromise;
