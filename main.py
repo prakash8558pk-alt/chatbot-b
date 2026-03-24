@@ -197,6 +197,27 @@ def _validate_admin_text(value: str | None, *, field_name: str, max_length: int)
     return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
 
 
+def _resolve_allowed_origin(request: Request) -> str | None:
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    if not origin:
+        return None
+    return origin if origin in ALLOWED_ORIGINS else None
+
+
+def _cors_headers_for_origin(origin: str | None, *, allow_credentials: bool) -> dict[str, str]:
+    if not origin:
+        return {}
+    headers = {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept",
+        "Vary": "Origin",
+    }
+    if allow_credentials:
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return headers
+
+
 def _looks_like_jpeg(file_bytes: bytes) -> bool:
     return file_bytes.startswith(b"\xff\xd8\xff")
 
@@ -618,6 +639,20 @@ async def public_widget_cors(request: Request, call_next):
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization",
         }
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=headers)
+        response = await call_next(request)
+        for key, value in headers.items():
+            response.headers[key] = value
+        return response
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def client_api_cors(request: Request, call_next):
+    if request.url.path.startswith("/api/client/"):
+        origin = _resolve_allowed_origin(request)
+        headers = _cors_headers_for_origin(origin, allow_credentials=True)
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
         response = await call_next(request)
