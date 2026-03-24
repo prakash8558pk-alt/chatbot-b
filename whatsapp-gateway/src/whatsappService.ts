@@ -232,6 +232,27 @@ async function forwardIncomingMessage(
     headers["x-whatsapp-internal-secret"] = INTERNAL_SECRET;
   }
 
+  console.log(
+    "[WA GATEWAY -> FASTAPI]",
+    JSON.stringify(
+      {
+        clientId,
+        phoneNumber,
+        pushName: pushName || null,
+        remoteJid: remoteJid || null,
+        messageId: messageId || null,
+        direction,
+        senderType,
+        createdAt: createdAt || null,
+        isHistory,
+        message,
+        webhookUrl: `${BACKEND_BASE_URL}/api/whatsapp/webhook`,
+      },
+      null,
+      2,
+    ),
+  );
+
   const response = await fetch(`${BACKEND_BASE_URL}/api/whatsapp/webhook`, {
     method: "POST",
     headers,
@@ -395,6 +416,23 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       if (!text) {
         continue;
       }
+
+      console.log(
+        "[WA GATEWAY RECEIVED]",
+        JSON.stringify(
+          {
+            clientId: state.clientId,
+            remoteJid: item.key?.remoteJid || null,
+            fromMe: item.key?.fromMe || false,
+            messageId: item.key?.id || null,
+            pushName: item.pushName || null,
+            text,
+            messageTimestamp: item.messageTimestamp || null,
+          },
+          null,
+          2,
+        ),
+      );
 
       state.inboundQueue.push({
         jid: remoteJid,

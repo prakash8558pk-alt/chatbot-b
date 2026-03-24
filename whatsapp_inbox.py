@@ -298,5 +298,21 @@ async def receive_internal_whatsapp_incoming(payload: WhatsAppIncomingPayload, r
 
 @router.post("/api/whatsapp/webhook")
 async def receive_whatsapp_webhook(payload: WhatsAppIncomingPayload, request: Request) -> dict:
+    print(
+        "[FASTAPI WEBHOOK RECEIVED]",
+        {
+            "client_id": payload.client_id,
+            "phone_number": payload.phone_number,
+            "push_name": payload.push_name,
+            "remote_jid": payload.remote_jid,
+            "message_id": payload.message_id,
+            "direction": payload.direction,
+            "sender_type": payload.sender_type,
+            "created_at": payload.created_at,
+            "is_history": payload.is_history,
+            "message": payload.message,
+        },
+        flush=True,
+    )
     _require_gateway_whatsapp_key(request)
     return await _handle_incoming_whatsapp_message(payload)

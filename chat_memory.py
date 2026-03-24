@@ -446,6 +446,23 @@ async def append_whatsapp_message(
         )
 
     await _hset_many(meta_key, meta_payload)
+    stored_count = await redis.llen(messages_key)
+    stored_last_message = _normalize_value(await redis.hget(meta_key, "last_message"))
+    print(
+        "[REDIS SAVED WHATSAPP MESSAGE]",
+        {
+            "client_id": client_id,
+            "phone_number": safe_phone,
+            "messages_key": messages_key,
+            "meta_key": meta_key,
+            "direction": direction,
+            "created_at": created_at,
+            "message_id": str(safe_metadata.get("message_id") or ""),
+            "stored_count": int(stored_count or 0),
+            "stored_last_message": stored_last_message,
+        },
+        flush=True,
+    )
     await _touch_whatsapp_ttl(client_id, safe_phone)
     return item
 
