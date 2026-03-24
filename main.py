@@ -50,6 +50,7 @@ from chat_memory import (
     get_human_mode,
     get_json_cache,
     get_recent_messages,
+    get_session_meta,
     list_active_sessions,
     mark_human_activity,
     register_active_session,
@@ -1197,8 +1198,15 @@ async def _ensure_live_chat_session_access(client_id: str, session_id: str) -> N
         return
 
     sessions = await list_active_sessions(client_id)
-    if not any((sanitize_text(item.get("session_id"), max_length=120) or "") == safe_session_id for item in sessions):
-        raise HTTPException(status_code=404, detail="Session not found.")
+    if any((sanitize_text(item.get("session_id"), max_length=120) or "") == safe_session_id for item in sessions):
+        return
+
+    session_meta = await get_session_meta(safe_session_id)
+    remembered_client_id = sanitize_text(session_meta.get("client_id"), max_length=100) or ""
+    if remembered_client_id == client_id:
+        return
+
+    raise HTTPException(status_code=404, detail="Session not found.")
 
 
 async def _find_existing_live_chat_admin_message(session_id: str, client_message_id: str) -> dict[str, Any] | None:

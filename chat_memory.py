@@ -257,6 +257,13 @@ async def get_current_page(session_id: str) -> str | None:
     return page_url if isinstance(page_url, str) else None
 
 
+async def get_session_meta(session_id: str) -> dict[str, Any]:
+    if redis is None:
+        return {}
+    metadata = await redis.hgetall(_meta_key(session_id))
+    return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+
+
 async def register_active_session(
     client_id: str,
     session_id: str,
