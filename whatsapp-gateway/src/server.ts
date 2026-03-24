@@ -13,7 +13,7 @@ app.use(
 app.use(express.json({ limit: "1mb" }));
 
 app.use((req, res, next) => {
-  if (req.path === "/health") {
+  if (req.path === "/health" || req.path === "/") {
     return next();
   }
 
@@ -31,6 +31,14 @@ app.use((req, res, next) => {
 
 app.get("/health", (_req, res) => {
   res.json({ status: "ok" });
+});
+
+app.get("/", (_req, res) => {
+  res.json({
+    status: "ok",
+    service: "resultfast-whatsapp-gateway",
+    message: "WhatsApp gateway is running. Use /health for uptime checks. Protected API routes require x-gateway-key.",
+  });
 });
 
 app.post("/api/whatsapp/init", async (req, res) => {
