@@ -279,19 +279,53 @@ async def send_client_whatsapp_manual_message(
             "kind": "manual_reply",
         },
     )
-    await append_whatsapp_message(
-        current_client["client_id"],
-        normalized_phone,
-        direction="outgoing",
-        content=safe_message,
-        metadata={"sender_type": "human"},
-    )
-    takeover_until = await set_whatsapp_human_takeover(
-        current_client["client_id"],
-        normalized_phone,
-        ttl_seconds=HUMAN_TAKEOVER_SECONDS,
-    )
-    return {"queued": True, "takeover_until": takeover_until, "gateway": gateway_result}
+
+    persisted = True
+    persistence_warning: str | None = None
+    created_at = datetime.now(timezone.utc).isoformat()
+    message_item: dict[str, Any] = {
+        "direction": "outgoing",
+        "content": safe_message,
+        "created_at": created_at,
+        "metadata": {"sender_type": "human"},
+    }
+    takeover_until = created_at
+
+    try:
+        message_item = await append_whatsapp_message(
+            current_client["client_id"],
+            normalized_phone,
+            direction="outgoing",
+            content=safe_message,
+            created_at=created_at,
+            metadata={"sender_type": "human"},
+        )
+        takeover_until = await set_whatsapp_human_takeover(
+            current_client["client_id"],
+            normalized_phone,
+            ttl_seconds=HUMAN_TAKEOVER_SECONDS,
+        )
+    except Exception as exc:
+        persisted = False
+        persistence_warning = sanitize_text(str(exc), max_length=500) or "Failed to persist WhatsApp send state."
+        print(
+            "[WHATSAPP MANUAL SEND PERSISTENCE FAILED]",
+            {
+                "client_id": current_client["client_id"],
+                "phone_number": normalized_phone,
+                "error": persistence_warning,
+            },
+            flush=True,
+        )
+
+    return {
+        "queued": True,
+        "persisted": persisted,
+        "warning": persistence_warning,
+        "takeover_until": takeover_until,
+        "gateway": gateway_result,
+        "message": _serialize_message(message_item),
+    }
 
 
 @router.post("/api/client/whatsapp/bot-mode", dependencies=[Depends(rate_limit_request)])
