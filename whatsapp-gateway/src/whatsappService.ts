@@ -1,0 +1,418 @@
+import fs from "node:fs/promises";
+import path from "node:path";
+import makeWASocket, {
+  Browsers,
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  makeCacheableSignalKeyStore,
+  useMultiFileAuthState,
+  type WASocket,
+} from "@whiskeysockets/baileys";
+import QRCode from "qrcode";
+import pino from "pino";
+
+type OutboundJob = {
+  jid: string;
+  text: string;
+  kind: "ai_reply" | "lead_alert";
+};
+
+type InboundJob = {
+  jid: string;
+  text: string;
+};
+
+type GatewayState = {
+  clientId: string;
+  socket: WASocket | null;
+  qrCodeDataUrl: string | null;
+  connected: boolean;
+  phone: string | null;
+  ownNumber: string | null;
+  bootPromise: Promise<void> | null;
+  lastQrAt: number | null;
+  lastError: string | null;
+  outboundQueue: OutboundJob[];
+  inboundQueue: InboundJob[];
+  outboundProcessing: boolean;
+  inboundProcessing: boolean;
+};
+
+const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "info" });
+const sessions = new Map<string, GatewayState>();
+const SESSION_ROOT =
+  process.env.WHATSAPP_SESSION_DIR ||
+  path.join(process.cwd(), ".session-store", "whatsapp");
+const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const INTERNAL_SECRET = (process.env.WHATSAPP_INTERNAL_SECRET || "").trim();
+
+function randomInt(min: number, max: number) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+function delay(ms: number) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sanitizeClientId(rawClientId: string) {
+  return rawClientId.replace(/[^a-zA-Z0-9_-]/g, "").trim();
+}
+
+function normalizePhone(value?: string | null) {
+  const digits = String(value || "").replace(/\D/g, "");
+  return digits || null;
+}
+
+function toJid(value?: string | null) {
+  const phone = normalizePhone(value);
+  return phone ? `${phone}@s.whatsapp.net` : null;
+}
+
+function extractMessageText(message: any) {
+  return (
+    message?.conversation ||
+    message?.extendedTextMessage?.text ||
+    message?.imageMessage?.caption ||
+    message?.videoMessage?.caption ||
+    ""
+  )
+    .toString()
+    .trim();
+}
+
+async function ensureDir(dirPath: string) {
+  await fs.mkdir(dirPath, { recursive: true });
+}
+
+async function getSessionDir(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  if (!safeClientId) {
+    throw new Error("Invalid clientId");
+  }
+  const dir = path.join(SESSION_ROOT, safeClientId);
+  await ensureDir(dir);
+  return dir;
+}
+
+async function syncStatusToBackend(state: GatewayState) {
+  if (!INTERNAL_SECRET) {
+    return;
+  }
+
+  try {
+    await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/status-sync`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-whatsapp-internal-secret": INTERNAL_SECRET,
+      },
+      body: JSON.stringify({
+        client_id: state.clientId,
+        status: state.connected
+          ? "connected"
+          : state.qrCodeDataUrl
+            ? "qr_ready"
+            : state.lastError
+              ? "error"
+              : "disconnected",
+        connected: state.connected,
+        phone: state.phone,
+        qr_available: Boolean(state.qrCodeDataUrl),
+        last_qr_at: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+        last_error: state.lastError,
+      }),
+    });
+  } catch (error) {
+    logger.warn({ clientId: state.clientId, error }, "Unable to sync WhatsApp state to backend");
+  }
+}
+
+function getOrCreateState(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  const existing = sessions.get(safeClientId);
+  if (existing) {
+    return existing;
+  }
+
+  const fresh: GatewayState = {
+    clientId: safeClientId,
+    socket: null,
+    qrCodeDataUrl: null,
+    connected: false,
+    phone: null,
+    ownNumber: null,
+    bootPromise: null,
+    lastQrAt: null,
+    lastError: null,
+    outboundQueue: [],
+    inboundQueue: [],
+    outboundProcessing: false,
+    inboundProcessing: false,
+  };
+  sessions.set(safeClientId, fresh);
+  return fresh;
+}
+
+async function processOutboundQueue(state: GatewayState) {
+  if (state.outboundProcessing) {
+    return;
+  }
+  state.outboundProcessing = true;
+
+  try {
+    while (state.outboundQueue.length > 0) {
+      const job = state.outboundQueue.shift();
+      if (!job || !state.socket || !state.connected) {
+        continue;
+      }
+
+      await delay(randomInt(8000, 15000));
+
+      try {
+        await state.socket.presenceSubscribe(job.jid);
+      } catch {}
+
+      try {
+        await state.socket.sendPresenceUpdate("composing", job.jid);
+      } catch {}
+
+      await delay(randomInt(3000, 6000));
+
+      try {
+        await state.socket.sendPresenceUpdate("paused", job.jid);
+      } catch {}
+
+      await state.socket.sendMessage(job.jid, { text: job.text });
+      logger.info({ clientId: state.clientId, jid: job.jid, kind: job.kind }, "WhatsApp outbound message sent");
+    }
+  } finally {
+    state.outboundProcessing = false;
+  }
+}
+
+async function enqueueOutboundMessage(clientId: string, jid: string, text: string, kind: OutboundJob["kind"]) {
+  const state = getOrCreateState(clientId);
+  state.outboundQueue.push({ jid, text, kind });
+  await processOutboundQueue(state);
+}
+
+async function requestAiReply(clientId: string, sessionId: string, message: string) {
+  const response = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/ai-reply`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-whatsapp-internal-secret": INTERNAL_SECRET,
+    },
+    body: JSON.stringify({
+      client_id: clientId,
+      session_id: sessionId,
+      message,
+      page_url: "whatsapp",
+    }),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as {
+    reply?: string;
+    handover_requested?: boolean;
+    handover_reason?: string;
+  };
+
+  if (!response.ok) {
+    throw new Error((data as any)?.detail || "AI reply request failed");
+  }
+
+  return data;
+}
+
+async function processInboundQueue(state: GatewayState) {
+  if (state.inboundProcessing) {
+    return;
+  }
+  state.inboundProcessing = true;
+
+  try {
+    while (state.inboundQueue.length > 0) {
+      const job = state.inboundQueue.shift();
+      if (!job) {
+        continue;
+      }
+
+      const result = await requestAiReply(state.clientId, job.jid.replace("@s.whatsapp.net", ""), job.text);
+      const reply = String(result.reply || "").trim();
+
+      if (reply) {
+        await enqueueOutboundMessage(state.clientId, job.jid, reply, "ai_reply");
+      }
+    }
+  } finally {
+    state.inboundProcessing = false;
+  }
+}
+
+function registerSocketHandlers(state: GatewayState, socket: WASocket) {
+  socket.ev.on("creds.update", async () => {
+    await syncStatusToBackend(state);
+  });
+
+  socket.ev.on("connection.update", async (update) => {
+    const { connection, lastDisconnect, qr } = update;
+
+    if (qr) {
+      state.qrCodeDataUrl = await QRCode.toDataURL(qr, {
+        errorCorrectionLevel: "M",
+        margin: 1,
+        width: 320,
+      });
+      state.connected = false;
+      state.phone = null;
+      state.lastQrAt = Date.now();
+      state.lastError = null;
+      await syncStatusToBackend(state);
+    }
+
+    if (connection === "open") {
+      state.connected = true;
+      state.qrCodeDataUrl = null;
+      state.phone = socket.user?.id?.split(":")[0] || null;
+      state.lastError = null;
+      await syncStatusToBackend(state);
+      logger.info({ clientId: state.clientId, phone: state.phone }, "WhatsApp connected");
+    }
+
+    if (connection === "close") {
+      state.connected = false;
+      state.phone = null;
+
+      const statusCode = (lastDisconnect?.error as any)?.output?.statusCode;
+      const loggedOut = statusCode === DisconnectReason.loggedOut;
+      state.lastError = loggedOut ? "WhatsApp session logged out" : "WhatsApp disconnected";
+
+      await syncStatusToBackend(state);
+      logger.warn({ clientId: state.clientId, statusCode, loggedOut }, "WhatsApp connection closed");
+
+      if (!loggedOut) {
+        setTimeout(() => {
+          void initializeWhatsApp(state.clientId, state.ownNumber || undefined);
+        }, 3000);
+      }
+    }
+  });
+
+  socket.ev.on("messages.upsert", async (payload) => {
+    const messages = payload.messages || [];
+
+    for (const item of messages) {
+      if (item.key?.fromMe) {
+        continue;
+      }
+      const remoteJid = item.key?.remoteJid;
+      if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
+        continue;
+      }
+
+      const text = extractMessageText(item.message);
+      if (!text) {
+        continue;
+      }
+
+      state.inboundQueue.push({
+        jid: remoteJid,
+        text,
+      });
+    }
+
+    await processInboundQueue(state);
+  });
+}
+
+export async function initializeWhatsApp(clientId: string, ownNumber?: string) {
+  const state = getOrCreateState(clientId);
+  state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
+
+  if (state.bootPromise) {
+    await state.bootPromise;
+    return state;
+  }
+
+  state.bootPromise = (async () => {
+    const sessionDir = await getSessionDir(clientId);
+    const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
+    const { version } = await fetchLatestBaileysVersion();
+
+    const socket = makeWASocket({
+      version,
+      browser: Browsers.windows("TrainingAI B2B AI Growth System"),
+      auth: {
+        creds: authState.creds,
+        keys: makeCacheableSignalKeyStore(authState.keys, logger),
+      },
+      printQRInTerminal: false,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      logger,
+      defaultQueryTimeoutMs: 60_000,
+      connectTimeoutMs: 60_000,
+      keepAliveIntervalMs: 25_000,
+    });
+
+    state.socket = socket;
+    registerSocketHandlers(state, socket);
+    socket.ev.on("creds.update", saveCreds);
+  })();
+
+  try {
+    await state.bootPromise;
+  } finally {
+    state.bootPromise = null;
+  }
+
+  return state;
+}
+
+export async function getWhatsAppQrState(clientId: string) {
+  const state = await initializeWhatsApp(clientId);
+
+  return {
+    clientId: state.clientId,
+    status: state.connected ? "connected" : state.qrCodeDataUrl ? "qr_ready" : "initializing",
+    connected: state.connected,
+    phone: state.phone,
+    qrCodeDataUrl: state.connected ? null : state.qrCodeDataUrl,
+    lastQrAt: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+    lastError: state.lastError,
+  };
+}
+
+export async function getWhatsAppConnectionState(clientId: string) {
+  const state = getOrCreateState(clientId);
+
+  return {
+    clientId: state.clientId,
+    status: state.connected ? "connected" : state.qrCodeDataUrl ? "qr_ready" : "disconnected",
+    connected: state.connected,
+    phone: state.phone,
+    qrAvailable: Boolean(state.qrCodeDataUrl),
+    lastQrAt: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+    lastError: state.lastError,
+  };
+}
+
+export async function sendLeadAlert(clientId: string, message: string, phoneNumber?: string | null) {
+  const state = await initializeWhatsApp(clientId);
+  const targetJid = toJid(phoneNumber || state.ownNumber || state.phone);
+
+  if (!state.connected || !state.socket) {
+    throw new Error("WhatsApp is not connected yet.");
+  }
+
+  if (!targetJid) {
+    throw new Error("No connected WhatsApp number is available for this client.");
+  }
+
+  await enqueueOutboundMessage(state.clientId, targetJid, message, "lead_alert");
+
+  return {
+    queued: true,
+    target: targetJid.replace("@s.whatsapp.net", ""),
+  };
+}

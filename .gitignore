@@ -6,3 +6,5 @@ __pycache__/
 app.db
 .backend.log
 .backend.err.log
+whatsapp-gateway/.session-store/
+whatsapp-gateway/node_modules/

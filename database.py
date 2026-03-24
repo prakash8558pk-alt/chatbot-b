@@ -76,6 +76,7 @@ def _safe_table_name(table_name: str) -> str:
         "business_profile",
         "widget_preferences",
         "widget_uploads",
+        "whatsapp_accounts",
         "client_billing",
         "users",
         "super_admins",
@@ -502,6 +503,20 @@ async def init_db() -> None:
             asset_type TEXT NOT NULL,
             original_name TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS whatsapp_accounts (
+            client_id TEXT PRIMARY KEY,
+            connection_status TEXT NOT NULL DEFAULT 'disconnected',
+            connected_phone TEXT,
+            qr_available INTEGER NOT NULL DEFAULT 0,
+            last_qr_at TEXT,
+            last_error TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
@@ -1085,6 +1100,51 @@ async def list_recent_widget_uploads(client_id: str, session_id: str, limit: int
             safe_limit,
         ),
     )
+
+
+async def get_whatsapp_account(client_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM whatsapp_accounts WHERE client_id = ?", (client_id,))
+
+
+async def upsert_whatsapp_account(
+    client_id: str,
+    *,
+    connection_status: str,
+    connected_phone: str | None = None,
+    qr_available: bool = False,
+    last_qr_at: str | None = None,
+    last_error: str | None = None,
+) -> dict[str, Any] | None:
+    await execute(
+        """
+        INSERT INTO whatsapp_accounts (
+            client_id,
+            connection_status,
+            connected_phone,
+            qr_available,
+            last_qr_at,
+            last_error,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id) DO UPDATE SET
+            connection_status = excluded.connection_status,
+            connected_phone = excluded.connected_phone,
+            qr_available = excluded.qr_available,
+            last_qr_at = excluded.last_qr_at,
+            last_error = excluded.last_error,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            client_id,
+            _normalize_text(connection_status, max_length=40) or "disconnected",
+            _normalize_text(connected_phone, max_length=40),
+            1 if qr_available else 0,
+            _normalize_text(last_qr_at, max_length=80),
+            _normalize_text(last_error, max_length=500),
+        ),
+    )
+    return await get_whatsapp_account(client_id)
 
 
 async def update_crm_webhook(client_id: str, crm_webhook_url: str | None) -> dict[str, Any] | None:

@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 import cloudinary
 import cloudinary.uploader
+import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
@@ -83,6 +84,7 @@ from database import (
     get_knowledge_chunk,
     get_order_by_id,
     get_super_admin_by_id,
+    get_whatsapp_account,
     init_db,
     list_activity_logs,
     list_all_client_accounts,
@@ -99,6 +101,7 @@ from database import (
     upsert_knowledge_base_item,
     upsert_business_profile,
     update_super_admin_credentials,
+    upsert_whatsapp_account,
     update_knowledge_chunk,
     update_knowledge_crawl_job,
     update_client_profile,
@@ -128,6 +131,7 @@ READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
 HUMAN_MODE_IDLE_TIMEOUT_SECONDS = 120
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
+WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
 def _parse_csv_env(value: str | None) -> list[str]:
     if not value:
         return []
@@ -289,6 +293,72 @@ def _normalize_domain(value: str) -> str | None:
     parsed = urlparse((value or "").strip())
     hostname = (parsed.hostname or "").lower().strip()
     return hostname or None
+
+
+def _get_whatsapp_gateway_url() -> str:
+    return (os.getenv("WHATSAPP_GATEWAY_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
+
+
+def _get_whatsapp_gateway_key() -> str:
+    return (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
+
+
+async def _call_whatsapp_gateway(
+    method: str,
+    path: str,
+    *,
+    params: dict[str, Any] | None = None,
+    json_body: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    url = f"{_get_whatsapp_gateway_url()}{path}"
+    headers: dict[str, str] = {}
+    gateway_key = _get_whatsapp_gateway_key()
+    if gateway_key:
+        headers["x-gateway-key"] = gateway_key
+    async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
+        response = await client.request(method, url, params=params, json=json_body, headers=headers)
+    data = response.json() if response.content else {}
+    if response.status_code >= 400:
+        detail = data.get("error") if isinstance(data, dict) else "WhatsApp gateway request failed."
+        raise HTTPException(status_code=response.status_code, detail=detail or "WhatsApp gateway request failed.")
+    return data if isinstance(data, dict) else {}
+
+
+def _serialize_whatsapp_account(account: dict[str, Any] | None, gateway_state: dict[str, Any] | None = None) -> dict[str, Any]:
+    base = {
+        "connection_status": "disconnected",
+        "connected": False,
+        "connected_phone": None,
+        "qr_available": False,
+        "qr_code_data_url": None,
+        "last_qr_at": None,
+        "last_error": None,
+    }
+    if account:
+        base.update(
+            {
+                "connection_status": sanitize_text(account.get("connection_status"), max_length=40) or "disconnected",
+                "connected": (sanitize_text(account.get("connection_status"), max_length=40) or "").lower() == "connected",
+                "connected_phone": sanitize_text(account.get("connected_phone"), max_length=40) or None,
+                "qr_available": bool(account.get("qr_available")),
+                "last_qr_at": sanitize_text(account.get("last_qr_at"), max_length=80) or None,
+                "last_error": sanitize_text(account.get("last_error"), max_length=500) or None,
+            }
+        )
+    if gateway_state:
+        status = sanitize_text(gateway_state.get("status"), max_length=40) or base["connection_status"]
+        connected = bool(gateway_state.get("connected"))
+        base.update(
+            {
+                "connection_status": status,
+                "connected": connected,
+                "connected_phone": sanitize_text(gateway_state.get("phone"), max_length=40) or base["connected_phone"],
+                "qr_available": bool(gateway_state.get("qrCodeDataUrl")),
+                "qr_code_data_url": sanitize_text(gateway_state.get("qrCodeDataUrl"), max_length=2_000_000) or None,
+                "last_qr_at": sanitize_text(gateway_state.get("lastQrAt"), max_length=80) or base["last_qr_at"],
+            }
+        )
+    return base
 
 
 def _build_business_profile_memory(current_client: dict[str, Any], profile: dict[str, Any]) -> str:
@@ -594,6 +664,28 @@ class BillingCheckoutPayload(BaseModel):
     cancel_url: str | None = None
 
 
+class WhatsAppLeadAlertPayload(BaseModel):
+    message: str
+    phone_number: str | None = None
+
+
+class WhatsAppStatusSyncPayload(BaseModel):
+    client_id: str
+    status: str
+    connected: bool = False
+    phone: str | None = None
+    qr_available: bool = False
+    last_qr_at: str | None = None
+    last_error: str | None = None
+
+
+class WhatsAppInboundPayload(BaseModel):
+    client_id: str
+    session_id: str
+    message: str
+    page_url: str | None = "whatsapp"
+
+
 class SuperAdminAccessPayload(BaseModel):
     plan_code: str = "pro"
     duration_months: int = 1
@@ -666,6 +758,13 @@ async def _invalidate_client_read_caches(
         keys.append(_cache_key_widget_config(client_id))
     await delete_cache_values(keys)
     await invalidate_client_auth_cache(client_id, phone_number)
+
+
+def _require_internal_whatsapp_key(request: Request) -> None:
+    expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
+    provided = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
+    if not expected or provided != expected:
+        raise HTTPException(status_code=403, detail="Forbidden.")
 
 
 async def _load_client_leads(client_id: str) -> dict[str, Any]:
@@ -741,6 +840,7 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
     billing = await get_client_billing_snapshot(client["client_id"])
     widget_preferences = await get_widget_preferences(client["client_id"]) or {}
+    whatsapp_account = await get_whatsapp_account(client["client_id"])
     leads_limit = int(billing.get("leads_limit") or 0)
     leads_used = await count_client_leads(client["client_id"]) if leads_limit > 0 else 0
     effective_billing = {
@@ -774,6 +874,7 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "widget_welcome_mode": sanitize_text(widget_preferences.get("welcome_mode"), max_length=20) or "smart",
         "tone": sanitize_text(client.get("tone"), max_length=50),
         "guardrails": sanitize_text(client.get("guardrails"), max_length=1000) or None,
+        "whatsapp": _serialize_whatsapp_account(whatsapp_account),
         "billing": effective_billing,
     }
 
@@ -1044,6 +1145,73 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
     return await _serialize_client(updated_client)
+
+
+@app.get("/api/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
+async def get_client_whatsapp_status(current_client: dict = Depends(get_current_client)) -> dict:
+    account = await get_whatsapp_account(current_client["client_id"])
+    gateway_state: dict[str, Any] | None = None
+    try:
+        gateway_state = await _call_whatsapp_gateway(
+            "GET",
+            "/api/whatsapp/status",
+            params={"clientId": current_client["client_id"]},
+        )
+    except HTTPException as exc:
+        if exc.status_code >= 500:
+            account_payload = _serialize_whatsapp_account(account)
+            account_payload["gateway_reachable"] = False
+            return {"item": account_payload}
+        raise
+    item = _serialize_whatsapp_account(account, gateway_state)
+    item["gateway_reachable"] = True
+    return {"item": item}
+
+
+@app.post("/api/client/whatsapp/init", dependencies=[Depends(rate_limit_request)])
+async def init_client_whatsapp(current_client: dict = Depends(get_current_client)) -> dict:
+    profile = await get_business_profile(current_client["client_id"]) or {}
+    result = await _call_whatsapp_gateway(
+        "POST",
+        "/api/whatsapp/init",
+        json_body={
+            "clientId": current_client["client_id"],
+            "ownNumber": sanitize_text(profile.get("whatsapp_number"), max_length=40) or sanitize_text(current_client.get("phone_number"), max_length=40),
+        },
+    )
+    await upsert_whatsapp_account(current_client["client_id"], connection_status="initializing", qr_available=False)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": result}
+
+
+@app.get("/api/client/whatsapp/qr", dependencies=[Depends(rate_limit_request)])
+async def get_client_whatsapp_qr(current_client: dict = Depends(get_current_client)) -> dict:
+    account = await get_whatsapp_account(current_client["client_id"])
+    gateway_state = await _call_whatsapp_gateway(
+        "GET",
+        "/api/whatsapp/qr",
+        params={"clientId": current_client["client_id"]},
+    )
+    item = _serialize_whatsapp_account(account, gateway_state)
+    item["gateway_reachable"] = True
+    return {"item": item}
+
+
+@app.post("/api/client/whatsapp/lead-alert", dependencies=[Depends(rate_limit_request)])
+async def send_client_whatsapp_lead_alert(payload: WhatsAppLeadAlertPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    safe_message = _validate_admin_text(payload.message, field_name="Lead alert message", max_length=2000)
+    if not safe_message:
+        raise HTTPException(status_code=400, detail="Lead alert message is required.")
+    result = await _call_whatsapp_gateway(
+        "POST",
+        "/api/whatsapp/lead-alert",
+        json_body={
+            "clientId": current_client["client_id"],
+            "message": safe_message,
+            "phoneNumber": _validate_admin_text(payload.phone_number, field_name="Phone number", max_length=40),
+        },
+    )
+    return {"item": result}
 
 
 @app.get("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
@@ -1472,6 +1640,44 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
     await delete_knowledge_chunk(chunk_id)
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"status": "deleted", "vector_deleted": vector_deleted}
+
+
+@app.post("/api/internal/whatsapp/status-sync")
+async def sync_whatsapp_status(payload: WhatsAppStatusSyncPayload, request: Request) -> dict:
+    _require_internal_whatsapp_key(request)
+    item = await upsert_whatsapp_account(
+        sanitize_text(payload.client_id, max_length=100) or "",
+        connection_status=sanitize_text(payload.status, max_length=40) or "disconnected",
+        connected_phone=sanitize_text(payload.phone, max_length=40),
+        qr_available=bool(payload.qr_available),
+        last_qr_at=sanitize_text(payload.last_qr_at, max_length=80),
+        last_error=sanitize_text(payload.last_error, max_length=500),
+    )
+    if payload.client_id:
+        client = await get_client_by_id(payload.client_id)
+        await _invalidate_client_read_caches(payload.client_id, phone_number=client.get("phone_number") if client else None)
+    return {"item": item}
+
+
+@app.post("/api/internal/whatsapp/ai-reply")
+async def generate_whatsapp_ai_reply(payload: WhatsAppInboundPayload, request: Request) -> dict:
+    _require_internal_whatsapp_key(request)
+    client_id = sanitize_text(payload.client_id, max_length=100) or ""
+    user_message = _validate_admin_text(payload.message, field_name="WhatsApp message", max_length=4000) or ""
+    session_id = sanitize_text(payload.session_id, max_length=120) or ""
+    if not client_id or not user_message or not session_id:
+        raise HTTPException(status_code=400, detail="client_id, session_id, and message are required.")
+    result = await generate_ai_reply(
+        client_id=client_id,
+        session_id=session_id,
+        user_message=user_message,
+        page_url=sanitize_text(payload.page_url, max_length=255) or "whatsapp",
+    )
+    return {
+        "reply": result.get("reply") or "",
+        "handover_requested": bool(result.get("handover_requested")),
+        "handover_reason": result.get("handover_reason"),
+    }
 
 
 # ==============================================================
