@@ -772,10 +772,21 @@ async def _invalidate_client_read_caches(
 
 
 def _require_internal_whatsapp_key(request: Request) -> None:
-    expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
-    provided = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
-    if not expected or provided != expected:
-        raise HTTPException(status_code=403, detail="Forbidden.")
+    internal_expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
+    gateway_expected = (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
+    provided_internal = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
+    provided_gateway = (request.headers.get("x-gateway-key") or "").strip()
+
+    if not internal_expected and not gateway_expected:
+        return
+
+    if internal_expected and provided_internal == internal_expected:
+        return
+
+    if gateway_expected and provided_gateway == gateway_expected:
+        return
+
+    raise HTTPException(status_code=403, detail="Forbidden.")
 
 
 async def _load_client_leads(client_id: str) -> dict[str, Any]:

@@ -113,6 +113,7 @@ async function syncStatusToBackend(state: GatewayState) {
       headers: {
         "Content-Type": "application/json",
         "x-whatsapp-internal-secret": INTERNAL_SECRET,
+        ...(GATEWAY_KEY ? { "x-gateway-key": GATEWAY_KEY } : {}),
       },
       body: JSON.stringify({
         client_id: state.clientId,
