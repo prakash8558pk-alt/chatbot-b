@@ -94,6 +94,23 @@ function withCountryCode(value?: string | null, referencePhone?: string | null) 
   return phone;
 }
 
+function toChatPhone(value?: string | null, referencePhone?: string | null) {
+  const phone = normalizePhone(value);
+  const reference = normalizePhone(referencePhone);
+  if (!phone) {
+    return null;
+  }
+
+  if (phone.length > 10 && reference && reference.length > 10) {
+    const countryCode = reference.slice(0, -10);
+    if (countryCode && phone.startsWith(countryCode)) {
+      return phone.slice(countryCode.length);
+    }
+  }
+
+  return phone;
+}
+
 function toJid(value?: string | null, referencePhone?: string | null) {
   const phone = withCountryCode(value, referencePhone);
   return phone ? `${phone}@s.whatsapp.net` : null;
@@ -106,7 +123,7 @@ function jidToPhone(value?: string | null, referencePhone?: string | null) {
   }
 
   const local = raw.includes("@") ? raw.split("@")[0] : raw;
-  return withCountryCode(local, referencePhone);
+  return toChatPhone(local, referencePhone);
 }
 
 function extractInboundPhone(item: any, referencePhone?: string | null) {
@@ -120,7 +137,7 @@ function extractInboundPhone(item: any, referencePhone?: string | null) {
   ];
 
   for (const candidate of candidates) {
-    const phone = withCountryCode(candidate, referencePhone);
+    const phone = toChatPhone(candidate, referencePhone);
     if (phone) {
       return phone;
     }
