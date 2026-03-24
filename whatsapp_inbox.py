@@ -193,14 +193,6 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
     if not reply:
         return {"status": "stored_only", "reason": "empty_ai_reply"}
 
-    await append_whatsapp_message(
-        client_id,
-        normalized_phone,
-        direction="outgoing",
-        content=reply,
-        sender_name=sender_name or normalized_phone,
-        metadata={"sender_type": "ai"},
-    )
     gateway_result = await _call_whatsapp_gateway(
         "POST",
         "/api/whatsapp/manual-send",
@@ -210,6 +202,14 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
             "message": reply,
             "kind": "ai_reply",
         },
+    )
+    await append_whatsapp_message(
+        client_id,
+        normalized_phone,
+        direction="outgoing",
+        content=reply,
+        sender_name=sender_name or normalized_phone,
+        metadata={"sender_type": "ai"},
     )
     return {
         "status": "replied",
@@ -251,6 +251,16 @@ async def send_client_whatsapp_manual_message(
         raise HTTPException(status_code=400, detail="Phone number is required.")
 
     safe_message = ensure_safe_text_input(payload.message, field_name="WhatsApp manual message", max_length=4000)
+    gateway_result = await _call_whatsapp_gateway(
+        "POST",
+        "/api/whatsapp/manual-send",
+        json_body={
+            "clientId": current_client["client_id"],
+            "phoneNumber": normalized_phone,
+            "message": safe_message,
+            "kind": "manual_reply",
+        },
+    )
     await append_whatsapp_message(
         current_client["client_id"],
         normalized_phone,
@@ -262,16 +272,6 @@ async def send_client_whatsapp_manual_message(
         current_client["client_id"],
         normalized_phone,
         ttl_seconds=HUMAN_TAKEOVER_SECONDS,
-    )
-    gateway_result = await _call_whatsapp_gateway(
-        "POST",
-        "/api/whatsapp/manual-send",
-        json_body={
-            "clientId": current_client["client_id"],
-            "phoneNumber": normalized_phone,
-            "message": safe_message,
-            "kind": "manual_reply",
-        },
     )
     return {"queued": True, "takeover_until": takeover_until, "gateway": gateway_result}
 
