@@ -76,8 +76,25 @@ function normalizePhone(value?: string | null) {
   return digits || null;
 }
 
-function toJid(value?: string | null) {
+function withCountryCode(value?: string | null, referencePhone?: string | null) {
   const phone = normalizePhone(value);
+  const reference = normalizePhone(referencePhone);
+  if (!phone) {
+    return null;
+  }
+
+  if (phone.length === 10 && reference && reference.length > 10) {
+    const countryCode = reference.slice(0, -10);
+    if (countryCode) {
+      return `${countryCode}${phone}`;
+    }
+  }
+
+  return phone;
+}
+
+function toJid(value?: string | null, referencePhone?: string | null) {
+  const phone = withCountryCode(value, referencePhone);
   return phone ? `${phone}@s.whatsapp.net` : null;
 }
 
@@ -579,7 +596,7 @@ export async function getWhatsAppConnectionState(clientId: string) {
 
 export async function sendLeadAlert(clientId: string, message: string, phoneNumber?: string | null) {
   const state = await initializeWhatsApp(clientId);
-  const targetJid = toJid(phoneNumber || state.ownNumber || state.phone);
+  const targetJid = toJid(phoneNumber || state.ownNumber || state.phone, state.ownNumber || state.phone);
 
   if (!state.connected || !state.socket) {
     throw new Error("WhatsApp is not connected yet.");
@@ -599,7 +616,7 @@ export async function sendLeadAlert(clientId: string, message: string, phoneNumb
 
 export async function sendManualMessage(clientId: string, message: string, phoneNumber: string, kind: "manual_reply" | "ai_reply" = "manual_reply") {
   const state = await initializeWhatsApp(clientId);
-  const targetJid = toJid(phoneNumber);
+  const targetJid = toJid(phoneNumber, state.ownNumber || state.phone);
 
   if (!state.connected || !state.socket) {
     throw new Error("WhatsApp is not connected yet.");

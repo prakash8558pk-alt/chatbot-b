@@ -1171,23 +1171,28 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
 
 @app.get("/api/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
 async def get_client_whatsapp_status(current_client: dict = Depends(get_current_client)) -> dict:
-    account = await get_whatsapp_account(current_client["client_id"])
-    gateway_state: dict[str, Any] | None = None
     try:
-        gateway_state = await _call_whatsapp_gateway(
+        account = await get_whatsapp_account(current_client["client_id"])
+        gateway_state: dict[str, Any] | None = await _call_whatsapp_gateway(
             "GET",
             "/api/whatsapp/status",
             params={"clientId": current_client["client_id"]},
         )
+        item = _serialize_whatsapp_account(account, gateway_state)
+        item["gateway_reachable"] = True
+        return {"item": item}
     except HTTPException as exc:
-        if exc.status_code >= 500:
-            account_payload = _serialize_whatsapp_account(account)
-            account_payload["gateway_reachable"] = False
-            return {"item": account_payload}
-        raise
-    item = _serialize_whatsapp_account(account, gateway_state)
-    item["gateway_reachable"] = True
-    return {"item": item}
+        if exc.status_code < 500:
+            raise
+        account_payload = _serialize_whatsapp_account(locals().get("account"))
+        account_payload["gateway_reachable"] = False
+        account_payload["last_error"] = sanitize_text(str(exc.detail), max_length=500) or account_payload.get("last_error")
+        return {"item": account_payload}
+    except Exception as exc:
+        account_payload = _serialize_whatsapp_account(locals().get("account"))
+        account_payload["gateway_reachable"] = False
+        account_payload["last_error"] = sanitize_text(str(exc), max_length=500) or account_payload.get("last_error")
+        return {"item": account_payload}
 
 
 @app.post("/api/client/whatsapp/init", dependencies=[Depends(rate_limit_request)])
