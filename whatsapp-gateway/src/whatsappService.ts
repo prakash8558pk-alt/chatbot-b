@@ -19,6 +19,7 @@ type OutboundJob = {
 
 type InboundJob = {
   jid: string;
+  phoneNumber: string;
   text: string;
   pushName: string | null;
   messageId: string | null;
@@ -96,6 +97,36 @@ function withCountryCode(value?: string | null, referencePhone?: string | null) 
 function toJid(value?: string | null, referencePhone?: string | null) {
   const phone = withCountryCode(value, referencePhone);
   return phone ? `${phone}@s.whatsapp.net` : null;
+}
+
+function jidToPhone(value?: string | null, referencePhone?: string | null) {
+  const raw = String(value || "").trim();
+  if (!raw) {
+    return null;
+  }
+
+  const local = raw.includes("@") ? raw.split("@")[0] : raw;
+  return withCountryCode(local, referencePhone);
+}
+
+function extractInboundPhone(item: any, referencePhone?: string | null) {
+  const candidates = [
+    item?.key?.participantPn,
+    item?.key?.senderPn,
+    item?.participantPn,
+    item?.senderPn,
+    jidToPhone(item?.key?.remoteJid, referencePhone),
+    jidToPhone(item?.key?.participant, referencePhone),
+  ];
+
+  for (const candidate of candidates) {
+    const phone = withCountryCode(candidate, referencePhone);
+    if (phone) {
+      return phone;
+    }
+  }
+
+  return null;
 }
 
 function extractMessageText(message: any) {
@@ -344,7 +375,7 @@ async function processInboundQueue(state: GatewayState) {
       try {
         await forwardIncomingMessage(
           state.clientId,
-          job.jid.replace("@s.whatsapp.net", ""),
+          job.phoneNumber,
           job.text,
           job.pushName,
           job.jid,
@@ -427,29 +458,45 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
     try {
       const messages = payload.messages || [];
 
-      for (const item of messages) {
-        if (item.key?.fromMe) {
-          continue;
-        }
-        const remoteJid = item.key?.remoteJid;
-        if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
-          continue;
-        }
+        for (const item of messages) {
+          if (item.key?.fromMe) {
+            continue;
+          }
+          const remoteJid = item.key?.remoteJid;
+          if (!remoteJid || (!remoteJid.endsWith("@s.whatsapp.net") && !remoteJid.endsWith("@lid"))) {
+            continue;
+          }
 
-        const text = extractMessageText(item.message);
-        if (!text) {
-          continue;
-        }
+          const text = extractMessageText(item.message);
+          const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
+          if (!text) {
+            continue;
+          }
+          if (!phoneNumber) {
+            logger.warn(
+              {
+                clientId: state.clientId,
+                remoteJid,
+                participantPn: item.key?.participantPn || null,
+                senderPn: item.key?.senderPn || null,
+              },
+              "WhatsApp inbound message skipped because phone number could not be resolved",
+            );
+            continue;
+          }
 
-        console.log(
-          "[WA GATEWAY RECEIVED]",
-          JSON.stringify(
-            {
-              clientId: state.clientId,
-              remoteJid: item.key?.remoteJid || null,
-              fromMe: item.key?.fromMe || false,
-              messageId: item.key?.id || null,
-              pushName: item.pushName || null,
+          console.log(
+            "[WA GATEWAY RECEIVED]",
+            JSON.stringify(
+              {
+                clientId: state.clientId,
+                remoteJid: item.key?.remoteJid || null,
+                phoneNumber,
+                participantPn: item.key?.participantPn || null,
+                senderPn: item.key?.senderPn || null,
+                fromMe: item.key?.fromMe || false,
+                messageId: item.key?.id || null,
+                pushName: item.pushName || null,
               text,
               messageTimestamp: item.messageTimestamp || null,
             },
@@ -458,11 +505,12 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
           ),
         );
 
-        state.inboundQueue.push({
-          jid: remoteJid,
-          text,
-          pushName: item.pushName || null,
-          messageId: item.key?.id || null,
+          state.inboundQueue.push({
+            jid: remoteJid,
+            phoneNumber,
+            text,
+            pushName: item.pushName || null,
+            messageId: item.key?.id || null,
           direction: "incoming",
           senderType: "visitor",
           createdAt:
@@ -483,12 +531,16 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
     try {
       for (const item of messages || []) {
         const remoteJid = item.key?.remoteJid;
-        if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
+        if (!remoteJid || (!remoteJid.endsWith("@s.whatsapp.net") && !remoteJid.endsWith("@lid"))) {
           continue;
         }
 
         const text = extractMessageText(item.message);
+        const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
         if (!text) {
+          continue;
+        }
+        if (!phoneNumber) {
           continue;
         }
 
@@ -498,6 +550,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
 
         state.inboundQueue.push({
           jid: remoteJid,
+          phoneNumber,
           text,
           pushName: item.pushName || null,
           messageId: item.key?.id || null,
