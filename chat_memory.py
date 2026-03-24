@@ -78,6 +78,12 @@ def _wa_takeover_key(client_id: str, phone_number: str) -> str:
     return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:takeover"
 
 
+def _wa_message_seen_key(client_id: str, phone_number: str, message_id: str) -> str:
+    safe_phone = _wa_phone_key(phone_number)
+    safe_message_id = "".join(character for character in str(message_id or "") if character.isalnum() or character in {"-", "_", ":"})
+    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}"
+
+
 def _normalize_value(value: Any) -> Any:
     if isinstance(value, bytes):
         return value.decode("utf-8")
@@ -370,28 +376,45 @@ async def append_whatsapp_message(
     *,
     direction: str,
     content: str,
+    created_at: str | None = None,
     sender_name: str | None = None,
     avatar_url: str | None = None,
     unread_increment: bool = False,
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    safe_metadata = metadata or {}
+    message_id = str(safe_metadata.get("message_id") or "").strip()
+
     if redis is None:
-        created_at = datetime.now(timezone.utc).isoformat()
+        created_at = created_at or datetime.now(timezone.utc).isoformat()
         return {
             "direction": direction,
             "content": content,
             "created_at": created_at,
-            "metadata": metadata or {},
+            "metadata": safe_metadata,
         }
 
-    created_at = datetime.now(timezone.utc).isoformat()
+    created_at = created_at or datetime.now(timezone.utc).isoformat()
     safe_phone = _wa_phone_key(phone_number)
+    if message_id:
+        seen_key = _wa_message_seen_key(client_id, safe_phone, message_id)
+        existing = await redis.get(seen_key)
+        if _normalize_value(existing):
+            return {
+                "phone_number": safe_phone,
+                "direction": direction,
+                "content": content,
+                "created_at": created_at,
+                "metadata": safe_metadata,
+            }
+        await redis.setex(seen_key, WHATSAPP_HISTORY_TTL_SECONDS, "1")
+
     item = {
         "phone_number": safe_phone,
         "direction": direction,
         "content": content,
         "created_at": created_at,
-        "metadata": metadata or {},
+        "metadata": safe_metadata,
     }
     messages_key = _wa_messages_key(client_id, safe_phone)
     meta_key = _wa_meta_key(client_id, safe_phone)
@@ -404,18 +427,25 @@ async def append_whatsapp_message(
     if unread_increment:
         unread_count += 1
 
-    await _hset_many(
-        meta_key,
-        {
-            "phone_number": safe_phone,
-            "sender_name": sender_name or safe_phone,
-            "avatar_url": avatar_url or "",
-            "last_message": content,
-            "last_direction": direction,
-            "last_seen": created_at,
-            "unread_count": unread_count,
-        },
-    )
+    existing_last_seen = _normalize_value(await redis.hget(meta_key, "last_seen"))
+    should_update_preview = not isinstance(existing_last_seen, str) or created_at >= existing_last_seen
+
+    meta_payload = {
+        "phone_number": safe_phone,
+        "sender_name": sender_name or safe_phone,
+        "avatar_url": avatar_url or "",
+        "unread_count": unread_count,
+    }
+    if should_update_preview:
+        meta_payload.update(
+            {
+                "last_message": content,
+                "last_direction": direction,
+                "last_seen": created_at,
+            }
+        )
+
+    await _hset_many(meta_key, meta_payload)
     await _touch_whatsapp_ttl(client_id, safe_phone)
     return item
 

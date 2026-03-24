@@ -22,6 +22,10 @@ type InboundJob = {
   text: string;
   pushName: string | null;
   messageId: string | null;
+  direction: "incoming" | "outgoing";
+  senderType: "visitor" | "human" | "ai";
+  createdAt: string | null;
+  isHistory: boolean;
 };
 
 type GatewayState = {
@@ -211,6 +215,10 @@ async function forwardIncomingMessage(
   pushName?: string | null,
   remoteJid?: string | null,
   messageId?: string | null,
+  direction: "incoming" | "outgoing" = "incoming",
+  senderType: "visitor" | "human" | "ai" = "visitor",
+  createdAt?: string | null,
+  isHistory = false,
 ) {
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
@@ -234,6 +242,10 @@ async function forwardIncomingMessage(
       push_name: pushName || undefined,
       remote_jid: remoteJid || undefined,
       message_id: messageId || undefined,
+      direction,
+      sender_type: senderType,
+      created_at: createdAt || undefined,
+      is_history: isHistory,
     }),
   });
 
@@ -253,6 +265,10 @@ async function forwardIncomingMessage(
         push_name: pushName || undefined,
         remote_jid: remoteJid || undefined,
         message_id: messageId || undefined,
+        direction,
+        sender_type: senderType,
+        created_at: createdAt || undefined,
+        is_history: isHistory,
       }),
     });
 
@@ -289,6 +305,10 @@ async function processInboundQueue(state: GatewayState) {
           job.pushName,
           job.jid,
           job.messageId,
+          job.direction,
+          job.senderType,
+          job.createdAt,
+          job.isHistory,
         );
       } catch (error) {
         logger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
@@ -381,6 +401,44 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
         text,
         pushName: item.pushName || null,
         messageId: item.key?.id || null,
+        direction: "incoming",
+        senderType: "visitor",
+        createdAt:
+          typeof item.messageTimestamp === "number"
+            ? new Date(item.messageTimestamp * 1000).toISOString()
+            : null,
+        isHistory: false,
+      });
+    }
+
+    await processInboundQueue(state);
+  });
+
+  socket.ev.on("messaging-history.set", async ({ messages }) => {
+    for (const item of messages || []) {
+      const remoteJid = item.key?.remoteJid;
+      if (!remoteJid || !remoteJid.endsWith("@s.whatsapp.net")) {
+        continue;
+      }
+
+      const text = extractMessageText(item.message);
+      if (!text) {
+        continue;
+      }
+
+      const rawTimestamp = item.messageTimestamp as number | { low?: number } | undefined;
+      const timestampSeconds =
+        typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
+
+      state.inboundQueue.push({
+        jid: remoteJid,
+        text,
+        pushName: item.pushName || null,
+        messageId: item.key?.id || null,
+        direction: item.key?.fromMe ? "outgoing" : "incoming",
+        senderType: item.key?.fromMe ? "human" : "visitor",
+        createdAt: timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null,
+        isHistory: true,
       });
     }
 

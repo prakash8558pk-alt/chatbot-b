@@ -47,6 +47,10 @@ class WhatsAppIncomingPayload(BaseModel):
     push_name: str | None = None
     remote_jid: str | None = None
     message_id: str | None = None
+    direction: str | None = "incoming"
+    sender_type: str | None = None
+    created_at: str | None = None
+    is_history: bool = False
 
 
 def _normalize_phone(value: str | None) -> str:
@@ -137,6 +141,10 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
     sender_name = sanitize_text(payload.push_name, max_length=120)
     remote_jid = sanitize_text(payload.remote_jid, max_length=120)
     message_id = sanitize_text(payload.message_id, max_length=120)
+    direction = (sanitize_text(payload.direction, max_length=20) or "incoming").lower()
+    created_at = sanitize_text(payload.created_at, max_length=80)
+    sender_type = sanitize_text(payload.sender_type, max_length=40) or ("human" if direction == "outgoing" else "visitor")
+    is_history = bool(payload.is_history)
 
     if not client_id or not normalized_phone or not safe_message:
         raise HTTPException(status_code=400, detail="client_id, phone_number, and message are required.")
@@ -144,16 +152,27 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
     await append_whatsapp_message(
         client_id,
         normalized_phone,
-        direction="incoming",
+        direction=direction if direction in {"incoming", "outgoing"} else "incoming",
         content=safe_message,
+        created_at=created_at,
         sender_name=sender_name or normalized_phone,
-        unread_increment=True,
+        unread_increment=direction == "incoming" and not is_history,
         metadata={
-            "sender_type": "visitor",
+            "sender_type": sender_type,
             "remote_jid": remote_jid,
             "message_id": message_id,
+            "is_history": is_history,
         },
     )
+
+    if direction != "incoming" or is_history:
+        return {
+            "status": "stored_only",
+            "bot_enabled": await get_whatsapp_bot_mode(client_id, normalized_phone),
+            "human_takeover_active": await is_whatsapp_human_takeover_active(client_id, normalized_phone),
+            "direction": direction,
+            "is_history": is_history,
+        }
 
     bot_enabled = await get_whatsapp_bot_mode(client_id, normalized_phone)
     human_takeover_active = await is_whatsapp_human_takeover_active(client_id, normalized_phone)
