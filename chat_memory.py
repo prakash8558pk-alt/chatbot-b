@@ -299,6 +299,19 @@ async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
         memory = await get_session_memory(session_id)
         if memory:
             normalized.update(memory)
+
+        remembered_phone = str(normalized.get("visitor_phone") or "").strip() or None
+        remembered_ip = str(normalized.get("client_ip") or "").strip() or None
+        contact_memory = await get_contact_memory(client_id, remembered_phone)
+        ip_memory = await get_ip_memory(client_id, remembered_ip)
+
+        if not normalized.get("visitor_name"):
+            normalized["visitor_name"] = contact_memory.get("visitor_name") or ip_memory.get("visitor_name") or ""
+        if not normalized.get("visitor_phone"):
+            normalized["visitor_phone"] = contact_memory.get("phone_number") or ip_memory.get("visitor_phone") or ""
+        if not normalized.get("intent_summary"):
+            normalized["intent_summary"] = contact_memory.get("intent_summary") or ip_memory.get("intent_summary") or ""
+
         normalized["session_id"] = session_id
         normalized["human_mode"] = await get_human_mode(session_id)
         sessions.append(normalized)

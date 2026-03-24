@@ -698,6 +698,7 @@ class SessionPayload(BaseModel):
 class LiveChatAdminMessagePayload(BaseModel):
     session_id: str
     message: str
+    client_message_id: str | None = None
 
 
 class KnowledgeChunkPayload(BaseModel):
@@ -1200,17 +1201,63 @@ async def _ensure_live_chat_session_access(client_id: str, session_id: str) -> N
         raise HTTPException(status_code=404, detail="Session not found.")
 
 
-async def _send_live_chat_admin_message(client_id: str, session_id: str, message: str) -> dict[str, Any]:
+async def _find_existing_live_chat_admin_message(session_id: str, client_message_id: str) -> dict[str, Any] | None:
+    safe_client_message_id = sanitize_text(client_message_id, max_length=120) or ""
+    if not safe_client_message_id:
+        return None
+
+    history = await get_recent_messages(session_id)
+    for entry in reversed(history):
+        if str(entry.get("role") or "") != "assistant":
+            continue
+        metadata = entry.get("metadata") if isinstance(entry.get("metadata"), dict) else {}
+        if str(metadata.get("channel") or "") != "human":
+            continue
+        if str(metadata.get("client_message_id") or "") != safe_client_message_id:
+            continue
+        return {
+            "type": "admin_message",
+            "sessionId": session_id,
+            "content": sanitize_text(entry.get("content"), max_length=4000) or "",
+            "createdAt": sanitize_text(entry.get("created_at"), max_length=80) or datetime.now(timezone.utc).isoformat(),
+            "clientMessageId": safe_client_message_id,
+        }
+    return None
+
+
+async def _send_live_chat_admin_message(
+    client_id: str,
+    session_id: str,
+    message: str,
+    *,
+    client_message_id: str | None = None,
+) -> dict[str, Any]:
     safe_session_id = sanitize_text(session_id, max_length=120) or ""
     safe_message = _validate_admin_text(message, field_name="Live chat reply", max_length=4000) or ""
+    safe_client_message_id = sanitize_text(client_message_id, max_length=120) or None
     if not safe_session_id or not safe_message:
         raise HTTPException(status_code=400, detail="Session and message are required.")
+
+    if safe_client_message_id:
+        existing_payload = await _find_existing_live_chat_admin_message(safe_session_id, safe_client_message_id)
+        if existing_payload:
+            await _broadcast_to_admins(client_id, existing_payload)
+            await _send_session_snapshot(client_id)
+            return existing_payload
 
     event_timestamp = datetime.now(timezone.utc).isoformat()
     await set_human_mode(safe_session_id, True)
     await mark_human_activity(safe_session_id)
     await set_handover_request(safe_session_id, False)
-    await append_message(safe_session_id, "assistant", safe_message, {"channel": "human"})
+    await append_message(
+        safe_session_id,
+        "assistant",
+        safe_message,
+        {
+            "channel": "human",
+            "client_message_id": safe_client_message_id or "",
+        },
+    )
     await _notify_visitor(safe_session_id, {"type": "assistant", "content": safe_message, "createdAt": event_timestamp})
 
     admin_payload = {
@@ -1218,6 +1265,7 @@ async def _send_live_chat_admin_message(client_id: str, session_id: str, message
         "sessionId": safe_session_id,
         "content": safe_message,
         "createdAt": event_timestamp,
+        "clientMessageId": safe_client_message_id,
     }
     await _broadcast_to_admins(client_id, admin_payload)
     await _send_session_snapshot(client_id)
@@ -1702,7 +1750,12 @@ async def get_live_chat_history(session_id: str, current_client: dict = Depends(
 async def send_live_chat_message(payload: LiveChatAdminMessagePayload, current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
     await _ensure_live_chat_session_access(current_client["client_id"], payload.session_id)
-    item = await _send_live_chat_admin_message(current_client["client_id"], payload.session_id, payload.message)
+    item = await _send_live_chat_admin_message(
+        current_client["client_id"],
+        payload.session_id,
+        payload.message,
+        client_message_id=payload.client_message_id,
+    )
     return {"item": item}
 
 
@@ -2271,10 +2324,16 @@ async def admin_socket(websocket: WebSocket, client_id: str, token: str = Query(
 
                 elif message_type == "admin_message" and session_id:
                     message = sanitize_text(payload.get("message"), max_length=4000)
+                    client_message_id = sanitize_text(payload.get("clientMessageId"), max_length=120)
                     if not message:
                         continue
                     await _ensure_live_chat_session_access(client_id, session_id)
-                    await _send_live_chat_admin_message(client_id, session_id, message)
+                    await _send_live_chat_admin_message(
+                        client_id,
+                        session_id,
+                        message,
+                        client_message_id=client_message_id,
+                    )
             except Exception:  # noqa: BLE001
                 logger.exception("Admin websocket message loop failed for client %s.", client_id)
                 await _safe_send(websocket, {"type": "system", "content": "Live chat hit a temporary error. Please retry."})
