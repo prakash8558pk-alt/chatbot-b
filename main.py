@@ -324,7 +324,10 @@ async def _call_whatsapp_gateway(
             status_code=503,
             detail="WhatsApp gateway is not reachable. Deploy the WhatsApp gateway service and set WHATSAPP_GATEWAY_URL correctly.",
         ) from exc
-    data = response.json() if response.content else {}
+    try:
+        data = response.json() if response.content else {}
+    except ValueError:
+        data = {"error": (response.text or "").strip() or "WhatsApp gateway returned a non-JSON response."}
     if response.status_code >= 400:
         detail = data.get("error") if isinstance(data, dict) else "WhatsApp gateway request failed."
         raise HTTPException(status_code=response.status_code, detail=detail or "WhatsApp gateway request failed.")
