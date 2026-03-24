@@ -489,7 +489,10 @@ export async function initializeWhatsApp(clientId: string, ownNumber?: string) {
   const state = getOrCreateState(clientId);
   state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
 
-  if (state.socket && (state.connected || Boolean(state.qrCodeDataUrl))) {
+  // Status/QR polling can call initialize repeatedly while the socket is still
+  // handshaking. Reusing any live socket avoids Baileys session replacement
+  // conflicts ("stream:error conflict/replaced").
+  if (state.socket) {
     return state;
   }
 
