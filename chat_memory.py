@@ -98,7 +98,7 @@ async def _hset_many(key: str, values: dict[str, Any]) -> None:
     if redis is None:
         return
     for field, value in values.items():
-        await redis.hset(key, field, "" if value is None else str(value))
+        await redis.hset(key, values={field: "" if value is None else str(value)})
 
 
 async def _touch_session_ttl(session_id: str) -> None:
