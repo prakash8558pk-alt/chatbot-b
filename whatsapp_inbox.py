@@ -90,6 +90,23 @@ def _get_whatsapp_gateway_key() -> str:
     return (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
 
 
+def _format_whatsapp_gateway_error(response: httpx.Response, data: Any) -> str:
+    raw_detail = ""
+    if isinstance(data, dict):
+        raw_detail = str(data.get("error") or data.get("detail") or "").strip()
+    elif data is not None:
+        raw_detail = str(data).strip()
+
+    if not raw_detail:
+        raw_detail = (response.text or "").strip()
+
+    raw_preview = raw_detail[:400].lower()
+    if response.status_code in {502, 503, 504} or raw_preview.startswith("<!doctype html") or "<html" in raw_preview:
+        return "WhatsApp gateway is temporarily unavailable on Render. Please wait a minute and refresh."
+
+    return sanitize_text(raw_detail, max_length=300) or "WhatsApp gateway request failed."
+
+
 def _normalize_gateway_http_exception(exc: HTTPException) -> HTTPException:
     detail = str(exc.detail or "").strip()
     lowered = detail.lower()
@@ -131,11 +148,10 @@ async def _call_whatsapp_gateway(
     try:
         data = response.json() if response.content else {}
     except ValueError:
-        data = {"error": (response.text or "").strip() or "WhatsApp gateway returned a non-JSON response."}
+        data = {"error": _format_whatsapp_gateway_error(response, response.text or "")}
     if response.status_code >= 400:
-        detail = data.get("error") if isinstance(data, dict) else "WhatsApp gateway request failed."
         raise _normalize_gateway_http_exception(
-            HTTPException(status_code=response.status_code, detail=detail or "WhatsApp gateway request failed.")
+            HTTPException(status_code=response.status_code, detail=_format_whatsapp_gateway_error(response, data))
         )
     return data if isinstance(data, dict) else {}
 
