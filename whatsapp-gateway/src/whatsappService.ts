@@ -415,6 +415,39 @@ async function forwardIncomingMessage(
   return data;
 }
 
+async function forwardChatPreview(
+  clientId: string,
+  phoneNumber: string,
+  pushName?: string | null,
+  createdAt?: string | null,
+  direction: "incoming" | "outgoing" = "incoming",
+  unreadIncrement = false,
+) {
+  if (!INTERNAL_SECRET) {
+    return;
+  }
+
+  try {
+    await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/chat-preview`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-whatsapp-internal-secret": INTERNAL_SECRET,
+      },
+      body: JSON.stringify({
+        client_id: clientId,
+        phone_number: phoneNumber,
+        push_name: pushName || undefined,
+        created_at: createdAt || undefined,
+        direction,
+        unread_increment: unreadIncrement,
+      }),
+    });
+  } catch (error) {
+    logger.warn({ clientId, phoneNumber, error }, "WhatsApp chat preview sync failed");
+  }
+}
+
 async function processInboundQueue(state: GatewayState) {
   if (state.inboundProcessing) {
     return;
@@ -526,11 +559,8 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
             continue;
           }
 
-          const text = extractMessageText(item.message);
-          const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
-          if (!text) {
-            continue;
-          }
+        const text = extractMessageText(item.message);
+        const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
           if (!phoneNumber) {
             logger.warn(
               {
@@ -540,6 +570,19 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
                 senderPn: item.key?.senderPn || null,
               },
               "WhatsApp inbound message skipped because phone number could not be resolved",
+            );
+            continue;
+          }
+          if (!text) {
+            await forwardChatPreview(
+              state.clientId,
+              phoneNumber,
+              item.pushName || null,
+              typeof item.messageTimestamp === "number"
+                ? new Date(item.messageTimestamp * 1000).toISOString()
+                : null,
+              "incoming",
+              true,
             );
             continue;
           }
@@ -596,9 +639,6 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
 
         const text = extractMessageText(item.message);
         const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
-        if (!text) {
-          continue;
-        }
         if (!phoneNumber) {
           continue;
         }
@@ -606,6 +646,19 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
         const rawTimestamp = item.messageTimestamp as number | { low?: number } | undefined;
         const timestampSeconds =
           typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
+        const createdAt = timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null;
+
+        if (!text) {
+          await forwardChatPreview(
+            state.clientId,
+            phoneNumber,
+            item.pushName || null,
+            createdAt,
+            item.key?.fromMe ? "outgoing" : "incoming",
+            !item.key?.fromMe,
+          );
+          continue;
+        }
 
         state.inboundQueue.push({
           jid: remoteJid,
@@ -615,7 +668,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
           messageId: item.key?.id || null,
           direction: item.key?.fromMe ? "outgoing" : "incoming",
           senderType: item.key?.fromMe ? "human" : "visitor",
-          createdAt: timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null,
+          createdAt,
           isHistory: true,
         });
       }

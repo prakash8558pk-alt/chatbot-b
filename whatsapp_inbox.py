@@ -18,6 +18,7 @@ from chat_memory import (
     mark_whatsapp_chat_read,
     set_whatsapp_bot_mode,
     set_whatsapp_human_takeover,
+    upsert_whatsapp_chat,
 )
 from env_loader import load_backend_env
 from security import ensure_safe_text_input, rate_limit_request, sanitize_text
@@ -51,6 +52,15 @@ class WhatsAppIncomingPayload(BaseModel):
     sender_type: str | None = None
     created_at: str | None = None
     is_history: bool = False
+
+
+class WhatsAppChatPreviewPayload(BaseModel):
+    client_id: str
+    phone_number: str
+    push_name: str | None = None
+    created_at: str | None = None
+    direction: str | None = "incoming"
+    unread_increment: bool = False
 
 
 def _normalize_phone(value: str | None) -> str:
@@ -253,6 +263,27 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
     }
 
 
+async def _handle_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload) -> dict:
+    client_id = sanitize_text(payload.client_id, max_length=100) or ""
+    normalized_phone = _normalize_phone(payload.phone_number)
+    sender_name = sanitize_text(payload.push_name, max_length=120)
+    created_at = sanitize_text(payload.created_at, max_length=80)
+    direction = (sanitize_text(payload.direction, max_length=20) or "incoming").lower()
+
+    if not client_id or not normalized_phone:
+        raise HTTPException(status_code=400, detail="client_id and phone_number are required.")
+
+    item = await upsert_whatsapp_chat(
+        client_id,
+        normalized_phone,
+        sender_name=sender_name or normalized_phone,
+        last_seen=created_at or datetime.now(timezone.utc).isoformat(),
+        last_direction=direction if direction in {"incoming", "outgoing"} else "incoming",
+        unread_increment=bool(payload.unread_increment),
+    )
+    return {"status": "upserted", "item": item}
+
+
 @router.get("/api/client/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
 async def get_client_whatsapp_chats(current_client: dict = Depends(get_current_client)) -> dict:
     items = await list_whatsapp_chats(current_client["client_id"])
@@ -362,6 +393,12 @@ async def update_client_whatsapp_bot_mode(
 async def receive_internal_whatsapp_incoming(payload: WhatsAppIncomingPayload, request: Request) -> dict:
     _require_internal_whatsapp_key(request)
     return await _handle_incoming_whatsapp_message(payload)
+
+
+@router.post("/api/internal/whatsapp/chat-preview")
+async def receive_internal_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload, request: Request) -> dict:
+    _require_internal_whatsapp_key(request)
+    return await _handle_whatsapp_chat_preview(payload)
 
 
 @router.post("/api/whatsapp/webhook")

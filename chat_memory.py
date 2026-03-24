@@ -539,6 +539,69 @@ async def append_whatsapp_message(
     return item
 
 
+async def upsert_whatsapp_chat(
+    client_id: str,
+    phone_number: str,
+    *,
+    sender_name: str | None = None,
+    avatar_url: str | None = None,
+    last_message: str | None = None,
+    last_direction: str | None = None,
+    last_seen: str | None = None,
+    unread_increment: bool = False,
+) -> dict[str, Any]:
+    if redis is None:
+        return {
+            "phone_number": _wa_phone_key(phone_number),
+            "display_name": sender_name or _wa_phone_key(phone_number),
+            "avatar_url": avatar_url or "",
+            "last_message": last_message or "",
+            "last_direction": last_direction or "incoming",
+            "last_seen": last_seen or "",
+            "unread_count": 1 if unread_increment else 0,
+        }
+
+    safe_phone = _wa_phone_key(phone_number)
+    meta_key = _wa_meta_key(client_id, safe_phone)
+    await redis.sadd(_wa_chats_key(client_id), safe_phone)
+
+    existing_unread = await redis.hget(meta_key, "unread_count")
+    unread_count = int(_normalize_value(existing_unread) or "0")
+    if unread_increment:
+        unread_count += 1
+
+    meta_payload: dict[str, Any] = {
+        "phone_number": safe_phone,
+        "sender_name": sender_name or safe_phone,
+        "avatar_url": avatar_url or "",
+        "unread_count": unread_count,
+    }
+    if last_message is not None:
+        meta_payload["last_message"] = last_message
+    if last_direction is not None:
+        meta_payload["last_direction"] = last_direction
+    if last_seen is not None:
+        meta_payload["last_seen"] = last_seen
+
+    await _hset_many(meta_key, meta_payload)
+    cache_entry: dict[str, Any] = {
+        "phone_number": safe_phone,
+        "display_name": sender_name or safe_phone,
+        "avatar_url": avatar_url or "",
+        "unread_count": unread_count,
+    }
+    if last_message is not None:
+        cache_entry["last_message"] = last_message
+    if last_direction is not None:
+        cache_entry["last_direction"] = last_direction
+    if last_seen is not None:
+        cache_entry["last_seen"] = last_seen
+
+    await _upsert_whatsapp_chats_cache_entry(client_id, cache_entry)
+    await _touch_whatsapp_ttl(client_id, safe_phone)
+    return cache_entry
+
+
 async def list_whatsapp_messages(client_id: str, phone_number: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
