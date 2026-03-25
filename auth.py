@@ -14,6 +14,7 @@ from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
     create_client,
     ensure_client_billing,
+    get_client_by_email,
     get_client_by_id,
     get_client_by_phone_number,
     get_super_admin_by_email,
@@ -34,6 +35,7 @@ AUTH_CACHE_TTL_SECONDS = 300
 MPIN_REGEX = re.compile(r"^\d{6}$")
 FAILED_AUTH_MAX_ATTEMPTS = 5
 FAILED_AUTH_WINDOW_SECONDS = 15 * 60
+PASSWORD_MIN_LENGTH = 8
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
@@ -49,11 +51,15 @@ class RegisterPayload(BaseModel):
     business_name: str
     name: str
     m_pin: str
+    email: str
+    password: str
 
 
 class LoginPayload(BaseModel):
-    phone_number: str
-    m_pin: str
+    phone_number: str | None = None
+    m_pin: str | None = None
+    email: str | None = None
+    password: str | None = None
 
 
 class TokenResponse(BaseModel):
@@ -89,6 +95,10 @@ def _client_failed_login_key(phone_number: str) -> str:
 
 def _super_admin_failed_login_key(email: str) -> str:
     return f"auth:failed:super-admin:{email}"
+
+
+def _client_failed_email_login_key(email: str) -> str:
+    return f"auth:failed:client-email:{email}"
 
 
 async def _ensure_not_locked(key: str, message: str) -> None:
@@ -127,14 +137,41 @@ def _validate_m_pin(m_pin: str) -> str:
     return candidate
 
 
+def _validate_email(email: str | None) -> str:
+    candidate = (email or "").strip().lower()
+    if not candidate or "@" not in candidate or "." not in candidate.split("@")[-1]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="A valid email is required.")
+    return candidate
+
+
+def _validate_password(password: str | None) -> str:
+    candidate = (password or "").strip()
+    if len(candidate) < PASSWORD_MIN_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Password must be at least {PASSWORD_MIN_LENGTH} characters.",
+        )
+    return candidate
+
+
 def _hash_m_pin(m_pin: str) -> str:
     return password_context.hash(_validate_m_pin(m_pin))
+
+
+def _hash_password(password: str) -> str:
+    return password_context.hash(_validate_password(password))
 
 
 def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> bool:
     if not m_pin_hash:
         return False
     return password_context.verify(_validate_m_pin(plain_m_pin), m_pin_hash)
+
+
+def _verify_password(plain_password: str, password_hash: str | None) -> bool:
+    if not password_hash:
+        return False
+    return password_context.verify(_validate_password(plain_password), password_hash)
 
 
 def create_access_token(client_id: str) -> str:
@@ -269,15 +306,21 @@ async def check_phone_exists(payload: CheckPhonePayload) -> dict[str, bool]:
 
 async def register_client(payload: RegisterPayload) -> dict[str, str]:
     phone_number = _validate_phone_number(payload.phone_number)
+    email = _validate_email(payload.email)
     existing_client = await get_client_by_phone_number(phone_number)
     if existing_client:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
+    existing_email_client = await get_client_by_email(email)
+    if existing_email_client:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
 
     client = await create_client(
         phone_number=phone_number,
         business_name=payload.business_name,
         name=payload.name,
         m_pin_hash=_hash_m_pin(payload.m_pin),
+        email=email,
+        password_hash=_hash_password(payload.password),
     )
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
@@ -291,18 +334,32 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
 
 
 async def login_client(payload: LoginPayload) -> dict[str, str]:
-    phone_number = _validate_phone_number(payload.phone_number)
-    failed_key = _client_failed_login_key(phone_number)
-    await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
-    client = await get_client_by_phone_number(phone_number)
-    if not client or not _verify_m_pin(payload.m_pin, client.get("m_pin_hash")):
-        await _record_failed_auth_attempt(failed_key)
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
+    using_email = bool((payload.email or "").strip() or (payload.password or "").strip())
+
+    if using_email:
+        email = _validate_email(payload.email)
+        failed_key = _client_failed_email_login_key(email)
+        await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+        client = await get_client_by_email(email)
+        if not client or not _verify_password(payload.password or "", client.get("password_hash")):
+            await _record_failed_auth_attempt(failed_key)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+        phone_number = client.get("phone_number")
+    else:
+        phone_number = _validate_phone_number(payload.phone_number or "")
+        failed_key = _client_failed_login_key(phone_number)
+        await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+        client = await get_client_by_phone_number(phone_number)
+        if not client or not _verify_m_pin(payload.m_pin or "", client.get("m_pin_hash")):
+            await _record_failed_auth_attempt(failed_key)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
 
     await _clear_failed_auth_attempts(failed_key)
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
-    await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
+    normalized_phone = normalize_phone_number(phone_number)
+    if normalized_phone:
+        await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     token = create_access_token(client["client_id"])
     return {
         "access_token": token,

@@ -54,6 +54,7 @@ PLAN_CODE_ALIASES = {
 CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "name"): "ALTER TABLE clients ADD COLUMN name TEXT",
     ("clients", "email"): "ALTER TABLE clients ADD COLUMN email TEXT",
+    ("clients", "password_hash"): "ALTER TABLE clients ADD COLUMN password_hash TEXT",
     ("clients", "phone_number"): "ALTER TABLE clients ADD COLUMN phone_number TEXT",
     ("clients", "m_pin_hash"): "ALTER TABLE clients ADD COLUMN m_pin_hash TEXT",
     ("clients", "subscription_status"): "ALTER TABLE clients ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'trial'",
@@ -389,6 +390,7 @@ async def init_db() -> None:
             business_name TEXT NOT NULL,
             m_pin_hash TEXT NOT NULL,
             email TEXT,
+            password_hash TEXT,
             telegram_chat_id TEXT,
             system_prompt TEXT NOT NULL,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
@@ -404,17 +406,18 @@ async def init_db() -> None:
     )
     if remote_client is None:
         await _migrate_clients_schema()
-        await _ensure_column("clients", "name")
-        await _ensure_column("clients", "email")
-        await _ensure_column("clients", "phone_number")
-        await _ensure_column("clients", "m_pin_hash")
-        await _ensure_column("clients", "subscription_status")
-        await _ensure_column("clients", "crm_webhook_url")
-        await _ensure_column("clients", "google_sheets_webhook_url")
-        await _ensure_column("clients", "widget_color")
-        await _ensure_column("clients", "widget_welcome_msg")
-        await _ensure_column("clients", "tone")
-        await _ensure_column("clients", "guardrails")
+    await _ensure_column("clients", "name")
+    await _ensure_column("clients", "email")
+    await _ensure_column("clients", "password_hash")
+    await _ensure_column("clients", "phone_number")
+    await _ensure_column("clients", "m_pin_hash")
+    await _ensure_column("clients", "subscription_status")
+    await _ensure_column("clients", "crm_webhook_url")
+    await _ensure_column("clients", "google_sheets_webhook_url")
+    await _ensure_column("clients", "widget_color")
+    await _ensure_column("clients", "widget_welcome_msg")
+    await _ensure_column("clients", "tone")
+    await _ensure_column("clients", "guardrails")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS leads (
@@ -710,6 +713,7 @@ async def create_client(
     name: str,
     m_pin_hash: str,
     email: str | None = None,
+    password_hash: str | None = None,
     telegram_chat_id: str | None = None,
 ) -> dict[str, Any]:
     normalized_phone_number = normalize_phone_number(phone_number)
@@ -733,6 +737,7 @@ async def create_client(
             business_name,
             m_pin_hash,
             email,
+            password_hash,
             telegram_chat_id,
             system_prompt,
             subscription_status,
@@ -742,7 +747,7 @@ async def create_client(
             guardrails,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?, CURRENT_TIMESTAMP)
         """,
         (
             normalized_phone_number,
@@ -751,6 +756,7 @@ async def create_client(
             normalized_business_name,
             m_pin_hash,
             _normalize_text(email, max_length=255),
+            _normalize_text(password_hash, max_length=255),
             _normalize_text(telegram_chat_id, max_length=100),
             default_prompt,
             f"Hi, welcome to {normalized_business_name}. How can I help you today?",
@@ -769,6 +775,13 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
     if not normalized:
         return None
     return await fetch_one("SELECT * FROM clients WHERE phone_number = ?", (normalized,))
+
+
+async def get_client_by_email(email: str) -> dict[str, Any] | None:
+    normalized_email = _normalize_text((email or "").strip().lower(), max_length=255)
+    if not normalized_email:
+        return None
+    return await fetch_one("SELECT * FROM clients WHERE lower(email) = ?", (normalized_email,))
 
 
 async def get_client_by_id(client_id: str) -> dict[str, Any] | None:
