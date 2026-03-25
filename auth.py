@@ -1,5 +1,6 @@
 import os
 import re
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 
@@ -46,13 +47,18 @@ class CheckPhonePayload(BaseModel):
     phone_number: str
 
 
+class CheckAccountPayload(BaseModel):
+    phone_number: str | None = None
+    email: str | None = None
+
+
 class RegisterPayload(BaseModel):
-    phone_number: str
-    business_name: str
+    phone_number: str | None = None
+    business_name: str | None = None
     name: str
-    m_pin: str
-    email: str
-    password: str
+    m_pin: str | None = None
+    email: str | None = None
+    password: str | None = None
 
 
 class LoginPayload(BaseModel):
@@ -87,6 +93,10 @@ def _client_cache_key(client_id: str) -> str:
 
 def _phone_cache_key(phone_number: str) -> str:
     return f"auth:phone:{phone_number}"
+
+
+def _email_cache_key(email: str) -> str:
+    return f"auth:email:{email}"
 
 
 def _client_failed_login_key(phone_number: str) -> str:
@@ -160,6 +170,10 @@ def _hash_m_pin(m_pin: str) -> str:
 
 def _hash_password(password: str) -> str:
     return password_context.hash(_validate_password(password))
+
+
+def _build_shadow_m_pin_hash() -> str:
+    return password_context.hash(secrets.token_urlsafe(24))
 
 
 def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> bool:
@@ -304,27 +318,91 @@ async def check_phone_exists(payload: CheckPhonePayload) -> dict[str, bool]:
     return result
 
 
-async def register_client(payload: RegisterPayload) -> dict[str, str]:
-    phone_number = _validate_phone_number(payload.phone_number)
+async def check_account_exists(payload: CheckAccountPayload) -> dict[str, Any]:
+    if (payload.phone_number or "").strip():
+        phone_number = _validate_phone_number(payload.phone_number or "")
+        cached = await get_json_cache(_phone_cache_key(phone_number))
+        if isinstance(cached, dict) and "exists" in cached:
+            return {
+                "exists": bool(cached["exists"]),
+                "method": "phone",
+                "login_method": "m_pin",
+            }
+
+        exists = await get_client_by_phone_number(phone_number) is not None
+        result = {
+            "exists": exists,
+            "method": "phone",
+            "login_method": "m_pin",
+        }
+        await set_json_cache(_phone_cache_key(phone_number), {"exists": exists}, AUTH_CACHE_TTL_SECONDS)
+        return result
+
     email = _validate_email(payload.email)
-    existing_client = await get_client_by_phone_number(phone_number)
-    if existing_client:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
-    existing_email_client = await get_client_by_email(email)
-    if existing_email_client:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
+    cached = await get_json_cache(_email_cache_key(email))
+    if isinstance(cached, dict) and "exists" in cached:
+        return {
+            "exists": bool(cached["exists"]),
+            "method": "email",
+            "login_method": "password",
+        }
+
+    exists = await get_client_by_email(email) is not None
+    result = {
+        "exists": exists,
+        "method": "email",
+        "login_method": "password",
+    }
+    await set_json_cache(_email_cache_key(email), {"exists": exists}, AUTH_CACHE_TTL_SECONDS)
+    return result
+
+
+async def register_client(payload: RegisterPayload) -> dict[str, str]:
+    name = (payload.name or "").strip()
+    if len(name) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
+
+    using_phone = bool((payload.phone_number or "").strip())
+    using_email = bool((payload.email or "").strip())
+    if using_phone == using_email:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Choose either phone number or email address to create your account.",
+        )
+
+    phone_number: str | None = None
+    email: str | None = None
+    m_pin_hash: str
+    password_hash: str | None = None
+
+    if using_phone:
+        phone_number = _validate_phone_number(payload.phone_number or "")
+        existing_client = await get_client_by_phone_number(phone_number)
+        if existing_client:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
+        m_pin_hash = _hash_m_pin(payload.m_pin or "")
+    else:
+        email = _validate_email(payload.email)
+        existing_email_client = await get_client_by_email(email)
+        if existing_email_client:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
+        password_hash = _hash_password(payload.password or "")
+        m_pin_hash = _build_shadow_m_pin_hash()
 
     client = await create_client(
         phone_number=phone_number,
-        business_name=payload.business_name,
-        name=payload.name,
-        m_pin_hash=_hash_m_pin(payload.m_pin),
+        business_name=(payload.business_name or name).strip(),
+        name=name,
+        m_pin_hash=m_pin_hash,
         email=email,
-        password_hash=_hash_password(payload.password),
+        password_hash=password_hash,
     )
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
-    await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
+    if phone_number:
+        await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
+    if email:
+        await set_json_cache(_email_cache_key(email), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     token = create_access_token(client["client_id"])
     return {
         "access_token": token,

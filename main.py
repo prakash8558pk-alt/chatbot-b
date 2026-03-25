@@ -30,12 +30,14 @@ from reportlab.pdfgen import canvas
 
 from ai_engine import generate_ai_reply, generate_tts_audio_bytes
 from auth import (
+    CheckAccountPayload,
     CheckPhonePayload,
     LoginPayload,
     RegisterPayload,
     SuperAdminLoginPayload,
     SuperAdminTokenResponse,
     TokenResponse,
+    check_account_exists,
     check_phone_exists,
     create_live_chat_ws_ticket,
     create_widget_session_token,
@@ -2049,6 +2051,11 @@ async def generate_audio(text: str = Query(..., min_length=1, max_length=500)) -
 @app.post("/api/auth/check-phone", dependencies=[Depends(rate_limit_request)])
 async def check_phone(payload: CheckPhonePayload) -> dict[str, bool]:
     return await check_phone_exists(payload)
+
+
+@app.post("/api/auth/check-account", dependencies=[Depends(rate_limit_request)])
+async def check_account(payload: CheckAccountPayload) -> dict[str, Any]:
+    return await check_account_exists(payload)
 
 
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])

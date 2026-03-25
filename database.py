@@ -708,7 +708,7 @@ async def init_db() -> None:
 
 
 async def create_client(
-    phone_number: str,
+    phone_number: str | None,
     business_name: str,
     name: str,
     m_pin_hash: str,
@@ -716,11 +716,10 @@ async def create_client(
     password_hash: str | None = None,
     telegram_chat_id: str | None = None,
 ) -> dict[str, Any]:
-    normalized_phone_number = normalize_phone_number(phone_number)
-    if not normalized_phone_number:
-        raise ValueError("Phone number is required.")
-
     client_id = str(uuid.uuid4())
+    normalized_phone_number = normalize_phone_number(phone_number) if phone_number else None
+    if not normalized_phone_number:
+        normalized_phone_number = f"email:{client_id}"
     normalized_business_name = _normalize_business_name(business_name)
     normalized_name = _normalize_name(name)
     default_prompt = (
@@ -763,7 +762,7 @@ async def create_client(
             "Do not fabricate pricing, policies, or competitor claims.",
         ),
     )
-    client = await get_client_by_phone_number(normalized_phone_number)
+    client = await get_client_by_id(client_id)
     if client is None:
         raise ValueError("Unable to create client.")
     await ensure_client_billing(client["client_id"])
@@ -1012,10 +1011,10 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
 
 
 async def get_client_by_email(email: str | None) -> dict[str, Any] | None:
-    candidate = _normalize_text(email, max_length=255)
+    candidate = _normalize_text((email or "").strip().lower(), max_length=255)
     if not candidate:
         return None
-    return await fetch_one("SELECT * FROM clients WHERE email = ?", (candidate,))
+    return await fetch_one("SELECT * FROM clients WHERE lower(email) = ?", (candidate,))
 
 
 async def find_client_by_phone(phone: str | None) -> dict[str, Any] | None:
