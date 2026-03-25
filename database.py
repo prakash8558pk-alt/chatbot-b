@@ -58,6 +58,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "m_pin_hash"): "ALTER TABLE clients ADD COLUMN m_pin_hash TEXT",
     ("clients", "subscription_status"): "ALTER TABLE clients ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'trial'",
     ("clients", "crm_webhook_url"): "ALTER TABLE clients ADD COLUMN crm_webhook_url TEXT",
+    ("clients", "google_sheets_webhook_url"): "ALTER TABLE clients ADD COLUMN google_sheets_webhook_url TEXT",
     ("clients", "widget_color"): "ALTER TABLE clients ADD COLUMN widget_color TEXT NOT NULL DEFAULT '#007bff'",
     ("clients", "widget_welcome_msg"): "ALTER TABLE clients ADD COLUMN widget_welcome_msg TEXT",
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
@@ -303,6 +304,7 @@ async def _migrate_clients_schema() -> None:
     prompt_source = "system_prompt" if "system_prompt" in columns else "'You are a helpful AI assistant.'"
     subscription_source = "subscription_status" if "subscription_status" in columns else "'trial'"
     crm_source = "crm_webhook_url" if "crm_webhook_url" in columns else "NULL"
+    sheets_source = "google_sheets_webhook_url" if "google_sheets_webhook_url" in columns else "NULL"
     widget_color_source = "widget_color" if "widget_color" in columns else "'#007bff'"
     welcome_source = "widget_welcome_msg" if "widget_welcome_msg" in columns else "NULL"
     tone_source = "tone" if "tone" in columns else "'professional'"
@@ -322,6 +324,7 @@ async def _migrate_clients_schema() -> None:
             system_prompt TEXT NOT NULL,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
             crm_webhook_url TEXT,
+            google_sheets_webhook_url TEXT,
             widget_color TEXT NOT NULL DEFAULT '#007bff',
             widget_welcome_msg TEXT,
             tone TEXT NOT NULL DEFAULT 'professional',
@@ -342,6 +345,7 @@ async def _migrate_clients_schema() -> None:
             system_prompt,
             subscription_status,
             crm_webhook_url,
+            google_sheets_webhook_url,
             widget_color,
             widget_welcome_msg,
             tone,
@@ -358,6 +362,7 @@ async def _migrate_clients_schema() -> None:
             {prompt_source},
             {subscription_source},
             {crm_source},
+            {sheets_source},
             {widget_color_source},
             {welcome_source},
             {tone_source},
@@ -384,6 +389,7 @@ async def init_db() -> None:
             system_prompt TEXT NOT NULL,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
             crm_webhook_url TEXT,
+            google_sheets_webhook_url TEXT,
             widget_color TEXT NOT NULL DEFAULT '#007bff',
             widget_welcome_msg TEXT,
             tone TEXT NOT NULL DEFAULT 'professional',
@@ -399,6 +405,7 @@ async def init_db() -> None:
         await _ensure_column("clients", "m_pin_hash")
         await _ensure_column("clients", "subscription_status")
         await _ensure_column("clients", "crm_webhook_url")
+        await _ensure_column("clients", "google_sheets_webhook_url")
         await _ensure_column("clients", "widget_color")
         await _ensure_column("clients", "widget_welcome_msg")
         await _ensure_column("clients", "tone")
@@ -1147,10 +1154,18 @@ async def upsert_whatsapp_account(
     return await get_whatsapp_account(client_id)
 
 
-async def update_crm_webhook(client_id: str, crm_webhook_url: str | None) -> dict[str, Any] | None:
+async def update_integrations(
+    client_id: str,
+    crm_webhook_url: str | None,
+    google_sheets_webhook_url: str | None,
+) -> dict[str, Any] | None:
     await execute(
-        "UPDATE clients SET crm_webhook_url = ? WHERE client_id = ?",
-        ((crm_webhook_url or "").strip() or None, client_id),
+        "UPDATE clients SET crm_webhook_url = ?, google_sheets_webhook_url = ? WHERE client_id = ?",
+        (
+            (crm_webhook_url or "").strip() or None,
+            (google_sheets_webhook_url or "").strip() or None,
+            client_id,
+        ),
     )
     return await get_client_by_id(client_id)
 

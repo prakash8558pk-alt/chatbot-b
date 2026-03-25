@@ -1,10 +1,11 @@
+import csv
 import json
 import os
 import inspect
 import asyncio
 import logging
 import uuid
-from io import BytesIO
+from io import BytesIO, StringIO
 from contextlib import asynccontextmanager
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
@@ -72,6 +73,7 @@ from chat_memory import (
     close_redis_connection,
     redis as chat_memory_redis,
 )
+from crm_integration import send_crm_lead
 from database import (
     activate_paid_plan,
     block_client_access,
@@ -116,7 +118,7 @@ from database import (
     update_knowledge_chunk,
     update_knowledge_crawl_job,
     update_client_profile,
-    update_crm_webhook,
+    update_integrations,
     update_persona_settings,
     update_widget_settings,
 )
@@ -577,6 +579,32 @@ def _find_lead(leads: list[dict[str, Any]], lead_id: str) -> dict[str, Any] | No
     return None
 
 
+def _safe_csv_cell(value: Any) -> str:
+    text = sanitize_text("" if value is None else str(value), max_length=50_000)
+    if text.startswith(("=", "+", "-", "@")):
+        return f"'{text}"
+    return text
+
+
+def _build_leads_csv(leads: list[dict[str, Any]]) -> str:
+    buffer = StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(["Lead ID", "Session ID", "Name", "Phone", "Intent Summary", "Created At", "Updated At"])
+    for lead in leads:
+        writer.writerow(
+            [
+                _safe_csv_cell(lead.get("id")),
+                _safe_csv_cell(lead.get("session_id")),
+                _safe_csv_cell(lead.get("user_name")),
+                _safe_csv_cell(lead.get("user_phone")),
+                _safe_csv_cell(lead.get("intent_summary")),
+                _safe_csv_cell(lead.get("created_at")),
+                _safe_csv_cell(lead.get("updated_at")),
+            ]
+        )
+    return buffer.getvalue()
+
+
 async def _process_due_reminders() -> None:
     due_tasks = await list_due_scheduled_tasks()
     for task in due_tasks:
@@ -809,6 +837,7 @@ class PersonaPayload(BaseModel):
 
 class IntegrationPayload(BaseModel):
     crm_webhook_url: str | None = None
+    google_sheets_webhook_url: str | None = None
 
 
 class WidgetSettingsPayload(BaseModel):
@@ -1240,6 +1269,7 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "system_prompt": sanitize_text(client.get("system_prompt"), max_length=4000),
         "subscription_status": client.get("subscription_status"),
         "crm_webhook_url": client.get("crm_webhook_url"),
+        "google_sheets_webhook_url": client.get("google_sheets_webhook_url"),
         "widget_color": _safe_widget_color(client.get("widget_color")),
         "widget_welcome_msg": sanitize_text(client.get("widget_welcome_msg"), max_length=300) or None,
         "widget_teaser_mode": sanitize_text(widget_preferences.get("teaser_mode"), max_length=20) or "auto",
@@ -1679,9 +1709,10 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
 async def save_integrations(payload: IntegrationPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    updated_client = await update_crm_webhook(
+    updated_client = await update_integrations(
         current_client["client_id"],
         _validate_admin_text(payload.crm_webhook_url, field_name="CRM webhook URL", max_length=1000),
+        _validate_admin_text(payload.google_sheets_webhook_url, field_name="Google Sheets webhook URL", max_length=1000),
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
@@ -1844,6 +1875,73 @@ async def get_leads(current_client: dict = Depends(get_current_client)) -> dict:
         READ_CACHE_MEDIUM_TTL_SECONDS,
         lambda: _load_client_leads(current_client["client_id"]),
     )
+
+
+@app.get("/api/client/leads/export", dependencies=[Depends(rate_limit_request)])
+async def export_leads_csv(current_client: dict = Depends(get_current_client)) -> Response:
+    await _ensure_client_access(current_client)
+    leads = await list_client_leads(current_client["client_id"])
+    csv_content = _build_leads_csv(leads)
+    business_slug = (sanitize_text(current_client.get("business_name"), max_length=80) or "resultfast").lower().replace(" ", "-")
+    filename = f"{business_slug}-leads.csv"
+    return Response(
+        content=csv_content,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@app.post("/api/client/leads/test-webhook", dependencies=[Depends(rate_limit_request)])
+async def test_leads_webhook(current_client: dict = Depends(get_current_client)) -> dict:
+    webhook_url = _validate_admin_text(current_client.get("crm_webhook_url"), field_name="CRM webhook URL", max_length=1000)
+    if not webhook_url:
+        raise HTTPException(status_code=400, detail="Please save a webhook URL first.")
+
+    leads = await list_client_leads(current_client["client_id"])
+    latest_lead = leads[0] if leads else None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sample_lead = {
+        "id": sanitize_text(latest_lead.get("id"), max_length=120) if latest_lead else "sample-lead",
+        "client_id": current_client["client_id"],
+        "session_id": sanitize_text(latest_lead.get("session_id"), max_length=120) if latest_lead else "sample-session",
+        "user_name": sanitize_text(latest_lead.get("user_name"), max_length=120) if latest_lead else "Demo Visitor",
+        "user_phone": sanitize_text(latest_lead.get("user_phone"), max_length=40) if latest_lead else "+91 98765 43210",
+        "intent_summary": sanitize_text(latest_lead.get("intent_summary"), max_length=500) if latest_lead else "Test webhook lead from ResultFast dashboard",
+        "created_at": sanitize_text(latest_lead.get("created_at"), max_length=80) if latest_lead else now_iso,
+        "updated_at": sanitize_text(latest_lead.get("updated_at"), max_length=80) if latest_lead else now_iso,
+        "source": "manual-test",
+    }
+    await send_crm_lead(current_client, sample_lead, event_type="lead.test", is_test=True)
+    return {"ok": True, "message": "Webhook test sent successfully."}
+
+
+@app.post("/api/client/leads/test-google-sheets", dependencies=[Depends(rate_limit_request)])
+async def test_google_sheets_sync(current_client: dict = Depends(get_current_client)) -> dict:
+    sheets_url = _validate_admin_text(current_client.get("google_sheets_webhook_url"), field_name="Google Sheets webhook URL", max_length=1000)
+    if not sheets_url:
+        raise HTTPException(status_code=400, detail="Please save a Google Sheets Apps Script URL first.")
+
+    leads = await list_client_leads(current_client["client_id"])
+    latest_lead = leads[0] if leads else None
+    now_iso = datetime.now(timezone.utc).isoformat()
+    sample_lead = {
+        "id": sanitize_text(latest_lead.get("id"), max_length=120) if latest_lead else "sample-lead",
+        "client_id": current_client["client_id"],
+        "session_id": sanitize_text(latest_lead.get("session_id"), max_length=120) if latest_lead else "sample-session",
+        "user_name": sanitize_text(latest_lead.get("user_name"), max_length=120) if latest_lead else "Demo Visitor",
+        "user_phone": sanitize_text(latest_lead.get("user_phone"), max_length=40) if latest_lead else "+91 98765 43210",
+        "intent_summary": sanitize_text(latest_lead.get("intent_summary"), max_length=500) if latest_lead else "Test Google Sheets sync from ResultFast dashboard",
+        "created_at": sanitize_text(latest_lead.get("created_at"), max_length=80) if latest_lead else now_iso,
+        "updated_at": sanitize_text(latest_lead.get("updated_at"), max_length=80) if latest_lead else now_iso,
+        "source": "manual-google-sheets-test",
+    }
+    sheets_client = {
+        **current_client,
+        "crm_webhook_url": current_client.get("crm_webhook_url"),
+        "google_sheets_webhook_url": sheets_url,
+    }
+    await send_crm_lead(sheets_client, sample_lead, event_type="lead.google_sheets_test", is_test=True)
+    return {"ok": True, "message": "Google Sheets test sent successfully."}
 
 
 @app.get("/api/client/leads/{lead_id}/activity", dependencies=[Depends(rate_limit_request)])
