@@ -7,6 +7,7 @@ services:
     rootDir: .
     buildCommand: pip install -r requirements.txt
     startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
   - type: web
     name: resultfast-whatsapp-gateway
     env: node

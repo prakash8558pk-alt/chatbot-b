@@ -1511,6 +1511,14 @@ async def global_exception_handler(_: Request, __: Exception):
     return JSONResponse(status_code=500, content={"detail": "Internal Server Error"})
 
 
+@app.get("/")
+async def root_status() -> dict[str, str]:
+    return {
+        "status": "ok",
+        "service": "resultfast-backend",
+    }
+
+
 @app.get("/health")
 async def health_check() -> dict[str, str]:
     return {
