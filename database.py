@@ -76,6 +76,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_chunks",
         "knowledge_crawl_jobs",
         "business_profile",
+        "business_profile_assets",
         "widget_preferences",
         "widget_uploads",
         "whatsapp_accounts",
@@ -486,6 +487,22 @@ async def init_db() -> None:
             qr_image_url TEXT,
             logo_image_url TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS business_profile_assets (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            asset_url TEXT NOT NULL,
+            asset_type TEXT NOT NULL,
+            content_type TEXT NOT NULL,
+            original_name TEXT,
+            description TEXT,
+            extracted_text TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
@@ -1311,6 +1328,11 @@ async def count_knowledge_sources(client_id: str) -> int:
     return int(row["total"]) if row and row.get("total") is not None else 0
 
 
+async def count_knowledge_chunks(client_id: str) -> int:
+    row = await fetch_one("SELECT COUNT(*) AS total FROM knowledge_chunks WHERE client_id = ?", (client_id,))
+    return int(row["total"]) if row and row.get("total") is not None else 0
+
+
 async def create_knowledge_chunks(
     client_id: str,
     source_url: str | None,
@@ -1474,6 +1496,97 @@ async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dic
 
 async def get_business_profile(client_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM business_profile WHERE client_id = ?", (client_id,))
+
+
+async def count_business_profile_assets(client_id: str) -> int:
+    row = await fetch_one(
+        "SELECT COUNT(*) AS count FROM business_profile_assets WHERE client_id = ?",
+        (client_id,),
+    )
+    return int((row or {}).get("count") or 0)
+
+
+async def list_business_profile_assets(client_id: str, limit: int | None = 20, offset: int = 0) -> list[dict[str, Any]]:
+    safe_offset = max(0, int(offset or 0))
+    if limit is None:
+        return await fetch_all(
+            """
+            SELECT *
+            FROM business_profile_assets
+            WHERE client_id = ?
+            ORDER BY datetime(created_at) DESC, id DESC
+            """,
+            (client_id,),
+        )
+
+    safe_limit = max(1, min(int(limit or 20), 100))
+    return await fetch_all(
+        """
+        SELECT *
+        FROM business_profile_assets
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (client_id, safe_limit, safe_offset),
+    )
+
+
+async def create_business_profile_asset(
+    client_id: str,
+    *,
+    asset_url: str,
+    asset_type: str,
+    content_type: str,
+    original_name: str | None,
+    description: str | None,
+    extracted_text: str | None,
+) -> dict[str, Any] | None:
+    asset_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO business_profile_assets (
+            id,
+            client_id,
+            asset_url,
+            asset_type,
+            content_type,
+            original_name,
+            description,
+            extracted_text
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            asset_id,
+            client_id,
+            _normalize_text(asset_url, max_length=1000) or "",
+            _normalize_text(asset_type, max_length=40) or "file",
+            _normalize_text(content_type, max_length=100) or "application/octet-stream",
+            _normalize_text(original_name, max_length=255),
+            _normalize_text(description, max_length=2000),
+            _normalize_text(extracted_text, max_length=120000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM business_profile_assets WHERE id = ?", (asset_id,))
+
+
+async def get_business_profile_asset(client_id: str, asset_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        "SELECT * FROM business_profile_assets WHERE client_id = ? AND id = ?",
+        (client_id, asset_id),
+    )
+
+
+async def delete_business_profile_asset(client_id: str, asset_id: str) -> dict[str, Any] | None:
+    existing = await get_business_profile_asset(client_id, asset_id)
+    if existing is None:
+        return None
+    await execute(
+        "DELETE FROM business_profile_assets WHERE client_id = ? AND id = ?",
+        (client_id, asset_id),
+    )
+    return existing
 
 
 async def upsert_business_profile(

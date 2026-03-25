@@ -79,16 +79,20 @@ from crm_integration import close_crm_delivery_workers, get_crm_delivery_stats, 
 from database import (
     activate_paid_plan,
     block_client_access,
+    count_business_profile_assets,
     count_client_leads,
+    count_knowledge_chunks,
     count_knowledge_sources,
     close_database_resources,
     complete_scheduled_task,
     create_activity_log,
+    create_business_profile_asset,
     create_settings_audit_log,
     create_knowledge_crawl_job,
     create_order,
     create_scheduled_task,
     create_widget_upload,
+    delete_business_profile_asset,
     get_plan_leads_limit,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
@@ -96,6 +100,7 @@ from database import (
     get_business_profile,
     get_client_billing_snapshot,
     get_client_by_id,
+    get_business_profile_asset,
     get_widget_preferences,
     get_knowledge_chunk,
     get_order_by_id,
@@ -104,6 +109,7 @@ from database import (
     init_db,
     list_activity_logs,
     list_all_client_accounts,
+    list_business_profile_assets,
     list_due_scheduled_tasks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
@@ -146,7 +152,7 @@ from security import (
     WEBSOCKET_ADMIN_CONNECTION_LIMIT,
     WEBSOCKET_WIDGET_CONNECTION_LIMIT,
 )
-from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
+from vector_store import chunk_text, close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 from whatsapp_inbox import router as whatsapp_inbox_router
 
@@ -162,6 +168,9 @@ HUMAN_MODE_IDLE_TIMEOUT_SECONDS = int(os.getenv("HUMAN_MODE_IDLE_TIMEOUT_SECONDS
 HUMAN_MODE_AUTO_RESUME_ENABLED = os.getenv("HUMAN_MODE_AUTO_RESUME_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
 WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
+KNOWLEDGE_CRAWLER_ENABLED = os.getenv("KNOWLEDGE_CRAWLER_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _parse_csv_env(value: str | None) -> list[str]:
     if not value:
         return []
@@ -201,6 +210,14 @@ SCHEDULER = AsyncIOScheduler(timezone="Asia/Kolkata")
 STARTUP_READY = asyncio.Event()
 STARTUP_ERROR: str | None = None
 STARTUP_WARMUP_TIMEOUT_SECONDS = int(os.getenv("STARTUP_WARMUP_TIMEOUT_SECONDS", "12"))
+KNOWLEDGE_SYNC_QUEUE_MAXSIZE = int(os.getenv("KNOWLEDGE_SYNC_QUEUE_MAXSIZE", "200"))
+KNOWLEDGE_SYNC_WORKERS = max(1, int(os.getenv("KNOWLEDGE_SYNC_WORKERS", "2")))
+MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT = max(1, int(os.getenv("MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT", "100")))
+MAX_KNOWLEDGE_SOURCES_PER_CLIENT = max(1, int(os.getenv("MAX_KNOWLEDGE_SOURCES_PER_CLIENT", "300")))
+MAX_KNOWLEDGE_CHUNKS_PER_CLIENT = max(50, int(os.getenv("MAX_KNOWLEDGE_CHUNKS_PER_CLIENT", "4000")))
+MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD = max(1, int(os.getenv("MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD", "120")))
+_knowledge_sync_queue: asyncio.Queue[dict[str, Any] | None] | None = None
+_knowledge_sync_workers: list[asyncio.Task[None]] = []
 
 
 def _safe_widget_color(value: str | None) -> str:
@@ -266,6 +283,45 @@ def _build_masked_business_profile(profile: dict[str, Any] | None, client_id: st
     base["whatsapp_number_masked"] = _mask_secret(base.get("whatsapp_number"), keep_last=4)
     base["has_qr_image"] = bool(base.get("qr_image_url"))
     base["has_logo_image"] = bool(base.get("logo_image_url"))
+    return base
+
+
+def _serialize_business_profile_asset(asset: dict[str, Any]) -> dict[str, Any]:
+    asset_type = sanitize_text(asset.get("asset_type"), max_length=40) or "file"
+    content_type = sanitize_text(asset.get("content_type"), max_length=100) or "application/octet-stream"
+    original_name = sanitize_text(asset.get("original_name"), max_length=255) or "Uploaded file"
+    description = sanitize_text(asset.get("description"), max_length=2000) or ""
+    return {
+        "id": sanitize_text(asset.get("id"), max_length=64) or "",
+        "asset_url": sanitize_text(asset.get("asset_url"), max_length=1000) or "",
+        "asset_type": asset_type,
+        "content_type": content_type,
+        "original_name": original_name,
+        "description": description,
+        "created_at": asset.get("created_at"),
+        "is_image": asset_type == "image",
+        "is_pdf": content_type == "application/pdf",
+    }
+
+
+async def _build_business_profile_response(
+    profile: dict[str, Any] | None,
+    client_id: str,
+    *,
+    page: int = 1,
+    per_page: int = 20,
+) -> dict[str, Any]:
+    base = _build_masked_business_profile(profile, client_id)
+    safe_page = max(1, int(page or 1))
+    safe_per_page = max(1, min(int(per_page or 20), 100))
+    total = await count_business_profile_assets(client_id)
+    offset = (safe_page - 1) * safe_per_page
+    assets = await list_business_profile_assets(client_id, limit=safe_per_page, offset=offset)
+    base["media_assets"] = [_serialize_business_profile_asset(item) for item in assets]
+    base["media_total"] = total
+    base["media_page"] = safe_page
+    base["media_per_page"] = safe_per_page
+    base["media_total_pages"] = max(1, (total + safe_per_page - 1) // safe_per_page)
     return base
 
 
@@ -478,6 +534,45 @@ def _detected_widget_asset_type(file_bytes: bytes) -> str | None:
     return None
 
 
+def _extract_cloudinary_public_id(asset_url: str) -> tuple[str, str] | None:
+    parsed = urlparse((asset_url or "").strip())
+    if parsed.netloc.lower() != "res.cloudinary.com":
+        return None
+    path_parts = [part for part in parsed.path.split("/") if part]
+    if len(path_parts) < 6:
+        return None
+    resource_type = path_parts[1].strip().lower()
+    version_index = next((index for index, part in enumerate(path_parts) if part.startswith("v") and part[1:].isdigit()), -1)
+    if version_index < 0 or version_index + 1 >= len(path_parts):
+        return None
+    public_parts = path_parts[version_index + 1 :]
+    if not public_parts:
+        return None
+    last_segment = public_parts[-1]
+    stem, dot, _suffix = last_segment.rpartition(".")
+    public_parts[-1] = stem if dot else last_segment
+    public_id = "/".join(part for part in public_parts if part)
+    if not public_id.startswith("ai-agent/"):
+        return None
+    return public_id, resource_type or "image"
+
+
+async def _delete_cloudinary_asset(asset_url: str, *, content_type: str | None = None) -> bool:
+    parsed = _extract_cloudinary_public_id(asset_url)
+    if not parsed:
+        raise HTTPException(status_code=500, detail="Unable to determine uploaded asset identifier for cleanup.")
+    public_id, detected_resource_type = parsed
+    resource_type = "raw" if (content_type or "").strip().lower() == "application/pdf" else detected_resource_type
+    result = await asyncio.to_thread(
+        cloudinary.uploader.destroy,
+        public_id,
+        resource_type=resource_type,
+        invalidate=True,
+    )
+    outcome = str((result or {}).get("result") or "").strip().lower()
+    return outcome in {"ok", "not found"}
+
+
 async def _upload_secure_image(file: UploadFile, client_id: str, folder_name: str) -> str:
     file_bytes = await file.read()
     if not file_bytes:
@@ -534,6 +629,43 @@ async def _upload_secure_widget_asset(file: UploadFile, client_id: str) -> tuple
     if not secure_url:
         raise HTTPException(status_code=500, detail="File upload failed.")
     return secure_url, detected_type
+
+
+async def _upload_business_profile_asset(file: UploadFile, client_id: str) -> tuple[str, str, str, bytes]:
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Upload file is empty.")
+    if len(file_bytes) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
+
+    provided_type = (file.content_type or "").lower().strip()
+    detected_type = _detected_widget_asset_type(file_bytes)
+    allowed_types = ALLOWED_IMAGE_MIME_TYPES | {"application/pdf"}
+    if provided_type not in allowed_types or detected_type not in allowed_types or provided_type != detected_type:
+        raise HTTPException(status_code=400, detail="Only JPEG, PNG, WEBP, or PDF files are allowed.")
+
+    extension = Path((file.filename or "").strip()).suffix.lower()
+    allowed_extensions = WIDGET_ALLOWED_FILENAME_EXTENSIONS.get(detected_type, set())
+    safe_filename = ensure_safe_filename(
+        file.filename,
+        field_name="Reference filename",
+        allowed_extensions=allowed_extensions,
+    )
+    if not extension or extension not in allowed_extensions:
+        raise HTTPException(status_code=400, detail="The uploaded file extension does not match the detected file type.")
+
+    upload_result = await asyncio.to_thread(
+        cloudinary.uploader.upload,
+        file_bytes,
+        resource_type="raw" if detected_type == "application/pdf" else "image",
+        folder=f"ai-agent/{client_id}/profile-assets",
+        public_id=uuid.uuid4().hex,
+        overwrite=True,
+    )
+    secure_url = str(upload_result.get("secure_url") or "").strip()
+    if not secure_url:
+        raise HTTPException(status_code=500, detail="File upload failed.")
+    return secure_url, detected_type, safe_filename, file_bytes
 
 
 def _normalize_domain(value: str) -> str | None:
@@ -633,7 +765,11 @@ def _serialize_whatsapp_account(account: dict[str, Any] | None, gateway_state: d
     return base
 
 
-def _build_business_profile_memory(current_client: dict[str, Any], profile: dict[str, Any]) -> str:
+def _build_business_profile_memory(
+    current_client: dict[str, Any],
+    profile: dict[str, Any],
+    assets: list[dict[str, Any]] | None = None,
+) -> str:
     lines = [f"Business name: {sanitize_text(current_client.get('business_name'), max_length=200) or 'Business'}"]
     for label, value in (
         ("Owner/admin name", profile.get("admin_name")),
@@ -648,20 +784,196 @@ def _build_business_profile_memory(current_client: dict[str, Any], profile: dict
         safe_value = sanitize_text(value, max_length=1000)
         if safe_value:
             lines.append(f"{label}: {safe_value}")
+    if assets:
+        lines.append("Reference files and notes:")
+        for asset in assets[:20]:
+            safe_name = sanitize_text(asset.get("original_name"), max_length=255) or "Uploaded file"
+            safe_description = sanitize_text(asset.get("description"), max_length=1500)
+            extracted_text = sanitize_text(asset.get("extracted_text"), max_length=4000)
+            asset_type = sanitize_text(asset.get("asset_type"), max_length=40) or "file"
+            detail_parts = [f"File: {safe_name}", f"Type: {asset_type}"]
+            if safe_description:
+                detail_parts.append(f"Description: {safe_description}")
+            if extracted_text:
+                detail_parts.append(f"Extracted text: {extracted_text}")
+            lines.append(" | ".join(detail_parts))
     return "\n".join(lines)
 
 
 async def _refresh_business_profile_knowledge(current_client: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    assets = await list_business_profile_assets(current_client["client_id"], limit=None)
     existing_chunks = await list_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
     for chunk in existing_chunks:
         await delete_knowledge_record(chunk["id"])
     await delete_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
     return await embed_knowledge(
         client_id=current_client["client_id"],
-        text=_build_business_profile_memory(current_client, profile),
+        text=_build_business_profile_memory(current_client, profile, assets),
         source="business-profile",
         source_type="business_profile",
     )
+
+
+async def _process_knowledge_sync_job(job: dict[str, Any]) -> None:
+    job_type = sanitize_text(job.get("job_type"), max_length=40) or ""
+    client_id = sanitize_text(job.get("client_id"), max_length=100) or ""
+    if not client_id:
+        return
+
+    if job_type == "business_profile_sync":
+        current_client = await get_client_by_id(client_id)
+        if not current_client:
+            return
+        profile = await get_business_profile(client_id) or {}
+        await _refresh_business_profile_knowledge(current_client, profile)
+        await _invalidate_client_read_caches(client_id, phone_number=current_client.get("phone_number"))
+        return
+
+    if job_type == "knowledge_embed":
+        sync_result = await embed_knowledge(
+            client_id=client_id,
+            text=sanitize_text(job.get("text"), max_length=140000) or "",
+            source=sanitize_text(job.get("source"), max_length=1000) or "manual-entry",
+            source_type=sanitize_text(job.get("source_type"), max_length=40) or "text",
+        )
+        if sync_result.get("indexed_chunks", 0):
+            await record_knowledge_source(
+                client_id,
+                sanitize_text(job.get("source_type"), max_length=40) or "text",
+                sanitize_text(job.get("source"), max_length=1000) or "manual-entry",
+            )
+        await _invalidate_client_read_caches(client_id, phone_number=sanitize_text(job.get("phone_number"), max_length=40))
+
+
+async def _knowledge_sync_worker(worker_index: int) -> None:
+    queue = _knowledge_sync_queue
+    if queue is None:
+        return
+    while True:
+        job = await queue.get()
+        if job is None:
+            queue.task_done()
+            break
+        try:
+            await _process_knowledge_sync_job(job)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "Knowledge sync worker %s failed for client %s job %s",
+                worker_index,
+                job.get("client_id"),
+                job.get("job_type"),
+            )
+        finally:
+            queue.task_done()
+
+
+async def start_knowledge_sync_workers() -> None:
+    global _knowledge_sync_queue
+    if _knowledge_sync_workers:
+        return
+    _knowledge_sync_queue = asyncio.Queue(maxsize=KNOWLEDGE_SYNC_QUEUE_MAXSIZE)
+    for index in range(KNOWLEDGE_SYNC_WORKERS):
+        _knowledge_sync_workers.append(asyncio.create_task(_knowledge_sync_worker(index + 1)))
+
+
+async def close_knowledge_sync_workers() -> None:
+    global _knowledge_sync_queue
+    queue = _knowledge_sync_queue
+    if queue is None:
+        return
+    for _ in _knowledge_sync_workers:
+        await queue.put(None)
+    await asyncio.gather(*_knowledge_sync_workers, return_exceptions=True)
+    _knowledge_sync_workers.clear()
+    _knowledge_sync_queue = None
+
+
+def get_knowledge_sync_stats() -> dict[str, int | bool]:
+    queue = _knowledge_sync_queue
+    return {
+        "queue_enabled": queue is not None,
+        "queue_depth": queue.qsize() if queue is not None else 0,
+        "worker_count": len(_knowledge_sync_workers),
+        "queue_capacity": KNOWLEDGE_SYNC_QUEUE_MAXSIZE,
+    }
+
+
+def enqueue_business_profile_sync(client_id: str) -> bool:
+    queue = _knowledge_sync_queue
+    job = {"job_type": "business_profile_sync", "client_id": client_id}
+    if queue is None:
+        asyncio.create_task(_process_knowledge_sync_job(job))
+        return True
+    try:
+        queue.put_nowait(job)
+        return True
+    except asyncio.QueueFull:
+        logger.warning("Knowledge sync queue full for client %s business profile sync", client_id)
+        asyncio.create_task(_process_knowledge_sync_job(job))
+        return False
+
+
+def enqueue_knowledge_embed_job(
+    *,
+    client_id: str,
+    phone_number: str | None,
+    text: str,
+    source: str,
+    source_type: str,
+) -> bool:
+    queue = _knowledge_sync_queue
+    job = {
+        "job_type": "knowledge_embed",
+        "client_id": client_id,
+        "phone_number": phone_number,
+        "text": text,
+        "source": source,
+        "source_type": source_type,
+    }
+    if queue is None:
+        asyncio.create_task(_process_knowledge_sync_job(job))
+        return True
+    try:
+        queue.put_nowait(job)
+        return True
+    except asyncio.QueueFull:
+        logger.warning("Knowledge sync queue full for client %s knowledge embed", client_id)
+        asyncio.create_task(_process_knowledge_sync_job(job))
+        return False
+
+
+async def _enforce_business_profile_asset_quota(client_id: str) -> None:
+    asset_count = await count_business_profile_assets(client_id)
+    if asset_count >= MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Reference file limit reached. Delete old files or keep uploads under {MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT} items.",
+        )
+
+
+async def _enforce_knowledge_quota(client_id: str, text: str) -> None:
+    source_count, chunk_count = await asyncio.gather(
+        count_knowledge_sources(client_id),
+        count_knowledge_chunks(client_id),
+    )
+    if source_count >= MAX_KNOWLEDGE_SOURCES_PER_CLIENT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Knowledge source limit reached. Keep total sources under {MAX_KNOWLEDGE_SOURCES_PER_CLIENT}.",
+        )
+
+    estimated_chunks = len(chunk_text(text))
+    if estimated_chunks > MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD:
+        raise HTTPException(
+            status_code=400,
+            detail=f"This upload is too large for one sync. Keep it under about {MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD} chunks or split it into smaller files.",
+        )
+
+    if chunk_count + estimated_chunks > MAX_KNOWLEDGE_CHUNKS_PER_CLIENT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Knowledge chunk limit reached. Delete old knowledge or keep total chunks under {MAX_KNOWLEDGE_CHUNKS_PER_CLIENT}.",
+        )
 
 
 def _find_lead(leads: list[dict[str, Any]], lead_id: str) -> dict[str, Any] | None:
@@ -863,6 +1175,7 @@ async def lifespan(_: FastAPI):
         try:
             await init_db()
             await start_crm_delivery_workers()
+            await start_knowledge_sync_workers()
             if not SCHEDULER.running:
                 SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
                 SCHEDULER.start()
@@ -882,6 +1195,7 @@ async def lifespan(_: FastAPI):
     if SCHEDULER.running:
         SCHEDULER.shutdown(wait=False)
     await close_crm_delivery_workers()
+    await close_knowledge_sync_workers()
     await close_redis_connection()
     await close_database_resources()
     await close_vector_resources()
@@ -1345,6 +1659,13 @@ async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
 
 
 async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, phone_number: str | None) -> None:
+    if not KNOWLEDGE_CRAWLER_ENABLED:
+        await update_knowledge_crawl_job(
+            job_id,
+            status="disabled",
+            summary="Knowledge crawler is disabled for this deployment.",
+        )
+        return
     try:
         result = await scrape_website_to_knowledge(client_id, safe_url or "")
         await upsert_knowledge_base_item(
@@ -1828,6 +2149,7 @@ async def get_settings_health(current_client: dict = Depends(get_current_client)
             "realtime_backend": get_realtime_mode(),
             "scheduler_running": SCHEDULER.running,
             "crm_delivery": get_crm_delivery_stats(),
+            "knowledge_sync": get_knowledge_sync_stats(),
             "whatsapp_connected": bool(whatsapp_account and (sanitize_text(whatsapp_account.get("connection_status"), max_length=40) or "").lower() == "connected"),
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
@@ -2005,9 +2327,37 @@ async def send_client_whatsapp_lead_alert(payload: WhatsAppLeadAlertPayload, cur
 
 
 @app.get("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
-async def read_business_profile(current_client: dict = Depends(get_current_client)) -> dict:
+async def read_business_profile(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=20, ge=1, le=100),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
     profile = await get_business_profile(current_client["client_id"])
-    return {"item": _build_masked_business_profile(profile, current_client["client_id"])}
+    return {"item": await _build_business_profile_response(profile, current_client["client_id"], page=page, per_page=per_page)}
+
+
+@app.get("/api/client/business-profile/assets", dependencies=[Depends(rate_limit_request)])
+async def get_business_profile_assets(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=20, ge=1, le=100),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    safe_page = max(1, int(page or 1))
+    safe_per_page = max(1, min(int(per_page or 20), 100))
+    total = await count_business_profile_assets(current_client["client_id"])
+    items = await list_business_profile_assets(
+        current_client["client_id"],
+        limit=safe_per_page,
+        offset=(safe_page - 1) * safe_per_page,
+    )
+    return {
+        "items": [_serialize_business_profile_asset(item) for item in items],
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total": total,
+        "total_pages": max(1, (total + safe_per_page - 1) // safe_per_page),
+    }
 
 
 @app.put("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
@@ -2074,17 +2424,97 @@ async def save_business_profile(
     if not profile:
         raise HTTPException(status_code=500, detail="Unable to save business profile.")
 
-    sync_result = await _refresh_business_profile_knowledge(current_client, profile)
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    queued = enqueue_business_profile_sync(current_client["client_id"])
     await _create_settings_audit_entry(
         current_client,
         "settings.business_profile.updated",
         f"Updated business profile fields: {', '.join(dict.fromkeys(updated_fields)) or 'no fields'}",
     )
     return {
-        "item": _build_masked_business_profile(profile, current_client["client_id"]),
-        "synced_chunks": sync_result.get("indexed_chunks", 0),
-        "warning": sync_result.get("warning"),
+        "item": await _build_business_profile_response(profile, current_client["client_id"]),
+        "status": "queued" if queued else "processing",
+        "synced_chunks": 0,
+        "warning": "Business profile AI sync queued in the background.",
+    }
+
+
+@app.post("/api/client/business-profile/assets", dependencies=[Depends(rate_limit_request)])
+async def upload_business_profile_asset(
+    current_client: dict = Depends(get_current_client),
+    file: UploadFile = File(...),
+    description: str | None = Form(default=None),
+) -> dict:
+    await _ensure_client_access(current_client)
+    await _enforce_business_profile_asset_quota(current_client["client_id"])
+    safe_description = _validate_admin_text(description, field_name="Reference description", max_length=2000)
+    asset_url, content_type, safe_filename, file_bytes = await _upload_business_profile_asset(
+        file,
+        current_client["client_id"],
+    )
+    extracted_text = ""
+    asset_type = "image" if content_type in ALLOWED_IMAGE_MIME_TYPES else "pdf"
+    if content_type == "application/pdf":
+        try:
+            extracted_payload = extract_knowledge_file(file_bytes, safe_filename, content_type)
+            extracted_text = sanitize_text(extracted_payload.get("text"), max_length=120000) or ""
+        except ValueError:
+            extracted_text = ""
+
+    created_asset = await create_business_profile_asset(
+        current_client["client_id"],
+        asset_url=asset_url,
+        asset_type=asset_type,
+        content_type=content_type,
+        original_name=safe_filename,
+        description=safe_description,
+        extracted_text=extracted_text,
+    )
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    queued = enqueue_business_profile_sync(current_client["client_id"])
+    await _create_settings_audit_entry(
+        current_client,
+        "settings.business_profile.asset_uploaded",
+        f"Uploaded business profile asset: {safe_filename}",
+    )
+    return {
+        "asset": _serialize_business_profile_asset(created_asset or {}),
+        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], limit=20)],
+        "status": "queued" if queued else "processing",
+        "synced_chunks": 0,
+        "warning": "Reference file queued for AI sync in the background.",
+    }
+
+
+@app.delete("/api/client/business-profile/assets/{asset_id}", dependencies=[Depends(rate_limit_request)])
+async def remove_business_profile_asset(asset_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    existing_asset = await get_business_profile_asset(current_client["client_id"], asset_id)
+    if existing_asset is None:
+        raise HTTPException(status_code=404, detail="Reference file not found.")
+    deleted_from_cloudinary = await _delete_cloudinary_asset(
+        str(existing_asset.get("asset_url") or ""),
+        content_type=str(existing_asset.get("content_type") or ""),
+    )
+    if not deleted_from_cloudinary:
+        raise HTTPException(status_code=502, detail="Remote asset cleanup failed.")
+    deleted_asset = await delete_business_profile_asset(current_client["client_id"], asset_id)
+    if deleted_asset is None:
+        raise HTTPException(status_code=500, detail="Reference file was cleaned remotely but could not be removed from the database.")
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    queued = enqueue_business_profile_sync(current_client["client_id"])
+    await _create_settings_audit_entry(
+        current_client,
+        "settings.business_profile.asset_deleted",
+        f"Deleted business profile asset: {sanitize_text(deleted_asset.get('original_name'), max_length=255) or asset_id}",
+    )
+    return {
+        "status": "deleted",
+        "asset_id": asset_id,
+        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], limit=20)],
+        "sync_status": "queued" if queued else "processing",
+        "synced_chunks": 0,
+        "warning": "AI sync queued in the background after delete.",
     }
 
 
@@ -2497,36 +2927,37 @@ async def upload_knowledge(
         extracted_text = f"Knowledge reference from {asset_url}"
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
+    await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
 
     try:
-        result = await embed_knowledge(
+        queued = enqueue_knowledge_embed_job(
             client_id=current_client["client_id"],
+            phone_number=current_client.get("phone_number"),
             text=extracted_text,
             source=source_label,
             source_type=source_type,
         )
-        if result.get("indexed_chunks", 0):
-            await record_knowledge_source(current_client["client_id"], source_type, source_label)
-            await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
         return {
-            "status": "indexed",
+            "status": "queued" if queued else "processing",
             "asset_url": None,
             "source_label": source_label,
             "uploaded_filename": uploaded_filename,
             "source_type": source_type,
-            "indexed_chunks": result.get("indexed_chunks", 0),
-            "warning": result.get("warning"),
+            "indexed_chunks": 0,
+            "warning": "Knowledge file queued for AI sync in the background.",
         }
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001
-        logger.exception("Knowledge save failed for client %s.", current_client["client_id"])
-        raise HTTPException(status_code=500, detail="Knowledge save failed before AI sync completed.") from exc
+        logger.exception("Knowledge queue enqueue failed for client %s.", current_client["client_id"])
+        raise HTTPException(status_code=500, detail="Knowledge save failed before background sync could start.") from exc
 
 
 @app.post("/api/client/scrape", dependencies=[Depends(rate_limit_request)])
 async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
+    if not KNOWLEDGE_CRAWLER_ENABLED:
+        raise HTTPException(status_code=410, detail="Knowledge crawler has been disabled. Use file upload or manual knowledge instead.")
     safe_url = _validate_admin_text(payload.url, field_name="Target website URL", max_length=1000)
     try:
         job = await create_knowledge_crawl_job(current_client["client_id"], safe_url or "")
@@ -2554,6 +2985,8 @@ async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depend
 @app.get("/api/client/knowledge/jobs", dependencies=[Depends(rate_limit_request)])
 async def get_knowledge_jobs(current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
+    if not KNOWLEDGE_CRAWLER_ENABLED:
+        return {"items": [], "disabled": True, "message": "Knowledge crawler has been disabled."}
     return await _get_or_set_json_cache(
         _cache_key_knowledge_jobs(current_client["client_id"]),
         READ_CACHE_SHORT_TTL_SECONDS,
