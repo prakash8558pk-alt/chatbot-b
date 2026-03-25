@@ -19,7 +19,7 @@ import cloudinary.uploader
 import httpx
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -34,6 +34,7 @@ from auth import (
     CheckPhonePayload,
     LoginPayload,
     RegisterPayload,
+    build_google_authorization_url,
     SuperAdminLoginPayload,
     SuperAdminTokenResponse,
     TokenResponse,
@@ -41,12 +42,15 @@ from auth import (
     check_phone_exists,
     create_live_chat_ws_ticket,
     create_widget_session_token,
+    decode_google_oauth_state,
     decode_access_token,
     decode_live_chat_ws_ticket,
     decode_widget_session_token,
+    exchange_google_code,
     get_current_client,
     get_current_super_admin,
     invalidate_client_auth_cache,
+    login_or_register_google_user,
     login_client,
     login_super_admin,
     register_client,
@@ -2056,6 +2060,59 @@ async def check_phone(payload: CheckPhonePayload) -> dict[str, bool]:
 @app.post("/api/auth/check-account", dependencies=[Depends(rate_limit_request)])
 async def check_account(payload: CheckAccountPayload) -> dict[str, Any]:
     return await check_account_exists(payload)
+
+
+@app.get("/api/auth/google/start", dependencies=[Depends(rate_limit_request)])
+async def google_auth_start(
+    request: Request,
+    mode: str = Query("login"),
+    redirect_uri: str | None = Query(None),
+) -> RedirectResponse:
+    callback_uri = str(request.url_for("google_auth_callback"))
+    authorization_url = build_google_authorization_url(
+        callback_uri=callback_uri,
+        frontend_redirect_uri=redirect_uri or "",
+        mode=mode,
+    )
+    return RedirectResponse(url=authorization_url, status_code=302)
+
+
+@app.get("/api/auth/google/callback", name="google_auth_callback")
+async def google_auth_callback(
+    request: Request,
+    state: str = Query(...),
+    code: str | None = Query(None),
+    error: str | None = Query(None),
+) -> RedirectResponse:
+    state_payload = decode_google_oauth_state(state)
+    frontend_redirect_uri = state_payload["frontend_redirect_uri"]
+
+    if error:
+        return RedirectResponse(
+            url=f"{frontend_redirect_uri}?auth_error={sanitize_text(error, max_length=120) or 'google_sign_in_failed'}",
+            status_code=302,
+        )
+
+    if not code:
+        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error=missing_google_code", status_code=302)
+
+    try:
+        callback_uri = str(request.url_for("google_auth_callback"))
+        google_profile = await exchange_google_code(code=code, callback_uri=callback_uri)
+        auth_result = await login_or_register_google_user(
+            email=str(google_profile.get("email") or ""),
+            name=google_profile.get("name"),
+        )
+        return RedirectResponse(
+            url=(
+                f"{frontend_redirect_uri}?auth_token={auth_result['access_token']}"
+                f"&client_id={auth_result['client_id']}"
+            ),
+            status_code=302,
+        )
+    except HTTPException as exc:
+        detail = sanitize_text(exc.detail if isinstance(exc.detail, str) else "google_sign_in_failed", max_length=160)
+        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error={detail or 'google_sign_in_failed'}", status_code=302)
 
 
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])

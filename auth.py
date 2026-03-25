@@ -3,7 +3,9 @@ import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
+from urllib.parse import urlencode, urlparse
 
+import httpx
 from fastapi import Depends, HTTPException, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
@@ -37,6 +39,10 @@ MPIN_REGEX = re.compile(r"^\d{6}$")
 FAILED_AUTH_MAX_ATTEMPTS = 5
 FAILED_AUTH_WINDOW_SECONDS = 15 * 60
 PASSWORD_MIN_LENGTH = 8
+GOOGLE_OAUTH_STATE_EXPIRE_MINUTES = 10
+GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
+GOOGLE_CLIENT_SECRET = (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
+GOOGLE_OAUTH_SCOPE = "openid email profile"
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
@@ -224,6 +230,70 @@ def create_live_chat_ws_ticket(client_id: str, actor_id: str, actor_label: str |
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
+def ensure_google_oauth_configured() -> None:
+    if not GOOGLE_CLIENT_ID or not GOOGLE_CLIENT_SECRET:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google sign-in is not configured yet.",
+        )
+
+
+def _validate_frontend_redirect_uri(redirect_uri: str | None) -> str:
+    candidate = (redirect_uri or "").strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Google redirect destination.")
+    return candidate
+
+
+def create_google_oauth_state(frontend_redirect_uri: str, mode: str | None = None) -> str:
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=GOOGLE_OAUTH_STATE_EXPIRE_MINUTES)
+    payload = {
+        "sub": "google_oauth_state",
+        "role": "google_oauth_state",
+        "frontend_redirect_uri": _validate_frontend_redirect_uri(frontend_redirect_uri),
+        "mode": (mode or "login").strip().lower(),
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def decode_google_oauth_state(token: str) -> dict[str, str]:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired Google sign-in state.",
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        if payload.get("role") != "google_oauth_state":
+            raise credentials_error
+        frontend_redirect_uri = _validate_frontend_redirect_uri(payload.get("frontend_redirect_uri"))
+        mode = (payload.get("mode") or "login").strip().lower()
+        return {
+            "frontend_redirect_uri": frontend_redirect_uri,
+            "mode": mode if mode in {"login", "register"} else "login",
+        }
+    except JWTError as exc:
+        raise credentials_error from exc
+
+
+def build_google_authorization_url(*, callback_uri: str, frontend_redirect_uri: str, mode: str | None = None) -> str:
+    ensure_google_oauth_configured()
+    state = create_google_oauth_state(frontend_redirect_uri, mode)
+    query = urlencode(
+        {
+            "client_id": GOOGLE_CLIENT_ID,
+            "redirect_uri": callback_uri,
+            "response_type": "code",
+            "scope": GOOGLE_OAUTH_SCOPE,
+            "access_type": "online",
+            "prompt": "select_account",
+            "state": state,
+        }
+    )
+    return f"https://accounts.google.com/o/oauth2/v2/auth?{query}"
+
+
 async def decode_access_token(token: str) -> dict[str, Any]:
     credentials_error = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -408,6 +478,78 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
         "access_token": token,
         "client_id": client["client_id"],
         "business_name": client["business_name"],
+    }
+
+
+async def login_or_register_google_user(email: str, name: str | None = None) -> dict[str, str]:
+    ensure_google_oauth_configured()
+    normalized_email = _validate_email(email)
+    client = await get_client_by_email(normalized_email)
+
+    if client is None:
+        display_name = (name or normalized_email.split("@", 1)[0] or "Trainingai User").strip()
+        client = await create_client(
+            phone_number=None,
+            business_name=display_name,
+            name=display_name,
+            m_pin_hash=_build_shadow_m_pin_hash(),
+            email=normalized_email,
+            password_hash=None,
+        )
+
+    await ensure_client_billing(client["client_id"])
+    await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
+    await set_json_cache(_email_cache_key(normalized_email), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
+    token = create_access_token(client["client_id"])
+    return {
+        "access_token": token,
+        "client_id": client["client_id"],
+        "business_name": client["business_name"],
+    }
+
+
+async def exchange_google_code(*, code: str, callback_uri: str) -> dict[str, Any]:
+    ensure_google_oauth_configured()
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        token_response = await client.post(
+            "https://oauth2.googleapis.com/token",
+            data={
+                "code": code,
+                "client_id": GOOGLE_CLIENT_ID,
+                "client_secret": GOOGLE_CLIENT_SECRET,
+                "redirect_uri": callback_uri,
+                "grant_type": "authorization_code",
+            },
+            headers={"Accept": "application/json"},
+        )
+        token_data = token_response.json()
+        if token_response.status_code >= 400:
+            detail = str(token_data.get("error_description") or token_data.get("error") or "Google token exchange failed.")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+        access_token = str(token_data.get("access_token") or "").strip()
+        if not access_token:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Google access token missing.")
+
+        user_response = await client.get(
+            "https://openidconnect.googleapis.com/v1/userinfo",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+        user_data = user_response.json()
+        if user_response.status_code >= 400:
+            detail = str(user_data.get("error_description") or user_data.get("error") or "Unable to fetch Google profile.")
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    email = str(user_data.get("email") or "").strip().lower()
+    if not email or not bool(user_data.get("email_verified")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Google account email is not verified.")
+
+    return {
+        "email": email,
+        "name": str(user_data.get("name") or user_data.get("given_name") or "").strip() or None,
     }
 
 
