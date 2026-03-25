@@ -434,10 +434,10 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
 
     using_phone = bool((payload.phone_number or "").strip())
     using_email = bool((payload.email or "").strip())
-    if using_phone == using_email:
+    if not using_phone and not using_email:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Choose either phone number or email address to create your account.",
+            detail="Add at least one email or mobile number to create your account.",
         )
 
     phone_number: str | None = None
@@ -452,12 +452,16 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
         m_pin_hash = _hash_m_pin(payload.m_pin or "")
     else:
+        m_pin_hash = _build_shadow_m_pin_hash()
+
+    if using_email:
         email = _validate_email(payload.email)
         existing_email_client = await get_client_by_email(email)
         if existing_email_client:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
         password_hash = _hash_password(payload.password or "")
-        m_pin_hash = _build_shadow_m_pin_hash()
+    elif using_phone:
+        password_hash = None
 
     client = await create_client(
         phone_number=phone_number,
@@ -554,9 +558,10 @@ async def exchange_google_code(*, code: str, callback_uri: str) -> dict[str, Any
 
 
 async def login_client(payload: LoginPayload) -> dict[str, str]:
-    using_email = bool((payload.email or "").strip() or (payload.password or "").strip())
+    email_candidate = (payload.email or "").strip()
+    phone_candidate = (payload.phone_number or "").strip()
 
-    if using_email:
+    if email_candidate:
         email = _validate_email(payload.email)
         failed_key = _client_failed_email_login_key(email)
         await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
@@ -565,14 +570,36 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
             await _record_failed_auth_attempt(failed_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
         phone_number = client.get("phone_number")
-    else:
+    elif phone_candidate:
         phone_number = _validate_phone_number(payload.phone_number or "")
         failed_key = _client_failed_login_key(phone_number)
         await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
         client = await get_client_by_phone_number(phone_number)
-        if not client or not _verify_m_pin(payload.m_pin or "", client.get("m_pin_hash")):
+        if not client:
             await _record_failed_auth_attempt(failed_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
+
+        password_candidate = (payload.password or "").strip()
+        m_pin_candidate = (payload.m_pin or "").strip()
+        is_valid = False
+
+        if password_candidate and client.get("password_hash"):
+            try:
+                is_valid = _verify_password(password_candidate, client.get("password_hash"))
+            except HTTPException:
+                is_valid = False
+
+        if not is_valid and password_candidate and MPIN_REGEX.fullmatch(password_candidate):
+            is_valid = _verify_m_pin(password_candidate, client.get("m_pin_hash"))
+
+        if not is_valid and m_pin_candidate:
+            is_valid = _verify_m_pin(m_pin_candidate, client.get("m_pin_hash"))
+
+        if not is_valid:
+            await _record_failed_auth_attempt(failed_key)
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or password.")
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email or phone number is required.")
 
     await _clear_failed_auth_attempts(failed_key)
     await ensure_client_billing(client["client_id"])
