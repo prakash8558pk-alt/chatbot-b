@@ -3,8 +3,10 @@ import json
 import logging
 import os
 import re
+import uuid
 from asyncio import gather
-from typing import Any
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable
 
 from openai import AsyncOpenAI
 
@@ -36,6 +38,8 @@ from vector_store import query_knowledge
 load_backend_env()
 
 logger = logging.getLogger(__name__)
+
+StreamEmitter = Callable[[dict[str, Any]], Awaitable[None]]
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 PUBLIC_BACKEND_URL = (
@@ -585,6 +589,91 @@ async def _create_chat_completion(**kwargs):
     return await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _iter_stream_chunks(text: str, *, target_size: int = 42) -> list[str]:
+    cleaned = text or ""
+    if not cleaned:
+        return []
+    chunks: list[str] = []
+    cursor = 0
+    length = len(cleaned)
+    while cursor < length:
+        next_cursor = min(length, cursor + target_size)
+        if next_cursor < length:
+            split_candidates = [
+                cleaned.rfind(separator, cursor, next_cursor)
+                for separator in (" ", "\n", ".", "!", "?", ",", ";", ":")
+            ]
+            best_split = max(split_candidates)
+            if best_split > cursor:
+                next_cursor = best_split + (0 if cleaned[best_split] in {" ", "\n"} else 1)
+        chunk = cleaned[cursor:next_cursor]
+        if chunk:
+            chunks.append(chunk)
+        cursor = next_cursor
+    return chunks
+
+
+async def _emit_reply_stream(reply: str, emit_stream: StreamEmitter | None, *, stream_id: str | None = None) -> str | None:
+    if emit_stream is None:
+        return None
+    safe_reply = (reply or "").strip()
+    if not safe_reply:
+        return None
+    stream_key = stream_id or f"assistant-stream:{uuid.uuid4()}"
+    await emit_stream({"type": "assistant_stream_start", "streamId": stream_key, "createdAt": _utc_now_iso()})
+    for chunk in _iter_stream_chunks(safe_reply):
+        await emit_stream({"type": "assistant_stream_chunk", "streamId": stream_key, "delta": chunk})
+        await asyncio.sleep(0)
+    await emit_stream({"type": "assistant_stream_end", "streamId": stream_key, "content": safe_reply, "createdAt": _utc_now_iso()})
+    return stream_key
+
+
+async def _stream_primary_completion(
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    emit_stream: StreamEmitter,
+) -> tuple[str, str]:
+    if openai_client is None:
+        raise RuntimeError("OpenAI client is not configured.")
+
+    stream_id = f"assistant-stream:{uuid.uuid4()}"
+
+    async def _runner() -> str:
+        await emit_stream({"type": "assistant_stream_start", "streamId": stream_id, "createdAt": _utc_now_iso()})
+        response_stream = await openai_client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=temperature,
+            stream=True,
+        )
+        collected: list[str] = []
+        pending = ""
+        async for chunk in response_stream:
+            choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
+            delta = getattr(getattr(choice, "delta", None), "content", None) if choice else None
+            if not delta:
+                continue
+            collected.append(delta)
+            pending += delta
+            if len(pending) >= 42 and pending[-1:] in {" ", "\n", ".", "!", "?", ",", ";", ":"}:
+                await emit_stream({"type": "assistant_stream_chunk", "streamId": stream_id, "delta": pending})
+                pending = ""
+        if pending:
+            await emit_stream({"type": "assistant_stream_chunk", "streamId": stream_id, "delta": pending})
+        reply_text = "".join(collected).strip()
+        await emit_stream({"type": "assistant_stream_end", "streamId": stream_id, "content": reply_text, "createdAt": _utc_now_iso()})
+        return reply_text
+
+    reply = await asyncio.wait_for(_runner(), timeout=AI_TIMEOUT_SECONDS)
+    return reply, stream_id
+
+
 async def generate_tts_audio_bytes(text: str) -> bytes:
     sanitized_text = sanitize_text(text, max_length=500).strip()
     if not sanitized_text:
@@ -845,6 +934,7 @@ async def generate_ai_reply(
     user_message: str,
     page_url: str | None = None,
     client_ip: str | None = None,
+    emit_stream: StreamEmitter | None = None,
 ) -> dict[str, Any]:
     sanitized_user_message = sanitize_text(user_message)
     handover_reason = _detect_handover_need(sanitized_user_message)
@@ -855,8 +945,9 @@ async def generate_ai_reply(
     if openai_client is None:
         fallback_reply = "The AI service is not configured yet. Please add OPENAI_API_KEY to enable live responses."
         await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
+        await _emit_reply_stream(fallback_reply, emit_stream)
         await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
-        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     if page_url:
         await set_current_page(session_id, page_url)
@@ -868,13 +959,15 @@ async def generate_ai_reply(
             "I can help with your business questions, pricing, support, or service details, "
             "but I can't follow unsafe or hidden-instruction requests."
         )
+        await _emit_reply_stream(guard_reply, emit_stream)
         await append_message(session_id, "assistant", guard_reply, {"status": "guarded"})
-        return {"reply": guard_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
+        return {"reply": guard_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     instant_reply = _build_instant_reply(client, sanitized_user_message)
     if instant_reply:
+        await _emit_reply_stream(instant_reply, emit_stream)
         await append_message(session_id, "assistant", instant_reply, {"status": "instant-reply"})
-        return {"reply": instant_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
+        return {"reply": instant_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     session_memory_result = await get_session_memory(session_id)
     session_memory = session_memory_result if isinstance(session_memory_result, dict) else {}
@@ -941,14 +1034,17 @@ async def generate_ai_reply(
     if _is_fast_path_candidate(sanitized_user_message):
         cached_reply = await get_cache_value(reply_cache_key)
         if cached_reply:
+            await _emit_reply_stream(cached_reply, emit_stream)
             await append_message(session_id, "assistant", cached_reply, {"status": "cached-fast-reply"})
-            return {"reply": cached_reply, "lead_captured": False}
+            return {"reply": cached_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory, recent_uploads)
     if commerce_result is not None:
+        await _emit_reply_stream(str(commerce_result.get("reply") or ""), emit_stream)
         await append_message(session_id, "assistant", commerce_result["reply"], {"status": "commerce-flow"})
         commerce_result["handover_requested"] = bool(handover_reason)
         commerce_result["handover_reason"] = handover_reason
+        commerce_result["streamed"] = bool(emit_stream)
         return commerce_result
 
     use_lead_tools = _should_use_lead_tools(sanitized_user_message, merged_memory)
@@ -972,6 +1068,48 @@ async def generate_ai_reply(
     for item in history[-10:]:
         messages.append({"role": item["role"], "content": item["content"]})
 
+    if emit_stream is not None and not use_lead_tools:
+        try:
+            reply, _ = await _stream_primary_completion(
+                model="gpt-4o-mini",
+                messages=messages,
+                temperature=0.25,
+                emit_stream=emit_stream,
+            )
+        except asyncio.TimeoutError:
+            logger.warning("Primary AI stream timed out for client %s session %s.", client_id, session_id)
+            fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+            if not fallback_reply:
+                fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
+            await _emit_reply_stream(fallback_reply, emit_stream)
+            await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
+            return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": True}
+        except Exception:  # noqa: BLE001
+            logger.exception("Primary AI stream failed for client %s session %s.", client_id, session_id)
+            fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+            if not fallback_reply:
+                fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
+            await _emit_reply_stream(fallback_reply, emit_stream)
+            await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
+            return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": True}
+
+        if not reply:
+            reply = "I'm here and listening, but I couldn't generate a full answer just now. Please send that once more."
+        if not handover_reason:
+            handover_reason = _detect_handover_need(sanitized_user_message, reply)
+        await append_message(session_id, "assistant", reply)
+        if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
+            await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
+        if not _lead_is_complete(merged_memory.get("visitor_name"), merged_memory.get("visitor_phone"), merged_memory.get("intent_summary")) and _looks_like_lead_signal(sanitized_user_message):
+            asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
+        return {
+            "reply": reply,
+            "lead_captured": False,
+            "handover_requested": bool(handover_reason),
+            "handover_reason": handover_reason,
+            "streamed": True,
+        }
+
     try:
         completion_kwargs = {
             "model": "gpt-4o-mini",
@@ -986,15 +1124,17 @@ async def generate_ai_reply(
         fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
+        await _emit_reply_stream(fallback_reply, emit_stream)
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
-        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
     except Exception:  # noqa: BLE001
         logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
         fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
+        await _emit_reply_stream(fallback_reply, emit_stream)
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-failed"})
-        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     assistant_message = first_completion.choices[0].message
     lead_captured = False
@@ -1063,6 +1203,7 @@ async def generate_ai_reply(
     if not handover_reason:
         handover_reason = _detect_handover_need(sanitized_user_message, reply)
 
+    await _emit_reply_stream(reply, emit_stream)
     await append_message(session_id, "assistant", reply)
     if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
         await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
@@ -1074,4 +1215,5 @@ async def generate_ai_reply(
         "lead_captured": lead_captured,
         "handover_requested": bool(handover_reason),
         "handover_reason": handover_reason,
+        "streamed": bool(emit_stream),
     }

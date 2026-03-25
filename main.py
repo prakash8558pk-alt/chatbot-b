@@ -49,6 +49,7 @@ from auth import (
 from chat_memory import (
     append_message,
     claim_human_owner,
+    count_active_sessions,
     delete_cache_value,
     delete_cache_values,
     get_active_session_summary,
@@ -69,6 +70,7 @@ from chat_memory import (
     set_human_mode,
     unregister_active_session,
     close_redis_connection,
+    redis as chat_memory_redis,
 )
 from database import (
     activate_paid_plan,
@@ -120,15 +122,22 @@ from database import (
 )
 from env_loader import load_backend_env
 from payment import router as payment_router
-from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event
+from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
 from scraper import scrape_website_to_knowledge
 from security import (
     cleanse_untrusted_text,
+    ensure_safe_filename,
     ensure_safe_text_input,
+    ensure_websocket_message_size,
+    rate_limit_session,
     rate_limit_request,
     rate_limit_websocket_connect,
     rate_limit_websocket_message,
+    release_websocket_slot,
+    reserve_websocket_slot,
     sanitize_text,
+    WEBSOCKET_ADMIN_CONNECTION_LIMIT,
+    WEBSOCKET_WIDGET_CONNECTION_LIMIT,
 )
 from vector_store import close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
@@ -208,6 +217,13 @@ def _validate_admin_text(value: str | None, *, field_name: str, max_length: int)
     if value is None:
         return None
     return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
+
+
+def _widget_allowed_suffixes() -> set[str]:
+    allowed: set[str] = set()
+    for suffixes in WIDGET_ALLOWED_FILENAME_EXTENSIONS.values():
+        allowed.update(suffixes)
+    return allowed
 
 
 def _resolve_allowed_origin(request: Request) -> str | None:
@@ -1135,13 +1151,12 @@ async def _load_client_analytics(client_id: str) -> dict[str, Any]:
 
 
 async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
-    total_leads, active_sessions_list, knowledge_sources, recent_leads = await asyncio.gather(
+    total_leads, active_sessions, knowledge_sources, recent_leads = await asyncio.gather(
         count_client_leads(client_id),
-        list_active_sessions(client_id),
+        count_active_sessions(client_id),
         count_knowledge_sources(client_id),
         list_client_leads(client_id),
     )
-    active_sessions = len(active_sessions_list)
     denominator = max(total_leads + (active_sessions * 3), 1)
     conversion_rate = min(100, round((total_leads / denominator) * 100)) if total_leads else 0
     return {
@@ -1398,10 +1413,6 @@ async def _ensure_live_chat_session_access(client_id: str, session_id: str) -> N
         raise HTTPException(status_code=400, detail="Session is required.")
 
     if VISITOR_CLIENTS.get(safe_session_id) == client_id:
-        return
-
-    sessions = await list_active_sessions(client_id)
-    if any((sanitize_text(item.get("session_id"), max_length=120) or "") == safe_session_id for item in sessions):
         return
 
     session_meta = await get_session_meta(safe_session_id)
@@ -1954,6 +1965,21 @@ async def create_live_chat_websocket_ticket(request: Request, current_client: di
     return {"ticket": create_live_chat_ws_ticket(current_client["client_id"], actor_id, actor_label)}
 
 
+@app.get("/healthz")
+async def healthz() -> dict[str, Any]:
+    redis_connected = chat_memory_redis is not None
+    startup_ready = STARTUP_READY.is_set()
+    return {
+        "status": "ok" if startup_ready else "warming",
+        "startup_ready": startup_ready,
+        "startup_error": STARTUP_ERROR,
+        "redis_configured": redis_connected,
+        "realtime_backend": get_realtime_mode(),
+        "scheduler_running": SCHEDULER.running,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @app.get("/api/client/live-chat/sessions", dependencies=[Depends(rate_limit_request)])
 async def get_live_chat_sessions(current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
@@ -2053,6 +2079,8 @@ async def get_widget_config(
         session_id,
         _extract_widget_session_token(request, session_token),
     )
+    if resolved_session_id:
+        await rate_limit_session(resolved_session_id, "widget-config")
     return {
         **payload,
         "session_id": resolved_session_id,
@@ -2063,6 +2091,7 @@ async def get_widget_config(
 @app.get("/api/public/widget/{client_id}/history", dependencies=[Depends(rate_limit_request)])
 async def get_widget_history(request: Request, client_id: str, session_id: str = Query(default=""), session_token: str = Query(default="")) -> dict:
     safe_session_id = _require_widget_session(client_id, session_id, _extract_widget_session_token(request, session_token))
+    await rate_limit_session(safe_session_id, "widget-history")
     client = await get_client_by_id(client_id)
     if not client:
         raise HTTPException(status_code=404, detail="Client not found.")
@@ -2085,6 +2114,8 @@ async def upload_widget_asset(
     if content_length and content_length.isdigit() and int(content_length) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
     safe_session_id = _require_widget_session(client_id, session_id, _extract_widget_session_token(request, session_token))
+    await rate_limit_session(safe_session_id, "widget-upload")
+    safe_filename = ensure_safe_filename(file.filename, field_name="Upload filename", allowed_extensions=_widget_allowed_suffixes())
     asset_url, asset_type = await _upload_secure_widget_asset(file, client_id)
     if safe_session_id:
         await create_widget_upload(
@@ -2092,18 +2123,18 @@ async def upload_widget_asset(
             session_id=safe_session_id,
             asset_url=asset_url,
             asset_type=asset_type,
-            original_name=sanitize_text(file.filename, max_length=120) or "attachment",
+            original_name=safe_filename,
         )
         await append_message(
             safe_session_id,
             "system",
-            f"Visitor uploaded a file: {sanitize_text(file.filename, max_length=120) or 'attachment'}",
+            f"Visitor uploaded a file: {safe_filename}",
             {"asset_url": asset_url, "asset_type": asset_type, "channel": "upload"},
         )
     return {
         "url": asset_url,
         "content_type": asset_type,
-        "filename": sanitize_text(file.filename, max_length=120) or "attachment",
+        "filename": safe_filename,
     }
 
 @app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
@@ -2297,9 +2328,13 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
     await websocket.accept()
     if not await rate_limit_websocket_connect(websocket, f"widget:{client_id}:{session_id}"):
         return
+    if not await reserve_websocket_slot("widget-session", safe_session_id, WEBSOCKET_WIDGET_CONNECTION_LIMIT):
+        await websocket.close(code=1013)
+        return
     current_client = await get_client_by_id(client_id)
     if not current_client:
         await websocket.close(code=1008)
+        await release_websocket_slot("widget-session", safe_session_id)
         return
     try:
         billing = await _ensure_client_access(current_client)
@@ -2312,6 +2347,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
             },
         )
         await websocket.close(code=1008)
+        await release_websocket_slot("widget-session", safe_session_id)
         return
     client_ip = websocket.client.host if websocket.client else "unknown"
     VISITOR_CONNECTIONS[safe_session_id] = websocket
@@ -2329,11 +2365,19 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
             raw_message = await websocket.receive_text()
             try:
                 try:
+                    ensure_websocket_message_size(raw_message)
+                except HTTPException:
+                    await _safe_send(websocket, {"type": "system", "content": "Message too large. Please keep it shorter."})
+                    continue
+                try:
                     payload = json.loads(raw_message)
                 except json.JSONDecodeError:
                     payload = {"type": "message", "message": raw_message}
 
                 message_type = payload.get("type", "message")
+                if message_type not in {"message", "ping", "page_view"}:
+                    await _safe_send(websocket, {"type": "system", "content": "Unsupported widget event."})
+                    continue
 
                 if message_type == "ping":
                     await websocket.send_json({"type": "pong"})
@@ -2462,41 +2506,55 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         continue
 
                 try:
+                    async def _emit_ai_stream(stream_payload: dict[str, Any]) -> None:
+                        await _notify_visitor(safe_session_id, stream_payload, client_id=client_id)
+                        await _broadcast_to_admins(
+                            client_id,
+                            {
+                                **stream_payload,
+                                "sessionId": safe_session_id,
+                            },
+                        )
+
                     result = await generate_ai_reply(
                         client_id=client_id,
                         session_id=safe_session_id,
                         user_message=user_message,
                         page_url=_sanitize_page_url(payload.get("pageUrl")),
                         client_ip=client_ip,
+                        emit_stream=_emit_ai_stream,
                     )
                 except Exception:  # noqa: BLE001
                     logger.exception("AI reply generation failed for client %s session %s.", client_id, safe_session_id)
                     result = {
                         "reply": "I'm having trouble responding right now. Please try again in a moment.",
                         "lead_captured": False,
+                        "streamed": False,
                     }
 
-                await _notify_visitor(
-                    safe_session_id,
-                    {
-                        "type": "assistant",
-                        "content": result["reply"],
-                        "leadCaptured": result["lead_captured"],
-                        "createdAt": datetime.now(timezone.utc).isoformat(),
-                    },
-                    client_id=client_id,
-                )
                 try:
-                    await _broadcast_to_admins(
-                        client_id,
-                        {
-                            "type": "assistant_message",
-                            "sessionId": safe_session_id,
-                            "content": result["reply"],
-                            "leadCaptured": result["lead_captured"],
-                            "createdAt": datetime.now(timezone.utc).isoformat(),
-                        },
-                    )
+                    if not result.get("streamed"):
+                        assistant_timestamp = datetime.now(timezone.utc).isoformat()
+                        await _notify_visitor(
+                            safe_session_id,
+                            {
+                                "type": "assistant",
+                                "content": result["reply"],
+                                "leadCaptured": result["lead_captured"],
+                                "createdAt": assistant_timestamp,
+                            },
+                            client_id=client_id,
+                        )
+                        await _broadcast_to_admins(
+                            client_id,
+                            {
+                                "type": "assistant_message",
+                                "sessionId": safe_session_id,
+                                "content": result["reply"],
+                                "leadCaptured": result["lead_captured"],
+                                "createdAt": assistant_timestamp,
+                            },
+                        )
                     if result.get("handover_requested"):
                         handover_message = result.get("handover_reason") or "Visitor may need a human agent."
                         await set_handover_request(safe_session_id, True, handover_message)
@@ -2531,6 +2589,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
     finally:
         VISITOR_CONNECTIONS.pop(safe_session_id, None)
         VISITOR_CLIENTS.pop(safe_session_id, None)
+        await release_websocket_slot("widget-session", safe_session_id)
         try:
             await unregister_active_session(client_id, safe_session_id)
             await delete_cache_values([_cache_key_client_dashboard(client_id)])
@@ -2553,6 +2612,9 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
     await websocket.accept(subprotocol="rf-admin-v1")
     if not await rate_limit_websocket_connect(websocket, f"admin:{client_id}"):
         return
+    if not await reserve_websocket_slot("admin-client", client_id, WEBSOCKET_ADMIN_CONNECTION_LIMIT):
+        await websocket.close(code=1013)
+        return
     ADMIN_CONNECTIONS[client_id].add(websocket)
     try:
         await _send_session_snapshot(client_id, immediate=True)
@@ -2564,6 +2626,11 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
         while True:
             raw_message = await websocket.receive_text()
             try:
+                try:
+                    ensure_websocket_message_size(raw_message)
+                except HTTPException:
+                    await _safe_send(websocket, {"type": "system", "content": "Message too large. Please keep it shorter."})
+                    continue
                 try:
                     rate_limited_ok = await rate_limit_websocket_message(websocket, f"admin:{client_id}")
                 except Exception:  # noqa: BLE001
@@ -2580,6 +2647,12 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
 
                 message_type = payload.get("type")
                 session_id = payload.get("sessionId")
+                if message_type == "ping":
+                    await websocket.send_json({"type": "pong", "createdAt": datetime.now(timezone.utc).isoformat()})
+                    continue
+                if message_type not in {"takeover", "release", "admin_message"}:
+                    await websocket.send_json({"type": "system", "content": "Unsupported admin event."})
+                    continue
 
                 if message_type == "takeover" and session_id:
                     system_message = "An agent has joined the chat."
@@ -2645,6 +2718,7 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
         logger.exception("Admin websocket disconnected unexpectedly for client %s.", client_id)
     finally:
         ADMIN_CONNECTIONS[client_id].discard(websocket)
+        await release_websocket_slot("admin-client", client_id)
         try:
             await _send_session_snapshot(client_id)
         except Exception:  # noqa: BLE001

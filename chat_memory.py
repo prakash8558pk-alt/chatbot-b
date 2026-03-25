@@ -94,6 +94,10 @@ def _normalize_value(value: Any) -> Any:
     return value
 
 
+def _truthy_flag(value: Any) -> bool:
+    return str(_normalize_value(value) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 async def _hset_many(key: str, values: dict[str, Any]) -> None:
     if redis is None:
         return
@@ -164,6 +168,7 @@ async def update_session_memory(
     if intent_summary:
         payload["intent_summary"] = intent_summary
     await _hset_many(_memory_key(session_id), payload)
+    await _hset_many(_meta_key(session_id), {key: value for key, value in payload.items() if key != "updated_at"})
     await redis.expire(_memory_key(session_id), SESSION_MEMORY_TTL_SECONDS)
     await _touch_session_ttl(session_id)
 
@@ -267,24 +272,16 @@ async def get_session_meta(session_id: str) -> dict[str, Any]:
 async def _build_session_summary(client_id: str, session_id: str) -> dict[str, Any]:
     metadata = await redis.hgetall(_meta_key(session_id)) if redis is not None else {}
     normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
-    memory = await get_session_memory(session_id)
-    if memory:
-        normalized.update(memory)
 
-    remembered_phone = str(normalized.get("visitor_phone") or "").strip() or None
-    remembered_ip = str(normalized.get("client_ip") or "").strip() or None
-    contact_memory = await get_contact_memory(client_id, remembered_phone)
-    ip_memory = await get_ip_memory(client_id, remembered_ip)
-
-    if not normalized.get("visitor_name"):
-        normalized["visitor_name"] = contact_memory.get("visitor_name") or ip_memory.get("visitor_name") or ""
-    if not normalized.get("visitor_phone"):
-        normalized["visitor_phone"] = contact_memory.get("phone_number") or ip_memory.get("visitor_phone") or ""
-    if not normalized.get("intent_summary"):
-        normalized["intent_summary"] = contact_memory.get("intent_summary") or ip_memory.get("intent_summary") or ""
+    if not normalized.get("visitor_name") or not normalized.get("visitor_phone") or not normalized.get("intent_summary"):
+        memory = await get_session_memory(session_id)
+        if memory:
+            for key in ("visitor_name", "visitor_phone", "intent_summary"):
+                if not normalized.get(key) and memory.get(key):
+                    normalized[key] = memory.get(key)
 
     normalized["session_id"] = session_id
-    normalized["human_mode"] = await get_human_mode(session_id)
+    normalized["human_mode"] = _truthy_flag(normalized.get("human_mode"))
     return normalized
 
 
@@ -302,6 +299,12 @@ async def register_active_session(
 ) -> None:
     if redis is None:
         return
+    hydrated_fields: dict[str, Any] = {}
+    if client_ip:
+        ip_memory = await get_ip_memory(client_id, client_ip)
+        for key in ("visitor_name", "visitor_phone", "intent_summary"):
+            if ip_memory.get(key):
+                hydrated_fields[key] = ip_memory.get(key)
     await redis.sadd(_sessions_key(client_id), session_id)
     await _hset_many(
         _meta_key(session_id),
@@ -311,6 +314,8 @@ async def register_active_session(
             "channel": channel,
             "client_ip": client_ip or "unknown",
             "last_seen": datetime.now(timezone.utc).isoformat(),
+            "human_mode": "0",
+            **hydrated_fields,
         },
     )
     await _touch_session_ttl(session_id)
@@ -336,11 +341,18 @@ async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
     return sessions
 
 
+async def count_active_sessions(client_id: str) -> int:
+    if redis is None:
+        return 0
+    session_ids = await redis.smembers(_sessions_key(client_id))
+    return len(session_ids or [])
+
+
 async def set_human_mode(session_id: str, enabled: bool) -> None:
     if redis is None:
         return
     await redis.set(_human_mode_key(session_id), "1" if enabled else "0")
-    payload = {"last_seen": datetime.now(timezone.utc).isoformat()}
+    payload = {"last_seen": datetime.now(timezone.utc).isoformat(), "human_mode": "1" if enabled else "0"}
     if enabled:
         payload["human_mode_last_active_at"] = datetime.now(timezone.utc).isoformat()
     await _hset_many(_meta_key(session_id), payload)
@@ -350,6 +362,9 @@ async def set_human_mode(session_id: str, enabled: bool) -> None:
 async def get_human_mode(session_id: str) -> bool:
     if redis is None:
         return False
+    metadata = await redis.hget(_meta_key(session_id), "human_mode")
+    if metadata is not None:
+        return _truthy_flag(metadata)
     value = await redis.get(_human_mode_key(session_id))
     value = _normalize_value(value)
     return str(value or "0") == "1"

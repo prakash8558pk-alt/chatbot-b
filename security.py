@@ -1,5 +1,6 @@
 import html
 import re
+from pathlib import Path
 
 from fastapi import HTTPException, Request, WebSocket, status
 
@@ -10,16 +11,23 @@ AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 240
 SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
 SUPER_ADMIN_ME_RATE_LIMIT = 120
+WIDGET_CONFIG_RATE_LIMIT = 120
+WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 180
 WEBSOCKET_CONNECT_RATE_LIMIT = 40
+WEBSOCKET_MAX_MESSAGE_CHARS = 8000
+WEBSOCKET_WIDGET_CONNECTION_LIMIT = 3
+WEBSOCKET_ADMIN_CONNECTION_LIMIT = 10
+WEBSOCKET_CONNECTION_TTL_SECONDS = 180
 WINDOW_SECONDS = 60
 TAG_BLOCKLIST = re.compile(r"(?is)<\s*(script|iframe|object|embed|style|link|meta)[^>]*>.*?<\s*/\s*\1\s*>")
 TAG_STRIPPER = re.compile(r"(?is)<[^>]+>")
 CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SQLI_BLOCKLIST = re.compile(r"(?is)\b(or\s+1\s*=\s*1|union\s+select)\b|--")
 EVENT_HANDLER_BLOCKLIST = re.compile(r"(?is)<\s*img[^>]*onerror\s*=|onload\s*=|onclick\s*=")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._()\-\s]{1,120}$")
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -60,6 +68,12 @@ async def rate_limit_request(request: Request) -> None:
     if path.startswith("/api/public/widget/") and path.endswith("/upload"):
         await _check_rate_limit(f"api-widget-upload:{client_host}", WIDGET_UPLOAD_RATE_LIMIT)
         return
+    if path.startswith("/api/public/widget/") and path.endswith("/history"):
+        await _check_rate_limit(f"api-widget-history:{client_host}", WIDGET_HISTORY_RATE_LIMIT)
+        return
+    if path.startswith("/api/public/widget/"):
+        await _check_rate_limit(f"api-widget-config:{client_host}", WIDGET_CONFIG_RATE_LIMIT)
+        return
 
     await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
 
@@ -97,6 +111,52 @@ async def rate_limit_websocket_connect(websocket: WebSocket, scope: str) -> bool
         except Exception:  # noqa: BLE001
             return False
         return False
+
+
+async def reserve_websocket_slot(scope: str, identifier: str, limit: int) -> bool:
+    if redis is None:
+        return True
+    key = f"ws-active:{scope}:{identifier}"
+    count = await redis.incr(key)
+    await redis.expire(key, WEBSOCKET_CONNECTION_TTL_SECONDS)
+    if int(count) > limit:
+        await redis.decr(key)
+        return False
+    return True
+
+
+async def release_websocket_slot(scope: str, identifier: str) -> None:
+    if redis is None:
+        return
+    key = f"ws-active:{scope}:{identifier}"
+    try:
+        next_count = await redis.decr(key)
+    except Exception:  # noqa: BLE001
+        return
+    if int(next_count) <= 0:
+        try:
+            await redis.delete(key)
+        except Exception:  # noqa: BLE001
+            return
+
+
+def ensure_websocket_message_size(raw_message: str, *, max_chars: int = WEBSOCKET_MAX_MESSAGE_CHARS) -> None:
+    if len(raw_message or "") > max_chars:
+        raise HTTPException(status_code=413, detail=f"Message too large. Maximum {max_chars} characters allowed.")
+
+
+def ensure_safe_filename(value: str | None, *, field_name: str = "Filename", allowed_extensions: set[str] | None = None) -> str:
+    candidate = (value or "").strip()
+    if not candidate:
+        raise HTTPException(status_code=400, detail=f"{field_name} is required.")
+    if len(candidate) > 120:
+        raise HTTPException(status_code=400, detail=f"{field_name} is too long.")
+    if not SAFE_FILENAME_RE.match(candidate):
+        raise HTTPException(status_code=400, detail=f"{field_name} contains invalid characters.")
+    suffix = Path(candidate).suffix.lower()
+    if allowed_extensions is not None and suffix not in allowed_extensions:
+        raise HTTPException(status_code=400, detail=f"{field_name} extension is not allowed.")
+    return candidate
 
 
 def sanitize_text(value: str | None, *, max_length: int = 4000) -> str:
