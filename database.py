@@ -63,6 +63,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "widget_welcome_msg"): "ALTER TABLE clients ADD COLUMN widget_welcome_msg TEXT",
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
+    ("clients", "updated_at"): "ALTER TABLE clients ADD COLUMN updated_at TEXT",
 }
 
 
@@ -82,6 +83,7 @@ def _safe_table_name(table_name: str) -> str:
         "users",
         "super_admins",
         "activity_logs",
+        "settings_audit_logs",
         "scheduled_tasks",
         "knowledge_base",
         "orders",
@@ -393,7 +395,8 @@ async def init_db() -> None:
             widget_color TEXT NOT NULL DEFAULT '#007bff',
             widget_welcome_msg TEXT,
             tone TEXT NOT NULL DEFAULT 'professional',
-            guardrails TEXT
+            guardrails TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
@@ -605,6 +608,19 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS settings_audit_logs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            action_type TEXT NOT NULL,
+            actor_label TEXT,
+            note TEXT,
+            timestamp TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS scheduled_tasks (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -693,9 +709,10 @@ async def create_client(
             widget_color,
             widget_welcome_msg,
             tone,
-            guardrails
+            guardrails,
+            updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?, CURRENT_TIMESTAMP)
         """,
         (
             normalized_phone_number,
@@ -984,7 +1001,7 @@ async def update_client_profile(
     await execute(
         """
         UPDATE clients
-        SET business_name = ?, phone_number = ?, telegram_chat_id = ?
+        SET business_name = ?, phone_number = ?, telegram_chat_id = ?, updated_at = CURRENT_TIMESTAMP
         WHERE client_id = ?
         """,
         (
@@ -1006,7 +1023,7 @@ async def update_persona_settings(
     await execute(
         """
         UPDATE clients
-        SET system_prompt = ?, tone = ?, guardrails = ?
+        SET system_prompt = ?, tone = ?, guardrails = ?, updated_at = CURRENT_TIMESTAMP
         WHERE client_id = ?
         """,
         (
@@ -1160,7 +1177,7 @@ async def update_integrations(
     google_sheets_webhook_url: str | None,
 ) -> dict[str, Any] | None:
     await execute(
-        "UPDATE clients SET crm_webhook_url = ?, google_sheets_webhook_url = ? WHERE client_id = ?",
+        "UPDATE clients SET crm_webhook_url = ?, google_sheets_webhook_url = ?, updated_at = CURRENT_TIMESTAMP WHERE client_id = ?",
         (
             (crm_webhook_url or "").strip() or None,
             (google_sheets_webhook_url or "").strip() or None,
@@ -1561,6 +1578,24 @@ async def create_activity_log(client_id: str, lead_id: str, action_type: str, no
         ),
     )
     return await fetch_one("SELECT * FROM activity_logs WHERE id = ?", (log_id,))
+
+
+async def create_settings_audit_log(client_id: str, action_type: str, actor_label: str | None, note: str | None) -> dict[str, Any] | None:
+    log_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO settings_audit_logs (id, client_id, action_type, actor_label, note)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            client_id,
+            sanitize_text(action_type, max_length=80) or "settings.updated",
+            _normalize_text(actor_label, max_length=120),
+            _normalize_text(note, max_length=2000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM settings_audit_logs WHERE id = ?", (log_id,))
 
 
 async def list_activity_logs(client_id: str, lead_id: str) -> list[dict[str, Any]]:

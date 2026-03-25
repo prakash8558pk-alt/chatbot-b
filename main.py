@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from urllib.request import urlopen
 
 import cloudinary
 import cloudinary.uploader
@@ -24,6 +25,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
 from ai_engine import generate_ai_reply, generate_tts_audio_bytes
@@ -73,7 +75,7 @@ from chat_memory import (
     close_redis_connection,
     redis as chat_memory_redis,
 )
-from crm_integration import send_crm_lead
+from crm_integration import close_crm_delivery_workers, get_crm_delivery_stats, send_crm_lead, start_crm_delivery_workers
 from database import (
     activate_paid_plan,
     block_client_access,
@@ -82,6 +84,7 @@ from database import (
     close_database_resources,
     complete_scheduled_task,
     create_activity_log,
+    create_settings_audit_log,
     create_knowledge_crawl_job,
     create_order,
     create_scheduled_task,
@@ -129,6 +132,7 @@ from scraper import scrape_website_to_knowledge
 from security import (
     cleanse_untrusted_text,
     ensure_safe_filename,
+    ensure_safe_outbound_webhook_url,
     ensure_safe_text_input,
     ensure_websocket_message_size,
     rate_limit_session,
@@ -219,6 +223,95 @@ def _validate_admin_text(value: str | None, *, field_name: str, max_length: int)
     if value is None:
         return None
     return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
+
+
+def _mask_secret(value: str | None, *, keep_last: int = 4, min_visible: int = 0) -> str:
+    raw = sanitize_text(value, max_length=255)
+    if not raw:
+        return ""
+    compact = "".join(character for character in raw if not character.isspace())
+    if len(compact) <= max(keep_last, min_visible):
+        return "*" * max(len(compact), 4)
+    return f"{'*' * max(len(compact) - keep_last, 4)}{compact[-keep_last:]}"
+
+
+def _mask_email(value: str | None) -> str:
+    raw = sanitize_text(value, max_length=255)
+    if not raw or "@" not in raw:
+        return ""
+    local, domain = raw.split("@", 1)
+    if not local:
+        return f"***@{domain}"
+    visible = local[:1]
+    return f"{visible}{'*' * max(len(local) - 1, 3)}@{domain}"
+
+
+def _mask_upi_id(value: str | None) -> str:
+    raw = sanitize_text(value, max_length=120)
+    if not raw:
+        return ""
+    handle, sep, provider = raw.partition("@")
+    if not sep:
+        return _mask_secret(raw, keep_last=2)
+    visible = handle[:1] if handle else ""
+    return f"{visible}{'*' * max(len(handle) - 1, 3)}@{provider}"
+
+
+def _build_masked_business_profile(profile: dict[str, Any] | None, client_id: str) -> dict[str, Any]:
+    base = dict(profile or {"client_id": client_id})
+    base["support_email_masked"] = _mask_email(base.get("support_email"))
+    base["bank_account_number_masked"] = _mask_secret(base.get("bank_account_number"), keep_last=4)
+    base["upi_id_masked"] = _mask_upi_id(base.get("upi_id"))
+    base["whatsapp_number_masked"] = _mask_secret(base.get("whatsapp_number"), keep_last=4)
+    base["has_qr_image"] = bool(base.get("qr_image_url"))
+    base["has_logo_image"] = bool(base.get("logo_image_url"))
+    return base
+
+
+def _audit_actor_label(current_client: dict[str, Any]) -> str:
+    return (
+        sanitize_text(current_client.get("name"), max_length=120)
+        or sanitize_text(current_client.get("business_name"), max_length=120)
+        or sanitize_text(current_client.get("client_id"), max_length=120)
+        or "client"
+    )
+
+
+async def _create_settings_audit_entry(current_client: dict[str, Any], action_type: str, note: str) -> None:
+    try:
+        await create_settings_audit_log(
+            current_client["client_id"],
+            action_type,
+            _audit_actor_label(current_client),
+            sanitize_text(note, max_length=2000),
+        )
+    except Exception:
+        logger.exception("Unable to create settings audit log for %s", current_client.get("client_id"))
+
+
+def _normalize_revision(value: str | None) -> str:
+    return sanitize_text(value, max_length=120) or "legacy"
+
+
+def _client_settings_revision(client: dict[str, Any] | None) -> str:
+    if not client:
+        return "legacy"
+    return _normalize_revision(client.get("updated_at"))
+
+
+def _widget_settings_revision(widget_preferences: dict[str, Any] | None, client: dict[str, Any] | None) -> str:
+    if widget_preferences and widget_preferences.get("updated_at"):
+        return _normalize_revision(widget_preferences.get("updated_at"))
+    return _client_settings_revision(client)
+
+
+def _ensure_revision_match(expected_revision: str | None, current_revision: str, *, section_name: str) -> None:
+    safe_expected = _normalize_revision(expected_revision)
+    if safe_expected != current_revision:
+        raise HTTPException(
+            status_code=409,
+            detail=f"{section_name} was updated in another tab or by another admin. Refresh once and save again.",
+        )
 
 
 def _widget_allowed_suffixes() -> set[str]:
@@ -543,15 +636,13 @@ def _build_business_profile_memory(current_client: dict[str, Any], profile: dict
     lines = [f"Business name: {sanitize_text(current_client.get('business_name'), max_length=200) or 'Business'}"]
     for label, value in (
         ("Owner/admin name", profile.get("admin_name")),
-        ("WhatsApp number", profile.get("whatsapp_number")),
+        ("WhatsApp number", _mask_secret(profile.get("whatsapp_number"), keep_last=4)),
         ("Office address", profile.get("office_address")),
-        ("Support email", profile.get("support_email")),
-        ("Bank account number", profile.get("bank_account_number")),
+        ("Support email", _mask_email(profile.get("support_email"))),
+        ("Bank account number", _mask_secret(profile.get("bank_account_number"), keep_last=4)),
         ("IFSC code", profile.get("ifsc_code")),
         ("Bank name", profile.get("bank_name")),
-        ("UPI ID", profile.get("upi_id")),
-        ("Payment QR link", profile.get("qr_image_url")),
-        ("Business logo link", profile.get("logo_image_url")),
+        ("UPI ID", _mask_upi_id(profile.get("upi_id"))),
     ):
         safe_value = sanitize_text(value, max_length=1000)
         if safe_value:
@@ -649,6 +740,7 @@ def _build_quote_pdf(profile: dict[str, Any], lead: dict[str, Any]) -> bytes:
     y -= 24
 
     pdf.setFont("Helvetica", 11)
+    qr_image_url = sanitize_text(profile.get("qr_image_url"), max_length=1000) or ""
     details = [
         ("Lead Name", lead.get("user_name") or "Unknown"),
         ("Phone", lead.get("user_phone") or "Unknown"),
@@ -656,15 +748,41 @@ def _build_quote_pdf(profile: dict[str, Any], lead: dict[str, Any]) -> bytes:
         ("UPI ID", profile.get("upi_id") or "Not configured"),
         ("Bank Account", profile.get("bank_account_number") or "Not configured"),
         ("IFSC", profile.get("ifsc_code") or "Not configured"),
-        ("QR Code", profile.get("qr_image_url") or "Not configured"),
     ]
     for label, value in details:
         pdf.drawString(40, y, f"{label}: {sanitize_text(str(value), max_length=400)}")
         y -= 18
 
+    if qr_image_url:
+        qr_image = _load_pdf_image(qr_image_url)
+        if qr_image is not None:
+            if y < 170:
+                pdf.showPage()
+                y = height - 60
+            pdf.setFont("Helvetica-Bold", 11)
+            pdf.drawString(40, y, "QR Code")
+            y -= 12
+            pdf.drawImage(qr_image, 40, y - 120, width=120, height=120, preserveAspectRatio=True, mask="auto")
+            y -= 132
+        else:
+            pdf.drawString(40, y, "QR Code: Available in business profile")
+            y -= 18
+
     pdf.showPage()
     pdf.save()
     return buffer.getvalue()
+
+
+def _load_pdf_image(image_url: str) -> ImageReader | None:
+    safe_url = sanitize_text(image_url, max_length=1000) or ""
+    if not safe_url:
+        return None
+    try:
+        with urlopen(safe_url, timeout=10) as response:  # noqa: S310
+            return ImageReader(BytesIO(response.read()))
+    except Exception:
+        logger.exception("Unable to load PDF image from %s", safe_url)
+        return None
 
 
 def _build_order_pdf(profile: dict[str, Any], order: dict[str, Any]) -> bytes:
@@ -695,6 +813,7 @@ def _build_order_pdf(profile: dict[str, Any], order: dict[str, Any]) -> bytes:
     pdf.drawString(40, y, "Order Confirmation")
     y -= 22
     pdf.setFont("Helvetica", 11)
+    qr_image_url = sanitize_text(profile.get("qr_image_url"), max_length=1000) or ""
     for label, value in (
         ("Order ID", order.get("id")),
         ("Customer Name", details.get("customer_name") or "Unknown"),
@@ -705,10 +824,24 @@ def _build_order_pdf(profile: dict[str, Any], order: dict[str, Any]) -> bytes:
         ("Amount", order.get("total_amount") or "Pending quote"),
         ("Payment Status", order.get("payment_status") or "Pending"),
         ("UPI ID", profile.get("upi_id") or "Not configured"),
-        ("QR Code", profile.get("qr_image_url") or "Not configured"),
     ):
         pdf.drawString(40, y, f"{label}: {sanitize_text(str(value), max_length=400)}")
         y -= 18
+
+    if qr_image_url:
+        qr_image = _load_pdf_image(qr_image_url)
+        if qr_image is not None:
+            if y < 170:
+                pdf.showPage()
+                y = height - 60
+            pdf.setFont("Helvetica-Bold", 11)
+            pdf.drawString(40, y, "QR Code")
+            y -= 12
+            pdf.drawImage(qr_image, 40, y - 120, width=120, height=120, preserveAspectRatio=True, mask="auto")
+            y -= 132
+        else:
+            pdf.drawString(40, y, "QR Code: Available in business profile")
+            y -= 18
     pdf.showPage()
     pdf.save()
     return buffer.getvalue()
@@ -728,6 +861,7 @@ async def lifespan(_: FastAPI):
         global STARTUP_ERROR
         try:
             await init_db()
+            await start_crm_delivery_workers()
             if not SCHEDULER.running:
                 SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
                 SCHEDULER.start()
@@ -746,6 +880,7 @@ async def lifespan(_: FastAPI):
     yield
     if SCHEDULER.running:
         SCHEDULER.shutdown(wait=False)
+    await close_crm_delivery_workers()
     await close_redis_connection()
     await close_database_resources()
     await close_vector_resources()
@@ -827,6 +962,7 @@ class SettingsPayload(BaseModel):
     business_name: str
     phone: str | None = None
     telegram_chat_id: str | None = None
+    revision: str | None = None
 
 
 class PersonaPayload(BaseModel):
@@ -838,6 +974,7 @@ class PersonaPayload(BaseModel):
 class IntegrationPayload(BaseModel):
     crm_webhook_url: str | None = None
     google_sheets_webhook_url: str | None = None
+    revision: str | None = None
 
 
 class WidgetSettingsPayload(BaseModel):
@@ -847,6 +984,7 @@ class WidgetSettingsPayload(BaseModel):
     widget_teaser_title: str | None = None
     widget_teaser_text: str | None = None
     widget_welcome_mode: str = "smart"
+    revision: str | None = None
 
 
 class ScrapePayload(BaseModel):
@@ -1244,6 +1382,8 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
     billing = await get_client_billing_snapshot(client["client_id"])
     widget_preferences = await get_widget_preferences(client["client_id"]) or {}
     whatsapp_account = await get_whatsapp_account(client["client_id"])
+    client_revision = _client_settings_revision(client)
+    widget_revision = _widget_settings_revision(widget_preferences, client)
     leads_limit = int(billing.get("leads_limit") or 0)
     leads_used = await count_client_leads(client["client_id"]) if leads_limit > 0 else 0
     effective_billing = {
@@ -1265,6 +1405,9 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "email": sanitize_text(client.get("email"), max_length=255) or None,
         "phone": phone_number,
         "phone_number": phone_number,
+        "settings_revision": client_revision,
+        "integrations_revision": client_revision,
+        "widget_revision": widget_revision,
         "telegram_chat_id": sanitize_text(client.get("telegram_chat_id"), max_length=100) or None,
         "system_prompt": sanitize_text(client.get("system_prompt"), max_length=4000),
         "subscription_status": client.get("subscription_status"),
@@ -1673,8 +1816,26 @@ async def get_billing_status(current_client: dict = Depends(get_current_client))
     return {"item": billing}
 
 
+@app.get("/api/client/settings/health", dependencies=[Depends(rate_limit_request)])
+async def get_settings_health(current_client: dict = Depends(get_current_client)) -> dict:
+    whatsapp_account = await get_whatsapp_account(current_client["client_id"])
+    return {
+        "item": {
+            "startup_ready": STARTUP_READY.is_set(),
+            "startup_error": sanitize_text(STARTUP_ERROR, max_length=300) or None,
+            "redis_configured": chat_memory_redis is not None,
+            "realtime_backend": get_realtime_mode(),
+            "scheduler_running": SCHEDULER.running,
+            "crm_delivery": get_crm_delivery_stats(),
+            "whatsapp_connected": bool(whatsapp_account and (sanitize_text(whatsapp_account.get("connection_status"), max_length=40) or "").lower() == "connected"),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
+        }
+    }
+
+
 @app.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
 async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    _ensure_revision_match(payload.revision, _client_settings_revision(current_client), section_name="Profile settings")
     updated_client = await update_client_profile(
         client_id=current_client["client_id"],
         business_name=_validate_admin_text(payload.business_name, field_name="Business name", max_length=200) or current_client["business_name"],
@@ -1684,6 +1845,12 @@ async def save_settings(payload: SettingsPayload, current_client: dict = Depends
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
+    changed_fields = ["business_name"]
+    if payload.phone is not None:
+        changed_fields.append("phone")
+    if payload.telegram_chat_id is not None:
+        changed_fields.append("telegram_chat_id")
+    await _create_settings_audit_entry(current_client, "settings.profile.updated", f"Updated fields: {', '.join(changed_fields)}")
     return await _serialize_client(updated_client)
 
 
@@ -1709,19 +1876,33 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
 async def save_integrations(payload: IntegrationPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    _ensure_revision_match(payload.revision, _client_settings_revision(current_client), section_name="Integration settings")
     updated_client = await update_integrations(
         current_client["client_id"],
-        _validate_admin_text(payload.crm_webhook_url, field_name="CRM webhook URL", max_length=1000),
-        _validate_admin_text(payload.google_sheets_webhook_url, field_name="Google Sheets webhook URL", max_length=1000),
+        ensure_safe_outbound_webhook_url(payload.crm_webhook_url, field_name="CRM webhook URL"),
+        ensure_safe_outbound_webhook_url(payload.google_sheets_webhook_url, field_name="Google Sheets webhook URL"),
     )
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
+    domains: list[str] = []
+    crm_domain = _normalize_domain(payload.crm_webhook_url or "")
+    sheets_domain = _normalize_domain(payload.google_sheets_webhook_url or "")
+    if crm_domain:
+        domains.append(f"crm={crm_domain}")
+    if sheets_domain:
+        domains.append(f"sheets={sheets_domain}")
+    note = "Updated integration destinations."
+    if domains:
+        note = f"Updated integration destinations: {', '.join(domains)}"
+    await _create_settings_audit_entry(current_client, "settings.integrations.updated", note)
     return await _serialize_client(updated_client)
 
 
 @app.put("/api/client/widget-settings", dependencies=[Depends(rate_limit_request)])
 async def save_widget_config(payload: WidgetSettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    widget_preferences = await get_widget_preferences(current_client["client_id"]) or {}
+    _ensure_revision_match(payload.revision, _widget_settings_revision(widget_preferences, current_client), section_name="Widget settings")
     updated_client = await update_widget_settings(
         client_id=current_client["client_id"],
         widget_color=payload.widget_color,
@@ -1734,6 +1915,11 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
     if not updated_client:
         raise HTTPException(status_code=404, detail="Client not found.")
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
+    await _create_settings_audit_entry(
+        current_client,
+        "settings.widget.updated",
+        "Updated widget fields: color, welcome_msg, teaser_mode, teaser_title, teaser_text, welcome_mode",
+    )
     return await _serialize_client(updated_client)
 
 
@@ -1820,7 +2006,7 @@ async def send_client_whatsapp_lead_alert(payload: WhatsAppLeadAlertPayload, cur
 @app.get("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
 async def read_business_profile(current_client: dict = Depends(get_current_client)) -> dict:
     profile = await get_business_profile(current_client["client_id"])
-    return {"item": profile or {"client_id": current_client["client_id"]}}
+    return {"item": _build_masked_business_profile(profile, current_client["client_id"])}
 
 
 @app.put("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
@@ -1840,22 +2026,47 @@ async def save_business_profile(
     existing_profile = await get_business_profile(current_client["client_id"]) or {}
     qr_image_url = existing_profile.get("qr_image_url")
     logo_image_url = existing_profile.get("logo_image_url")
+    updated_fields: list[str] = []
 
     if qr_code_image is not None:
         qr_image_url = await _upload_secure_image(qr_code_image, current_client["client_id"], "payment")
+        updated_fields.append("qr_code_image")
     if business_logo is not None:
         logo_image_url = await _upload_secure_image(business_logo, current_client["client_id"], "branding")
+        updated_fields.append("business_logo")
+
+    sanitized_admin_name = _validate_admin_text(admin_name, field_name="Admin name", max_length=120)
+    sanitized_whatsapp_number = _validate_admin_text(whatsapp_number, field_name="WhatsApp number", max_length=40)
+    sanitized_office_address = _validate_admin_text(office_address, field_name="Office address", max_length=500)
+    sanitized_support_email = _validate_admin_text(support_email, field_name="Support email", max_length=255)
+    sanitized_bank_account_number = _validate_admin_text(bank_account_number, field_name="Bank account number", max_length=80)
+    sanitized_ifsc_code = _validate_admin_text(ifsc_code, field_name="IFSC code", max_length=30)
+    sanitized_bank_name = _validate_admin_text(bank_name, field_name="Bank name", max_length=120)
+    sanitized_upi_id = _validate_admin_text(upi_id, field_name="UPI ID", max_length=120)
+
+    for field_name, value in (
+        ("admin_name", sanitized_admin_name),
+        ("whatsapp_number", sanitized_whatsapp_number),
+        ("office_address", sanitized_office_address),
+        ("support_email", sanitized_support_email),
+        ("bank_account_number", sanitized_bank_account_number),
+        ("ifsc_code", sanitized_ifsc_code),
+        ("bank_name", sanitized_bank_name),
+        ("upi_id", sanitized_upi_id),
+    ):
+        if value is not None:
+            updated_fields.append(field_name)
 
     profile = await upsert_business_profile(
         current_client["client_id"],
-        admin_name=_validate_admin_text(admin_name, field_name="Admin name", max_length=120),
-        whatsapp_number=_validate_admin_text(whatsapp_number, field_name="WhatsApp number", max_length=40),
-        office_address=_validate_admin_text(office_address, field_name="Office address", max_length=500),
-        support_email=_validate_admin_text(support_email, field_name="Support email", max_length=255),
-        bank_account_number=_validate_admin_text(bank_account_number, field_name="Bank account number", max_length=80),
-        ifsc_code=_validate_admin_text(ifsc_code, field_name="IFSC code", max_length=30),
-        bank_name=_validate_admin_text(bank_name, field_name="Bank name", max_length=120),
-        upi_id=_validate_admin_text(upi_id, field_name="UPI ID", max_length=120),
+        admin_name=sanitized_admin_name,
+        whatsapp_number=sanitized_whatsapp_number,
+        office_address=sanitized_office_address,
+        support_email=sanitized_support_email,
+        bank_account_number=sanitized_bank_account_number,
+        ifsc_code=sanitized_ifsc_code,
+        bank_name=sanitized_bank_name,
+        upi_id=sanitized_upi_id,
         qr_image_url=qr_image_url,
         logo_image_url=logo_image_url,
     )
@@ -1864,7 +2075,16 @@ async def save_business_profile(
 
     sync_result = await _refresh_business_profile_knowledge(current_client, profile)
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    return {"item": profile, "synced_chunks": sync_result.get("indexed_chunks", 0), "warning": sync_result.get("warning")}
+    await _create_settings_audit_entry(
+        current_client,
+        "settings.business_profile.updated",
+        f"Updated business profile fields: {', '.join(dict.fromkeys(updated_fields)) or 'no fields'}",
+    )
+    return {
+        "item": _build_masked_business_profile(profile, current_client["client_id"]),
+        "synced_chunks": sync_result.get("indexed_chunks", 0),
+        "warning": sync_result.get("warning"),
+    }
 
 
 @app.get("/api/client/leads", dependencies=[Depends(rate_limit_request)])

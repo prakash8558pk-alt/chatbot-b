@@ -1,5 +1,8 @@
 import html
+import ipaddress
+import os
 import re
+from urllib.parse import urlparse
 from pathlib import Path
 
 from fastapi import HTTPException, Request, WebSocket, status
@@ -11,6 +14,13 @@ AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 240
 SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
 SUPER_ADMIN_ME_RATE_LIMIT = 120
+CLIENT_SETTINGS_WRITE_RATE_LIMIT = 20
+CLIENT_INTEGRATIONS_RATE_LIMIT = 10
+CLIENT_WIDGET_SETTINGS_RATE_LIMIT = 20
+CLIENT_BUSINESS_PROFILE_RATE_LIMIT = 10
+CLIENT_WHATSAPP_STATUS_RATE_LIMIT = 20
+CLIENT_WHATSAPP_INIT_RATE_LIMIT = 6
+CLIENT_WHATSAPP_ALERT_RATE_LIMIT = 12
 WIDGET_CONFIG_RATE_LIMIT = 120
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
@@ -28,6 +38,19 @@ CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 SQLI_BLOCKLIST = re.compile(r"(?is)\b(or\s+1\s*=\s*1|union\s+select)\b|--")
 EVENT_HANDLER_BLOCKLIST = re.compile(r"(?is)<\s*img[^>]*onerror\s*=|onload\s*=|onclick\s*=")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._()\-\s]{1,120}$")
+ALLOW_INSECURE_WEBHOOK_URLS = os.getenv("ALLOW_INSECURE_WEBHOOK_URLS", "false").strip().lower() in {"1", "true", "yes", "on"}
+BLOCKED_OUTBOUND_HOSTS = {
+    "localhost",
+    "127.0.0.1",
+    "0.0.0.0",
+    "::1",
+    "metadata.google.internal",
+    "metadata",
+    "169.254.169.254",
+    "100.100.100.200",
+    "host.docker.internal",
+}
+BLOCKED_OUTBOUND_SUFFIXES = (".localhost", ".local", ".internal")
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -73,6 +96,28 @@ async def rate_limit_request(request: Request) -> None:
         return
     if path.startswith("/api/public/widget/"):
         await _check_rate_limit(f"api-widget-config:{client_host}", WIDGET_CONFIG_RATE_LIMIT)
+        return
+
+    if path == "/api/client/settings":
+        await _check_rate_limit(f"api-client-settings:{method}:{client_host}", CLIENT_SETTINGS_WRITE_RATE_LIMIT)
+        return
+    if path == "/api/client/integrations":
+        await _check_rate_limit(f"api-client-integrations:{method}:{client_host}", CLIENT_INTEGRATIONS_RATE_LIMIT)
+        return
+    if path == "/api/client/widget-settings":
+        await _check_rate_limit(f"api-client-widget-settings:{method}:{client_host}", CLIENT_WIDGET_SETTINGS_RATE_LIMIT)
+        return
+    if path == "/api/client/business-profile":
+        await _check_rate_limit(f"api-client-business-profile:{method}:{client_host}", CLIENT_BUSINESS_PROFILE_RATE_LIMIT)
+        return
+    if path in {"/api/client/whatsapp/status", "/api/client/whatsapp/qr"}:
+        await _check_rate_limit(f"api-client-whatsapp-status:{client_host}", CLIENT_WHATSAPP_STATUS_RATE_LIMIT)
+        return
+    if path == "/api/client/whatsapp/init":
+        await _check_rate_limit(f"api-client-whatsapp-init:{client_host}", CLIENT_WHATSAPP_INIT_RATE_LIMIT)
+        return
+    if path == "/api/client/whatsapp/lead-alert":
+        await _check_rate_limit(f"api-client-whatsapp-alert:{client_host}", CLIENT_WHATSAPP_ALERT_RATE_LIMIT)
         return
 
     await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
@@ -156,6 +201,46 @@ def ensure_safe_filename(value: str | None, *, field_name: str = "Filename", all
     suffix = Path(candidate).suffix.lower()
     if allowed_extensions is not None and suffix not in allowed_extensions:
         raise HTTPException(status_code=400, detail=f"{field_name} extension is not allowed.")
+    return candidate
+
+
+def ensure_safe_outbound_webhook_url(value: str | None, *, field_name: str = "Webhook URL") -> str | None:
+    candidate = (value or "").strip()
+    if not candidate:
+        return None
+    if len(candidate) > 1000:
+        raise HTTPException(status_code=400, detail=f"{field_name} is too long.")
+
+    try:
+        parsed = urlparse(candidate)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{field_name} is invalid.") from exc
+
+    scheme = (parsed.scheme or "").lower().strip()
+    hostname = (parsed.hostname or "").lower().strip()
+    if not scheme or not hostname or not parsed.netloc:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a full URL.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail=f"{field_name} must not include embedded credentials.")
+    if scheme not in {"https", "http"}:
+        raise HTTPException(status_code=400, detail=f"{field_name} must use HTTPS.")
+    if scheme == "http" and not ALLOW_INSECURE_WEBHOOK_URLS:
+        raise HTTPException(status_code=400, detail=f"{field_name} must use HTTPS.")
+
+    if hostname in BLOCKED_OUTBOUND_HOSTS or hostname.endswith(BLOCKED_OUTBOUND_SUFFIXES):
+        raise HTTPException(status_code=400, detail=f"{field_name} cannot point to internal or local network hosts.")
+
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip = None
+
+    if ip is not None and (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified):
+        raise HTTPException(status_code=400, detail=f"{field_name} cannot point to private or reserved IP addresses.")
+
+    if parsed.fragment:
+        raise HTTPException(status_code=400, detail=f"{field_name} must not contain URL fragments.")
+
     return candidate
 
 

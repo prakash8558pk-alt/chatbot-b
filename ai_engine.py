@@ -27,7 +27,7 @@ from chat_memory import (
     update_ip_memory,
     update_session_memory,
 )
-from crm_integration import send_crm_lead
+from crm_integration import enqueue_crm_lead
 from database import cancel_order, create_order, get_business_profile, get_client_by_id, get_lead_by_session, get_order_by_id, list_orders_by_phone, save_lead
 from database import list_recent_widget_uploads
 from env_loader import load_backend_env
@@ -567,7 +567,7 @@ async def _capture_lead_if_available(
         ),
         chat_id=client.get("telegram_chat_id"),
     )
-    await send_crm_lead(
+    enqueue_crm_lead(
         client=client,
         lead={
             "id": saved_lead.get("id"),
