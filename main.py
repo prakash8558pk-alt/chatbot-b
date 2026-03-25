@@ -126,6 +126,7 @@ from database import (
     update_widget_settings,
 )
 from env_loader import load_backend_env
+from knowledge_ingest import extract_knowledge_file
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
 from scraper import scrape_website_to_knowledge
@@ -2473,17 +2474,27 @@ async def upload_knowledge(
     await _ensure_client_access(current_client)
     asset_url = _validate_admin_text(source_url, field_name="Source URL", max_length=1000) or ""
     extracted_text = _validate_admin_text(text, field_name="Knowledge text", max_length=20000) or ""
+    source_type = "url" if asset_url else "text"
+    source_label = asset_url or "manual-entry"
+    uploaded_filename: str | None = None
 
     if file is not None:
-        asset_url = await _upload_secure_image(file, current_client["client_id"], "knowledge")
-        if not extracted_text:
-            extracted_text = (
-                f"Knowledge asset uploaded for {current_client['business_name']}. "
-                f"Asset URL: {asset_url}"
-            )
+        file_bytes = await file.read()
+        try:
+            extracted_file = extract_knowledge_file(file_bytes, file.filename, file.content_type)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        uploaded_filename = extracted_file["filename"]
+        source_type = extracted_file["source_type"]
+        source_label = extracted_file["source_label"]
+        extracted_text = (
+            f"{extracted_file['source_label']}\n\n"
+            f"{extracted_file['text']}\n\n"
+            f"{extracted_text}"
+        ).strip()
 
     if not extracted_text and asset_url:
-        extracted_text = f"Knowledge reference URL: {asset_url}"
+        extracted_text = f"Knowledge reference from {asset_url}"
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
 
@@ -2491,18 +2502,18 @@ async def upload_knowledge(
         result = await embed_knowledge(
             client_id=current_client["client_id"],
             text=extracted_text,
-            source=asset_url or "manual-entry",
-            source_type="file" if file is not None else "url" if asset_url else "text",
+            source=source_label,
+            source_type=source_type,
         )
         if result.get("indexed_chunks", 0):
-            source_type = "file" if file is not None else "url" if asset_url else "text"
-            # FIXED: Added check for file to prevent 'NoneType' error
-            safe_filename = file.filename if file is not None else "manual-entry"
-            await record_knowledge_source(current_client["client_id"], source_type, asset_url or safe_filename)
+            await record_knowledge_source(current_client["client_id"], source_type, source_label)
             await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
         return {
             "status": "indexed",
-            "asset_url": asset_url or None,
+            "asset_url": None,
+            "source_label": source_label,
+            "uploaded_filename": uploaded_filename,
+            "source_type": source_type,
             "indexed_chunks": result.get("indexed_chunks", 0),
             "warning": result.get("warning"),
         }
