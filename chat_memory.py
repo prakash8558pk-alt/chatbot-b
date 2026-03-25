@@ -264,6 +264,36 @@ async def get_session_meta(session_id: str) -> dict[str, Any]:
     return {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
 
 
+async def _build_session_summary(client_id: str, session_id: str) -> dict[str, Any]:
+    metadata = await redis.hgetall(_meta_key(session_id)) if redis is not None else {}
+    normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+    memory = await get_session_memory(session_id)
+    if memory:
+        normalized.update(memory)
+
+    remembered_phone = str(normalized.get("visitor_phone") or "").strip() or None
+    remembered_ip = str(normalized.get("client_ip") or "").strip() or None
+    contact_memory = await get_contact_memory(client_id, remembered_phone)
+    ip_memory = await get_ip_memory(client_id, remembered_ip)
+
+    if not normalized.get("visitor_name"):
+        normalized["visitor_name"] = contact_memory.get("visitor_name") or ip_memory.get("visitor_name") or ""
+    if not normalized.get("visitor_phone"):
+        normalized["visitor_phone"] = contact_memory.get("phone_number") or ip_memory.get("visitor_phone") or ""
+    if not normalized.get("intent_summary"):
+        normalized["intent_summary"] = contact_memory.get("intent_summary") or ip_memory.get("intent_summary") or ""
+
+    normalized["session_id"] = session_id
+    normalized["human_mode"] = await get_human_mode(session_id)
+    return normalized
+
+
+async def get_active_session_summary(client_id: str, session_id: str) -> dict[str, Any]:
+    if redis is None:
+        return {}
+    return await _build_session_summary(client_id, session_id)
+
+
 async def register_active_session(
     client_id: str,
     session_id: str,
@@ -301,27 +331,7 @@ async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
         session_id = _normalize_value(raw_session_id)
         if not isinstance(session_id, str):
             continue
-        metadata = await redis.hgetall(_meta_key(session_id))
-        normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
-        memory = await get_session_memory(session_id)
-        if memory:
-            normalized.update(memory)
-
-        remembered_phone = str(normalized.get("visitor_phone") or "").strip() or None
-        remembered_ip = str(normalized.get("client_ip") or "").strip() or None
-        contact_memory = await get_contact_memory(client_id, remembered_phone)
-        ip_memory = await get_ip_memory(client_id, remembered_ip)
-
-        if not normalized.get("visitor_name"):
-            normalized["visitor_name"] = contact_memory.get("visitor_name") or ip_memory.get("visitor_name") or ""
-        if not normalized.get("visitor_phone"):
-            normalized["visitor_phone"] = contact_memory.get("phone_number") or ip_memory.get("visitor_phone") or ""
-        if not normalized.get("intent_summary"):
-            normalized["intent_summary"] = contact_memory.get("intent_summary") or ip_memory.get("intent_summary") or ""
-
-        normalized["session_id"] = session_id
-        normalized["human_mode"] = await get_human_mode(session_id)
-        sessions.append(normalized)
+        sessions.append(await _build_session_summary(client_id, session_id))
     sessions.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
     return sessions
 
@@ -382,6 +392,47 @@ async def set_handover_request(session_id: str, requested: bool, reason: str | N
         payload["handover_reason"] = ""
     await _hset_many(_meta_key(session_id), payload)
     await _touch_session_ttl(session_id)
+
+
+async def claim_human_owner(session_id: str, actor_id: str, actor_label: str | None = None) -> None:
+    if redis is None or not actor_id:
+        return
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "human_owner_actor_id": actor_id,
+            "human_owner_actor_label": actor_label or "",
+            "human_owner_claimed_at": datetime.now(timezone.utc).isoformat(),
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+
+
+async def release_human_owner(session_id: str) -> None:
+    if redis is None:
+        return
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "human_owner_actor_id": "",
+            "human_owner_actor_label": "",
+            "human_owner_claimed_at": "",
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+
+
+async def get_human_owner(session_id: str) -> dict[str, Any]:
+    if redis is None:
+        return {}
+    metadata = await get_session_meta(session_id)
+    return {
+        "actor_id": str(metadata.get("human_owner_actor_id") or ""),
+        "actor_label": str(metadata.get("human_owner_actor_label") or ""),
+        "claimed_at": str(metadata.get("human_owner_claimed_at") or ""),
+    }
 
 
 async def _touch_whatsapp_ttl(client_id: str, phone_number: str) -> None:

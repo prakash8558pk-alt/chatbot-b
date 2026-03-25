@@ -28,6 +28,8 @@ load_backend_env()
 JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production")
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
+WIDGET_SESSION_EXPIRE_MINUTES = int(os.getenv("WIDGET_SESSION_EXPIRE_MINUTES", str(60 * 24 * 3)))
+LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES = int(os.getenv("LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES", "5"))
 AUTH_CACHE_TTL_SECONDS = 300
 MPIN_REGEX = re.compile(r"^\d{6}$")
 FAILED_AUTH_MAX_ATTEMPTS = 5
@@ -147,6 +149,30 @@ def create_super_admin_access_token(admin_id: str) -> str:
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
+def create_widget_session_token(client_id: str, session_id: str) -> str:
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=WIDGET_SESSION_EXPIRE_MINUTES)
+    payload = {
+        "sub": session_id,
+        "client_id": client_id,
+        "role": "widget_session",
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def create_live_chat_ws_ticket(client_id: str, actor_id: str, actor_label: str | None = None) -> str:
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES)
+    payload = {
+        "sub": client_id,
+        "client_id": client_id,
+        "actor_id": actor_id,
+        "actor_label": actor_label or "",
+        "role": "live_chat_ws",
+        "exp": expires_at,
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
 async def decode_access_token(token: str) -> dict[str, Any]:
     credentials_error = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -172,6 +198,41 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     await ensure_client_billing(str(client_id))
     await set_json_cache(cache_key, client, AUTH_CACHE_TTL_SECONDS)
     return client
+
+
+def decode_widget_session_token(token: str) -> dict[str, Any]:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired widget session.",
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        session_id = payload.get("sub")
+        client_id = payload.get("client_id")
+        if payload.get("role") != "widget_session" or not session_id or not client_id:
+            raise credentials_error
+        return {
+            "session_id": str(session_id),
+            "client_id": str(client_id),
+        }
+    except JWTError as exc:
+        raise credentials_error from exc
+
+
+def decode_live_chat_ws_ticket(token: str) -> dict[str, Any]:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired live chat websocket ticket.",
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        client_id = payload.get("client_id")
+        actor_id = payload.get("actor_id")
+        if payload.get("role") != "live_chat_ws" or not client_id or not actor_id or payload.get("sub") != client_id:
+            raise credentials_error
+        return {"client_id": str(client_id), "actor_id": str(actor_id), "actor_label": str(payload.get("actor_label") or "")}
+    except JWTError as exc:
+        raise credentials_error from exc
 
 
 async def decode_super_admin_access_token(token: str) -> dict[str, Any]:
