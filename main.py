@@ -2113,6 +2113,10 @@ async def google_auth_callback(
     except HTTPException as exc:
         detail = sanitize_text(exc.detail if isinstance(exc.detail, str) else "google_sign_in_failed", max_length=160)
         return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error={detail or 'google_sign_in_failed'}", status_code=302)
+    except Exception as exc:
+        logger.exception("Google OAuth callback failed during database/auth processing: %s", exc)
+        detail = sanitize_text(str(exc), max_length=160) or "google_sign_in_failed"
+        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error={detail}", status_code=302)
 
 
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])

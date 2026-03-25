@@ -51,6 +51,10 @@ PLAN_CODE_ALIASES = {
     "agency": "agency",
 }
 
+
+class DatabaseExecutionError(RuntimeError):
+    pass
+
 CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "name"): "ALTER TABLE clients ADD COLUMN name TEXT",
     ("clients", "email"): "ALTER TABLE clients ADD COLUMN email TEXT",
@@ -100,6 +104,44 @@ async def _ensure_remote_client():
     if REMOTE_CLIENT is not None:
         return REMOTE_CLIENT
 
+
+def _compact_query(query: str) -> str:
+    return " ".join((query or "").split())
+
+
+def _extract_remote_error_message(exc: Exception) -> str:
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        text = str(current).strip()
+        if text and text not in {"'result'", "result"}:
+            return text
+        response = getattr(current, "response", None)
+        if isinstance(response, dict):
+            error = response.get("error") or response.get("message") or response.get("detail")
+            if error:
+                return str(error).strip()
+        current = current.__cause__ or current.__context__
+    return "Remote database query failed."
+
+
+async def _remote_execute(query: str, params: Sequence[Any] = ()):
+    remote_client = await _ensure_remote_client()
+    if remote_client is None:
+        return None
+    try:
+        return await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+    except Exception as exc:
+        error_message = _extract_remote_error_message(exc)
+        logger.exception(
+            "Remote database query failed. query=%s params=%s error=%s",
+            _compact_query(query),
+            list(params),
+            error_message,
+        )
+        raise DatabaseExecutionError(error_message) from exc
+
     async with DB_INIT_LOCK:
         if REMOTE_CLIENT is not None:
             return REMOTE_CLIENT
@@ -131,7 +173,7 @@ def _sqlite_execute(query: str, params: Sequence[Any] = (), fetch: str = "none")
 async def fetch_one(query: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+        result = await _remote_execute(query, params)
         if not result.rows:
             return None
         return result.rows[0].asdict()
@@ -141,7 +183,7 @@ async def fetch_one(query: str, params: Sequence[Any] = ()) -> dict[str, Any] | 
 async def fetch_all(query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+        result = await _remote_execute(query, params)
         return [row.asdict() for row in result.rows]
     return await to_thread(_sqlite_execute, query, params, "all")
 
@@ -149,7 +191,7 @@ async def fetch_all(query: str, params: Sequence[Any] = ()) -> list[dict[str, An
 async def execute(query: str, params: Sequence[Any] = ()) -> int:
     remote_client = await _ensure_remote_client()
     if remote_client is not None:
-        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+        result = await _remote_execute(query, params)
         return int(result.last_insert_rowid or result.rows_affected or 0)
     return await to_thread(_sqlite_execute, query, params, "none")
 
