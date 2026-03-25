@@ -11,7 +11,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 from urllib.request import urlopen
 
 import cloudinary
@@ -164,6 +164,14 @@ from whatsapp_inbox import router as whatsapp_inbox_router
 
 load_backend_env()
 logger = logging.getLogger(__name__)
+
+
+def _append_query_params(url: str, **params: str) -> str:
+    parts = urlsplit(url)
+    query = dict(parse_qsl(parts.query, keep_blank_values=True))
+    for key, value in params.items():
+        query[key] = value
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment))
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
@@ -2089,12 +2097,18 @@ async def google_auth_callback(
 
     if error:
         return RedirectResponse(
-            url=f"{frontend_redirect_uri}?auth_error={sanitize_text(error, max_length=120) or 'google_sign_in_failed'}",
+            url=_append_query_params(
+                frontend_redirect_uri,
+                auth_error=sanitize_text(error, max_length=120) or "google_sign_in_failed",
+            ),
             status_code=302,
         )
 
     if not code:
-        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error=missing_google_code", status_code=302)
+        return RedirectResponse(
+            url=_append_query_params(frontend_redirect_uri, auth_error="missing_google_code"),
+            status_code=302,
+        )
 
     try:
         callback_uri = str(request.url_for("google_auth_callback"))
@@ -2104,19 +2118,26 @@ async def google_auth_callback(
             name=google_profile.get("name"),
         )
         return RedirectResponse(
-            url=(
-                f"{frontend_redirect_uri}?auth_token={auth_result['access_token']}"
-                f"&client_id={auth_result['client_id']}"
+            url=_append_query_params(
+                frontend_redirect_uri,
+                auth_token=auth_result["access_token"],
+                client_id=auth_result["client_id"],
             ),
             status_code=302,
         )
     except HTTPException as exc:
         detail = sanitize_text(exc.detail if isinstance(exc.detail, str) else "google_sign_in_failed", max_length=160)
-        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error={detail or 'google_sign_in_failed'}", status_code=302)
+        return RedirectResponse(
+            url=_append_query_params(frontend_redirect_uri, auth_error=detail or "google_sign_in_failed"),
+            status_code=302,
+        )
     except Exception as exc:
         logger.exception("Google OAuth callback failed during database/auth processing: %s", exc)
         detail = sanitize_text(str(exc), max_length=160) or "google_sign_in_failed"
-        return RedirectResponse(url=f"{frontend_redirect_uri}?auth_error={detail}", status_code=302)
+        return RedirectResponse(
+            url=_append_query_params(frontend_redirect_uri, auth_error=detail),
+            status_code=302,
+        )
 
 
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
