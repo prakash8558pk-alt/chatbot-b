@@ -120,6 +120,7 @@ from database import (
 )
 from env_loader import load_backend_env
 from payment import router as payment_router
+from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event
 from scraper import scrape_website_to_knowledge
 from security import (
     cleanse_untrusted_text,
@@ -704,6 +705,7 @@ async def lifespan(_: FastAPI):
     await close_redis_connection()
     await close_database_resources()
     await close_vector_resources()
+    await close_realtime_resources()
 
 
 app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -1286,29 +1288,54 @@ async def _load_live_chat_sessions_snapshot(client_id: str, *, force_refresh: bo
 
 
 async def _deliver_session_snapshot(client_id: str, *, force_refresh: bool) -> None:
-    if not ADMIN_CONNECTIONS.get(client_id):
-        return
     async with SESSION_SNAPSHOT_LOCKS[client_id]:
         sessions = await _load_live_chat_sessions_snapshot(client_id, force_refresh=force_refresh)
-        stale_connections = set()
-        for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
-            try:
-                await admin_socket.send_json({"type": "session_list", "sessions": sessions})
-            except Exception:  # noqa: BLE001
-                stale_connections.add(admin_socket)
-        for socket in stale_connections:
-            ADMIN_CONNECTIONS[client_id].discard(socket)
+        await _broadcast_session_event(client_id, {"type": "session_list", "sessions": sessions})
+
+
+async def _deliver_admin_payload_local(client_id: str, payload: dict[str, Any]) -> int:
+    stale_connections = set()
+    delivered = 0
+    for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
+        try:
+            await admin_socket.send_json(payload)
+            delivered += 1
+        except Exception:  # noqa: BLE001
+            stale_connections.add(admin_socket)
+    for socket in stale_connections:
+        ADMIN_CONNECTIONS[client_id].discard(socket)
+    return delivered
+
+
+async def _deliver_visitor_payload_local(session_id: str, payload: dict[str, Any]) -> int:
+    socket = VISITOR_CONNECTIONS.get(session_id)
+    if not socket:
+        return 0
+    try:
+        await socket.send_json(payload)
+        return 1
+    except Exception:  # noqa: BLE001
+        VISITOR_CONNECTIONS.pop(session_id, None)
+        VISITOR_CLIENTS.pop(session_id, None)
+        return 0
+
+
+async def _broadcast_session_event(client_id: str, payload: dict[str, Any], *, session_id: str | None = None) -> None:
+    async def _local_delivery(local_payload: dict[str, Any]) -> int:
+        return await _deliver_admin_payload_local(client_id, local_payload)
+
+    await emit_session_event(client_id, payload, _local_delivery, session_id=session_id)
 
 
 async def _broadcast_session_delta(client_id: str, session_id: str, *, removed: bool = False) -> None:
     if removed:
-        await _broadcast_to_admins(client_id, {"type": "session_remove", "sessionId": session_id})
+        await _broadcast_session_event(client_id, {"type": "session_remove", "sessionId": session_id}, session_id=session_id)
         return
     item = await get_active_session_summary(client_id, session_id)
     if not item:
-        await _broadcast_to_admins(client_id, {"type": "session_remove", "sessionId": session_id})
+        await _broadcast_session_event(client_id, {"type": "session_remove", "sessionId": session_id}, session_id=session_id)
         return
-    await _broadcast_to_admins(client_id, {"type": "session_upsert", "session": item})
+    await _broadcast_session_event(client_id, {"type": "session_upsert", "session": item}, session_id=session_id)
 
 
 async def _send_session_snapshot(client_id: str, *, immediate: bool = False) -> None:
@@ -1337,20 +1364,17 @@ async def _send_session_snapshot(client_id: str, *, immediate: bool = False) -> 
 
 
 async def _broadcast_to_admins(client_id: str, payload: dict[str, Any]) -> None:
-    stale_connections = set()
-    for admin_socket in ADMIN_CONNECTIONS.get(client_id, set()):
-        try:
-            await admin_socket.send_json(payload)
-        except Exception:  # noqa: BLE001
-            stale_connections.add(admin_socket)
-    for socket in stale_connections:
-        ADMIN_CONNECTIONS[client_id].discard(socket)
+    async def _local_delivery(local_payload: dict[str, Any]) -> int:
+        return await _deliver_admin_payload_local(client_id, local_payload)
+
+    await emit_admin_event(client_id, payload, _local_delivery)
 
 
-async def _notify_visitor(session_id: str, payload: dict[str, Any]) -> None:
-    socket = VISITOR_CONNECTIONS.get(session_id)
-    if socket:
-        await _safe_send(socket, payload)
+async def _notify_visitor(session_id: str, payload: dict[str, Any], *, client_id: str | None = None) -> None:
+    async def _local_delivery(local_payload: dict[str, Any]) -> int:
+        return await _deliver_visitor_payload_local(session_id, local_payload)
+
+    await emit_visitor_event(session_id, payload, _local_delivery, client_id=client_id)
 
 
 async def _ensure_human_owner_access(session_id: str, actor_id: str, actor_label: str | None = None, *, allow_claim: bool = False) -> None:
@@ -1448,7 +1472,7 @@ async def _send_live_chat_admin_message(
             "client_message_id": safe_client_message_id or "",
         },
     )
-    await _notify_visitor(safe_session_id, {"type": "assistant", "content": safe_message, "createdAt": event_timestamp})
+    await _notify_visitor(safe_session_id, {"type": "assistant", "content": safe_message, "createdAt": event_timestamp}, client_id=client_id)
 
     admin_payload = {
         "type": "admin_message",
@@ -1973,7 +1997,7 @@ async def takeover_session(payload: SessionPayload, request: Request, current_cl
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
     
     # Send as 'assistant' to the visitor so they actually see the message
-    await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message})
+    await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message}, client_id=current_client["client_id"])
     await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _broadcast_session_delta(current_client["client_id"], payload.session_id)
     return {"status": "ok"}
@@ -1991,7 +2015,7 @@ async def release_session(payload: SessionPayload, request: Request, current_cli
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
     
     # Send as 'assistant' to the visitor so they actually see the message
-    await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message})
+    await _notify_visitor(payload.session_id, {"type": "assistant", "content": system_message}, client_id=current_client["client_id"])
     await _broadcast_to_admins(current_client["client_id"], {"type": "system", "sessionId": payload.session_id, "content": system_message})
     await _broadcast_session_delta(current_client["client_id"], payload.session_id)
     return {"status": "ok"}
@@ -2335,7 +2359,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                     logger.exception("Websocket rate-limit check failed for client %s session %s.", client_id, safe_session_id)
                     rate_limited_ok = True
                 if not rate_limited_ok:
-                    await websocket.send_json({"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."})
+                    await _notify_visitor(
+                        safe_session_id,
+                        {"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."},
+                        client_id=client_id,
+                    )
                     continue
 
                 try:
@@ -2398,7 +2426,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                                 await set_handover_request(safe_session_id, True, "Human follow-up is pending.")
                                 wait_message = "A human agent has been notified and will reply shortly."
                                 await append_message(safe_session_id, "system", wait_message, {"channel": "system"})
-                                await websocket.send_json({"type": "assistant", "content": wait_message, "createdAt": event_timestamp})
+                                await _notify_visitor(
+                                    safe_session_id,
+                                    {"type": "assistant", "content": wait_message, "createdAt": event_timestamp},
+                                    client_id=client_id,
+                                )
                                 await _broadcast_to_admins(
                                     client_id,
                                     {
@@ -2415,7 +2447,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         system_message = "A human agent is handling this conversation. Please wait for their reply."
                         try:
                             await append_message(safe_session_id, "system", system_message, {"channel": "system"})
-                            await websocket.send_json({"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                            await _notify_visitor(
+                                safe_session_id,
+                                {"type": "assistant", "content": system_message, "createdAt": event_timestamp},
+                                client_id=client_id,
+                            )
                             await _broadcast_to_admins(
                                 client_id,
                                 {"type": "system", "sessionId": safe_session_id, "content": system_message, "createdAt": event_timestamp},
@@ -2440,13 +2476,15 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         "lead_captured": False,
                     }
 
-                await websocket.send_json(
+                await _notify_visitor(
+                    safe_session_id,
                     {
                         "type": "assistant",
                         "content": result["reply"],
                         "leadCaptured": result["lead_captured"],
                         "createdAt": datetime.now(timezone.utc).isoformat(),
-                    }
+                    },
+                    client_id=client_id,
                 )
                 try:
                     await _broadcast_to_admins(
@@ -2557,7 +2595,7 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                     await mark_human_activity(session_id)
                     await claim_human_owner(session_id, ticket_payload["actor_id"], ticket_payload.get("actor_label"))
                     await append_message(session_id, "system", system_message, {"channel": "system"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp}, client_id=client_id)
                     await _broadcast_to_admins(
                         client_id,
                         {"type": "system", "sessionId": session_id, "content": system_message, "createdAt": event_timestamp},
@@ -2577,7 +2615,7 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                     await set_handover_request(session_id, False)
                     await release_human_owner(session_id)
                     await append_message(session_id, "system", system_message, {"channel": "system"})
-                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp})
+                    await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp}, client_id=client_id)
                     await _broadcast_to_admins(
                         client_id,
                         {"type": "system", "sessionId": session_id, "content": system_message, "createdAt": event_timestamp},
