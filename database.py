@@ -80,6 +80,7 @@ def _safe_table_name(table_name: str) -> str:
         "widget_preferences",
         "widget_uploads",
         "whatsapp_accounts",
+        "whatsapp_chat_settings",
         "client_billing",
         "users",
         "super_admins",
@@ -544,6 +545,18 @@ async def init_db() -> None:
             last_qr_at TEXT,
             last_error TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS whatsapp_chat_settings (
+            client_id TEXT NOT NULL,
+            phone_number TEXT NOT NULL,
+            is_ai_active INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (client_id, phone_number),
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
@@ -1186,6 +1199,42 @@ async def upsert_whatsapp_account(
         ),
     )
     return await get_whatsapp_account(client_id)
+
+
+async def get_whatsapp_chat_setting(client_id: str, phone_number: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        "SELECT * FROM whatsapp_chat_settings WHERE client_id = ? AND phone_number = ?",
+        (_normalize_text(client_id, max_length=100), normalize_phone_number(phone_number)),
+    )
+
+
+async def list_whatsapp_chat_settings(client_id: str) -> list[dict[str, Any]]:
+    return await fetch_all(
+        """
+        SELECT *
+        FROM whatsapp_chat_settings
+        WHERE client_id = ?
+        ORDER BY datetime(updated_at) DESC, phone_number ASC
+        """,
+        (_normalize_text(client_id, max_length=100),),
+    )
+
+
+async def upsert_whatsapp_chat_setting(client_id: str, phone_number: str, is_ai_active: bool) -> dict[str, Any] | None:
+    normalized_phone = normalize_phone_number(phone_number)
+    if not normalized_phone:
+        return None
+    await execute(
+        """
+        INSERT INTO whatsapp_chat_settings (client_id, phone_number, is_ai_active, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id, phone_number) DO UPDATE SET
+            is_ai_active = excluded.is_ai_active,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (_normalize_text(client_id, max_length=100), normalized_phone, 1 if is_ai_active else 0),
+    )
+    return await get_whatsapp_chat_setting(client_id, normalized_phone)
 
 
 async def update_integrations(

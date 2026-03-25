@@ -23,6 +23,7 @@ CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 WHATSAPP_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 7
 WHATSAPP_MAX_MESSAGES = 120
+WHATSAPP_PROCESSING_TTL_SECONDS = 60 * 3
 
 
 def _messages_key(session_id: str) -> str:
@@ -84,8 +85,24 @@ def _wa_takeover_key(client_id: str, phone_number: str) -> str:
 
 def _wa_message_seen_key(client_id: str, phone_number: str, message_id: str) -> str:
     safe_phone = _wa_phone_key(phone_number)
-    safe_message_id = "".join(character for character in str(message_id or "") if character.isalnum() or character in {"-", "_", ":"})
+    safe_message_id = _wa_safe_message_id(message_id)
     return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}"
+
+
+def _wa_safe_message_id(message_id: str | None) -> str:
+    return "".join(character for character in str(message_id or "") if character.isalnum() or character in {"-", "_", ":"})
+
+
+def _wa_message_processing_key(client_id: str, phone_number: str, message_id: str) -> str:
+    safe_phone = _wa_phone_key(phone_number)
+    safe_message_id = _wa_safe_message_id(message_id)
+    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processing"
+
+
+def _wa_message_processed_key(client_id: str, phone_number: str, message_id: str) -> str:
+    safe_phone = _wa_phone_key(phone_number)
+    safe_message_id = _wa_safe_message_id(message_id)
+    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processed"
 
 
 def _normalize_value(value: Any) -> Any:
@@ -461,6 +478,51 @@ async def _touch_whatsapp_ttl(client_id: str, phone_number: str) -> None:
     await redis.expire(_wa_bot_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
 
 
+async def claim_whatsapp_incoming_processing(client_id: str, phone_number: str, message_id: str | None) -> str:
+    safe_message_id = _wa_safe_message_id(message_id)
+    if not safe_message_id or redis is None:
+        return "claimed"
+
+    processed_key = _wa_message_processed_key(client_id, phone_number, safe_message_id)
+    processing_key = _wa_message_processing_key(client_id, phone_number, safe_message_id)
+
+    if _normalize_value(await redis.get(processed_key)):
+        return "processed"
+
+    claimed = await redis.set(
+        processing_key,
+        datetime.now(timezone.utc).isoformat(),
+        nx=True,
+        ex=WHATSAPP_PROCESSING_TTL_SECONDS,
+    )
+    if claimed:
+        return "claimed"
+
+    if _normalize_value(await redis.get(processed_key)):
+        return "processed"
+    return "processing"
+
+
+async def mark_whatsapp_incoming_processed(client_id: str, phone_number: str, message_id: str | None) -> None:
+    safe_message_id = _wa_safe_message_id(message_id)
+    if not safe_message_id or redis is None:
+        return
+    await redis.setex(
+        _wa_message_processed_key(client_id, phone_number, safe_message_id),
+        WHATSAPP_HISTORY_TTL_SECONDS,
+        datetime.now(timezone.utc).isoformat(),
+    )
+    await redis.delete(_wa_message_processing_key(client_id, phone_number, safe_message_id))
+    await _touch_whatsapp_ttl(client_id, phone_number)
+
+
+async def release_whatsapp_incoming_processing(client_id: str, phone_number: str, message_id: str | None) -> None:
+    safe_message_id = _wa_safe_message_id(message_id)
+    if not safe_message_id or redis is None:
+        return
+    await redis.delete(_wa_message_processing_key(client_id, phone_number, safe_message_id))
+
+
 async def _get_whatsapp_chats_cache(client_id: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
@@ -480,6 +542,21 @@ async def _set_whatsapp_chats_cache(client_id: str, items: list[dict[str, Any]])
         return
     sorted_items = sorted(items, key=lambda item: str(item.get("last_seen") or ""), reverse=True)
     await redis.setex(_wa_chats_cache_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS, json.dumps(sorted_items, ensure_ascii=True))
+
+
+def _normalize_whatsapp_chat_item(item: dict[str, Any]) -> dict[str, Any]:
+    safe_phone = _wa_phone_key(item.get("phone_number"))
+    return {
+        "phone_number": safe_phone,
+        "display_name": item.get("display_name") or safe_phone,
+        "avatar_url": item.get("avatar_url") or None,
+        "last_message": item.get("last_message") or "",
+        "last_direction": item.get("last_direction") or "incoming",
+        "last_seen": item.get("last_seen") or "",
+        "unread_count": int(item.get("unread_count") or 0),
+        "bot_enabled": bool(item.get("bot_enabled", True)),
+        "human_takeover_until": item.get("human_takeover_until") or None,
+    }
 
 
 async def _upsert_whatsapp_chats_cache_entry(client_id: str, entry: dict[str, Any]) -> None:
@@ -792,29 +869,31 @@ async def is_whatsapp_human_takeover_active(client_id: str, phone_number: str) -
     return bool(await get_whatsapp_human_takeover_until(client_id, phone_number))
 
 
-async def list_whatsapp_chats(client_id: str) -> list[dict[str, Any]]:
+async def count_whatsapp_chats(client_id: str) -> int:
     if redis is None:
-        return []
+        return 0
     cached_items = await _get_whatsapp_chats_cache(client_id)
     if cached_items:
-        normalized_items: list[dict[str, Any]] = []
-        for item in cached_items:
-            safe_phone = _wa_phone_key(item.get("phone_number"))
-            normalized_items.append(
-                {
-                    "phone_number": safe_phone,
-                    "display_name": item.get("display_name") or safe_phone,
-                    "avatar_url": item.get("avatar_url") or None,
-                    "last_message": item.get("last_message") or "",
-                    "last_direction": item.get("last_direction") or "incoming",
-                    "last_seen": item.get("last_seen") or "",
-                    "unread_count": int(item.get("unread_count") or 0),
-                    "bot_enabled": bool(item.get("bot_enabled", True)),
-                    "human_takeover_until": item.get("human_takeover_until") or None,
-                }
-            )
+        return len(cached_items)
+    count = await redis.scard(_wa_chats_key(client_id))
+    try:
+        return int(count or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def list_whatsapp_chats(client_id: str, *, limit: int | None = None, offset: int = 0) -> list[dict[str, Any]]:
+    if redis is None:
+        return []
+    safe_offset = max(0, int(offset or 0))
+    safe_limit = None if limit is None else max(1, min(int(limit or 20), 100))
+    cached_items = await _get_whatsapp_chats_cache(client_id)
+    if cached_items:
+        normalized_items = [_normalize_whatsapp_chat_item(item) for item in cached_items]
         normalized_items.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
-        return normalized_items
+        if safe_limit is None:
+            return normalized_items[safe_offset:]
+        return normalized_items[safe_offset : safe_offset + safe_limit]
 
     phone_numbers = await redis.smembers(_wa_chats_key(client_id))
     items: list[dict[str, Any]] = []
@@ -837,7 +916,9 @@ async def list_whatsapp_chats(client_id: str) -> list[dict[str, Any]]:
         items.append(item)
     items.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
     await _set_whatsapp_chats_cache(client_id, items)
-    return items
+    if safe_limit is None:
+        return items[safe_offset:]
+    return items[safe_offset : safe_offset + safe_limit]
 
 
 async def get_cache_value(key: str) -> str | None:

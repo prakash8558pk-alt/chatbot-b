@@ -1,6 +1,6 @@
 import express from "express";
 import cors from "cors";
-import { getWhatsAppConnectionState, getWhatsAppQrState, initializeWhatsApp, sendLeadAlert, sendManualMessage } from "./whatsappService.js";
+import { getWhatsAppConnectionState, getWhatsAppQrState, initializeWhatsApp, sendLeadAlert, sendManualMessage, sendTypingIndicator } from "./whatsappService.js";
 
 const app = express();
 
@@ -137,6 +137,27 @@ app.post("/api/whatsapp/manual-send", async (req, res) => {
     console.error("Manual WhatsApp send failed:", error);
     return res.status(500).json({
       error: "Failed to queue manual WhatsApp message",
+      details: error?.message || "Unknown error",
+    });
+  }
+});
+
+app.post("/api/whatsapp/typing", async (req, res) => {
+  try {
+    const clientId = String(req.body?.clientId || "").trim();
+    const phoneNumber = String(req.body?.phoneNumber || "").trim();
+    const durationMs = Number(req.body?.durationMs || 30000);
+
+    if (!clientId || !phoneNumber) {
+      return res.status(400).json({ error: "clientId and phoneNumber are required" });
+    }
+
+    const item = await sendTypingIndicator(clientId, phoneNumber, Number.isFinite(durationMs) ? durationMs : 30000);
+    return res.json(item);
+  } catch (error: any) {
+    console.error("WhatsApp typing failed:", error);
+    return res.status(500).json({
+      error: "Failed to activate WhatsApp typing",
       details: error?.message || "Unknown error",
     });
   }

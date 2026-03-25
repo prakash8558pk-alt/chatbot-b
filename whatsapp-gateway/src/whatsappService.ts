@@ -44,6 +44,8 @@ type GatewayState = {
   outboundProcessing: boolean;
   inboundProcessing: boolean;
   reconnectTimer: NodeJS.Timeout | null;
+  typingKeepAliveTimers: Map<string, NodeJS.Timeout>;
+  typingActiveUntil: Map<string, number>;
 };
 
 type InitializeOptions = {
@@ -204,6 +206,11 @@ async function resetStateSession(state: GatewayState, options?: { removeSession?
   state.inboundQueue = [];
   state.outboundProcessing = false;
   state.inboundProcessing = false;
+  for (const timer of state.typingKeepAliveTimers.values()) {
+    clearInterval(timer);
+  }
+  state.typingKeepAliveTimers.clear();
+  state.typingActiveUntil.clear();
 
   if (options?.removeSession) {
     await clearSessionDir(state.clientId);
@@ -266,9 +273,57 @@ function getOrCreateState(clientId: string) {
     outboundProcessing: false,
     inboundProcessing: false,
     reconnectTimer: null,
+    typingKeepAliveTimers: new Map<string, NodeJS.Timeout>(),
+    typingActiveUntil: new Map<string, number>(),
   };
   sessions.set(safeClientId, fresh);
   return fresh;
+}
+
+async function sendTypingPresence(state: GatewayState, jid: string, presence: "composing" | "paused") {
+  if (!state.socket || !state.connected) {
+    return;
+  }
+
+  try {
+    await state.socket.presenceSubscribe(jid);
+  } catch {}
+
+  try {
+    await state.socket.sendPresenceUpdate(presence, jid);
+  } catch {}
+}
+
+function stopTypingIndicatorForJid(state: GatewayState, jid: string) {
+  const timer = state.typingKeepAliveTimers.get(jid);
+  if (timer) {
+    clearInterval(timer);
+    state.typingKeepAliveTimers.delete(jid);
+  }
+  state.typingActiveUntil.delete(jid);
+  void sendTypingPresence(state, jid, "paused");
+}
+
+async function activateTypingIndicator(state: GatewayState, jid: string, durationMs: number) {
+  const activeUntil = Date.now() + Math.max(durationMs, 3_000);
+  state.typingActiveUntil.set(jid, activeUntil);
+
+  await sendTypingPresence(state, jid, "composing");
+
+  if (state.typingKeepAliveTimers.has(jid)) {
+    return;
+  }
+
+  const timer = setInterval(() => {
+    const nextUntil = state.typingActiveUntil.get(jid) || 0;
+    if (!state.socket || !state.connected || Date.now() >= nextUntil) {
+      stopTypingIndicatorForJid(state, jid);
+      return;
+    }
+    void sendTypingPresence(state, jid, "composing");
+  }, 4_000);
+
+  state.typingKeepAliveTimers.set(jid, timer);
 }
 
 async function processOutboundQueue(state: GatewayState) {
@@ -284,25 +339,15 @@ async function processOutboundQueue(state: GatewayState) {
         continue;
       }
       try {
+        await activateTypingIndicator(state, job.jid, 30_000);
         await delay(randomInt(8000, 15000));
-
-        try {
-          await state.socket.presenceSubscribe(job.jid);
-        } catch {}
-
-        try {
-          await state.socket.sendPresenceUpdate("composing", job.jid);
-        } catch {}
-
         await delay(randomInt(3000, 6000));
 
-        try {
-          await state.socket.sendPresenceUpdate("paused", job.jid);
-        } catch {}
-
         await state.socket.sendMessage(job.jid, { text: job.text });
+        stopTypingIndicatorForJid(state, job.jid);
         logger.info({ clientId: state.clientId, jid: job.jid, kind: job.kind }, "WhatsApp outbound message sent");
       } catch (error) {
+        stopTypingIndicatorForJid(state, job.jid);
         logger.error({ clientId: state.clientId, jid: job.jid, kind: job.kind, error }, "WhatsApp outbound queue item failed");
       }
     }
@@ -801,5 +846,25 @@ export async function sendManualMessage(clientId: string, message: string, phone
   return {
     queued: true,
     target: targetJid.replace("@s.whatsapp.net", ""),
+  };
+}
+
+export async function sendTypingIndicator(clientId: string, phoneNumber: string, durationMs = 30_000) {
+  const state = await initializeWhatsApp(clientId);
+  const targetJid = toJid(phoneNumber, state.ownNumber || state.phone);
+
+  if (!state.connected || !state.socket) {
+    throw new Error("WhatsApp is not connected yet.");
+  }
+
+  if (!targetJid) {
+    throw new Error("A valid WhatsApp phone number is required.");
+  }
+
+  await activateTypingIndicator(state, targetJid, durationMs);
+  return {
+    ok: true,
+    target: targetJid.replace("@s.whatsapp.net", ""),
+    typingUntil: new Date(state.typingActiveUntil.get(targetJid) || Date.now()).toISOString(),
   };
 }
