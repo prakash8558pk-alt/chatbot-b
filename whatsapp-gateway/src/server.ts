@@ -3,6 +3,15 @@ import cors from "cors";
 import { getWhatsAppConnectionState, getWhatsAppQrState, initializeWhatsApp, sendLeadAlert, sendManualMessage, sendTypingIndicator } from "./whatsappService.js";
 
 const app = express();
+app.disable("x-powered-by");
+
+function ensureSafeText(value: unknown, maxLength: number) {
+  return String(value || "").trim().slice(0, maxLength);
+}
+
+function normalizePhone(value: unknown) {
+  return String(value || "").replace(/\D/g, "").trim();
+}
 
 app.use(
   cors({
@@ -19,7 +28,7 @@ app.use((req, res, next) => {
 
   const expected = (process.env.WHATSAPP_GATEWAY_KEY || "").trim();
   if (!expected) {
-    return next();
+    return res.status(503).json({ error: "WHATSAPP_GATEWAY_KEY is not configured" });
   }
 
   const provided = String(req.headers["x-gateway-key"] || "").trim();
@@ -43,8 +52,8 @@ app.get("/", (_req, res) => {
 
 app.post("/api/whatsapp/init", async (req, res) => {
   try {
-    const clientId = String(req.body?.clientId || "").trim();
-    const ownNumber = String(req.body?.ownNumber || "").trim() || undefined;
+    const clientId = ensureSafeText(req.body?.clientId, 100);
+    const ownNumber = normalizePhone(req.body?.ownNumber) || undefined;
     if (!clientId) {
       return res.status(400).json({ error: "clientId is required" });
     }
@@ -67,7 +76,7 @@ app.post("/api/whatsapp/init", async (req, res) => {
 
 app.get("/api/whatsapp/qr", async (req, res) => {
   try {
-    const clientId = String(req.query.clientId || "").trim();
+    const clientId = ensureSafeText(req.query.clientId, 100);
     if (!clientId) {
       return res.status(400).json({ error: "clientId is required" });
     }
@@ -84,7 +93,7 @@ app.get("/api/whatsapp/qr", async (req, res) => {
 
 app.get("/api/whatsapp/status", async (req, res) => {
   try {
-    const clientId = String(req.query.clientId || "").trim();
+    const clientId = ensureSafeText(req.query.clientId, 100);
     if (!clientId) {
       return res.status(400).json({ error: "clientId is required" });
     }
@@ -101,9 +110,9 @@ app.get("/api/whatsapp/status", async (req, res) => {
 
 app.post("/api/whatsapp/lead-alert", async (req, res) => {
   try {
-    const clientId = String(req.body?.clientId || "").trim();
-    const message = String(req.body?.message || "").trim();
-    const phoneNumber = String(req.body?.phoneNumber || "").trim() || undefined;
+    const clientId = ensureSafeText(req.body?.clientId, 100);
+    const message = ensureSafeText(req.body?.message, 4000);
+    const phoneNumber = normalizePhone(req.body?.phoneNumber) || undefined;
 
     if (!clientId || !message) {
       return res.status(400).json({ error: "clientId and message are required" });
@@ -122,10 +131,10 @@ app.post("/api/whatsapp/lead-alert", async (req, res) => {
 
 app.post("/api/whatsapp/manual-send", async (req, res) => {
   try {
-    const clientId = String(req.body?.clientId || "").trim();
-    const phoneNumber = String(req.body?.phoneNumber || "").trim();
-    const message = String(req.body?.message || "").trim();
-    const kind = String(req.body?.kind || "manual_reply").trim() === "ai_reply" ? "ai_reply" : "manual_reply";
+    const clientId = ensureSafeText(req.body?.clientId, 100);
+    const phoneNumber = normalizePhone(req.body?.phoneNumber);
+    const message = ensureSafeText(req.body?.message, 4000);
+    const kind = ensureSafeText(req.body?.kind || "manual_reply", 20) === "ai_reply" ? "ai_reply" : "manual_reply";
 
     if (!clientId || !phoneNumber || !message) {
       return res.status(400).json({ error: "clientId, phoneNumber, and message are required" });
@@ -144,8 +153,8 @@ app.post("/api/whatsapp/manual-send", async (req, res) => {
 
 app.post("/api/whatsapp/typing", async (req, res) => {
   try {
-    const clientId = String(req.body?.clientId || "").trim();
-    const phoneNumber = String(req.body?.phoneNumber || "").trim();
+    const clientId = ensureSafeText(req.body?.clientId, 100);
+    const phoneNumber = normalizePhone(req.body?.phoneNumber);
     const durationMs = Number(req.body?.durationMs || 30000);
 
     if (!clientId || !phoneNumber) {

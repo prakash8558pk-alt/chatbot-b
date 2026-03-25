@@ -21,6 +21,12 @@ CLIENT_BUSINESS_PROFILE_RATE_LIMIT = 10
 CLIENT_WHATSAPP_STATUS_RATE_LIMIT = 20
 CLIENT_WHATSAPP_INIT_RATE_LIMIT = 6
 CLIENT_WHATSAPP_ALERT_RATE_LIMIT = 12
+CLIENT_WHATSAPP_CHATS_RATE_LIMIT = 90
+CLIENT_WHATSAPP_MESSAGES_RATE_LIMIT = 120
+CLIENT_WHATSAPP_SEND_RATE_LIMIT = 24
+CLIENT_WHATSAPP_BOT_MODE_RATE_LIMIT = 30
+INTERNAL_WHATSAPP_WEBHOOK_RATE_LIMIT = 240
+INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT = 360
 WIDGET_CONFIG_RATE_LIMIT = 120
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
@@ -118,6 +124,24 @@ async def rate_limit_request(request: Request) -> None:
         return
     if path == "/api/client/whatsapp/lead-alert":
         await _check_rate_limit(f"api-client-whatsapp-alert:{client_host}", CLIENT_WHATSAPP_ALERT_RATE_LIMIT)
+        return
+    if path in {"/api/client/whatsapp/chats", "/api/whatsapp/chats"}:
+        await _check_rate_limit(f"api-client-whatsapp-chats:{client_host}", CLIENT_WHATSAPP_CHATS_RATE_LIMIT)
+        return
+    if path.startswith("/api/client/whatsapp/chats/") and path.endswith("/messages"):
+        await _check_rate_limit(f"api-client-whatsapp-messages:{client_host}", CLIENT_WHATSAPP_MESSAGES_RATE_LIMIT)
+        return
+    if path == "/api/client/whatsapp/send-manual-message":
+        await _check_rate_limit(f"api-client-whatsapp-send:{client_host}", CLIENT_WHATSAPP_SEND_RATE_LIMIT)
+        return
+    if path == "/api/client/whatsapp/bot-mode":
+        await _check_rate_limit(f"api-client-whatsapp-bot-mode:{client_host}", CLIENT_WHATSAPP_BOT_MODE_RATE_LIMIT)
+        return
+    if path in {"/api/whatsapp/webhook", "/api/internal/whatsapp/incoming"}:
+        await _check_rate_limit(f"api-internal-whatsapp-webhook:{client_host}", INTERNAL_WHATSAPP_WEBHOOK_RATE_LIMIT)
+        return
+    if path == "/api/internal/whatsapp/chat-preview":
+        await _check_rate_limit(f"api-internal-whatsapp-preview:{client_host}", INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT)
         return
 
     await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)

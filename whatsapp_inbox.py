@@ -76,8 +76,10 @@ def _normalize_phone(value: str | None) -> str:
 
 def _require_internal_whatsapp_key(request: Request) -> None:
     expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="WhatsApp internal secret is not configured.")
     provided = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
-    if not expected or provided != expected:
+    if provided != expected:
         raise HTTPException(status_code=403, detail="Invalid internal WhatsApp secret.")
 
 
@@ -88,7 +90,7 @@ def _require_gateway_whatsapp_key(request: Request) -> None:
     provided_internal = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
 
     if not gateway_expected and not internal_expected:
-        return
+        raise HTTPException(status_code=503, detail="WhatsApp gateway secrets are not configured.")
 
     if gateway_expected and provided_gateway == gateway_expected:
         return
@@ -149,8 +151,12 @@ async def _call_whatsapp_gateway(
     url = f"{_get_whatsapp_gateway_url()}{path}"
     headers: dict[str, str] = {}
     gateway_key = _get_whatsapp_gateway_key()
-    if gateway_key:
-        headers["x-gateway-key"] = gateway_key
+    if not gateway_key:
+        raise HTTPException(
+            status_code=503,
+            detail="WHATSAPP_GATEWAY_KEY is missing on the backend. Secure gateway calls are blocked until it is configured.",
+        )
+    headers["x-gateway-key"] = gateway_key
 
     try:
         async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
@@ -551,19 +557,19 @@ async def update_client_whatsapp_bot_mode(
     return {"phone_number": normalized_phone, "bot_enabled": payload.enabled, "is_ai_active": payload.enabled}
 
 
-@router.post("/api/internal/whatsapp/incoming")
+@router.post("/api/internal/whatsapp/incoming", dependencies=[Depends(rate_limit_request)])
 async def receive_internal_whatsapp_incoming(payload: WhatsAppIncomingPayload, request: Request) -> dict:
     _require_internal_whatsapp_key(request)
     return await _handle_incoming_whatsapp_message(payload)
 
 
-@router.post("/api/internal/whatsapp/chat-preview")
+@router.post("/api/internal/whatsapp/chat-preview", dependencies=[Depends(rate_limit_request)])
 async def receive_internal_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload, request: Request) -> dict:
     _require_internal_whatsapp_key(request)
     return await _handle_whatsapp_chat_preview(payload)
 
 
-@router.post("/api/whatsapp/webhook")
+@router.post("/api/whatsapp/webhook", dependencies=[Depends(rate_limit_request)])
 async def receive_whatsapp_webhook(payload: WhatsAppIncomingPayload, request: Request) -> dict:
     print(
         "[FASTAPI WEBHOOK RECEIVED]",
