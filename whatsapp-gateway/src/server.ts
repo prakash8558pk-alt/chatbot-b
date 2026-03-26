@@ -2,6 +2,7 @@ import { createServer } from "node:http";
 
 import cors from "cors";
 import express from "express";
+import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import Joi from "joi";
 import { Server } from "socket.io";
@@ -40,6 +41,20 @@ function parseAllowedOrigins() {
 }
 
 const allowedOrigins = parseAllowedOrigins();
+const messagingRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 60,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many WhatsApp messaging requests. Please slow down." },
+});
+const sessionRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many WhatsApp session requests. Please wait a minute." },
+});
 
 function ensureSafeText(value: unknown, maxLength: number) {
   return String(value || "").trim().slice(0, maxLength);
@@ -50,11 +65,24 @@ function normalizePhone(value: unknown) {
 }
 
 function sanitizeMessageBody(value: unknown, maxLength: number) {
-  return String(value || "")
+  const sanitized = String(value || "")
     .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "")
     .replace(/<\s*\/?\s*(script|iframe|object|embed|style|link|meta)[^>]*>/gi, "")
     .trim()
     .slice(0, maxLength);
+
+  const lowered = sanitized.toLowerCase();
+  if (
+    lowered.includes("javascript:") ||
+    lowered.includes("vbscript:") ||
+    lowered.includes("data:text/html") ||
+    lowered.includes("onerror=") ||
+    lowered.includes("onload=")
+  ) {
+    throw new Error("Unsafe WhatsApp message content detected");
+  }
+
+  return sanitized;
 }
 
 function allowOrigin(origin?: string | undefined) {
@@ -108,6 +136,8 @@ app.use(
   }),
 );
 app.use(express.json({ limit: "256kb" }));
+app.use(["/api/whatsapp/manual-send", "/api/whatsapp/lead-alert", "/api/whatsapp/typing"], messagingRateLimiter);
+app.use(["/api/whatsapp/init", "/api/whatsapp/session", "/api/whatsapp/qr", "/api/whatsapp/status"], sessionRateLimiter);
 app.use((req, res, next) => {
   if (String(req.headers["x-whatsapp-payload-encrypted"] || "").trim() === "1") {
     try {

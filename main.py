@@ -26,6 +26,8 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request,
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 from reportlab.lib.pagesizes import A4
@@ -171,6 +173,7 @@ from security import (
     WEBSOCKET_ADMIN_CONNECTION_LIMIT,
     WEBSOCKET_WIDGET_CONNECTION_LIMIT,
 )
+from slowapi_config import limiter as slowapi_limiter
 from vector_store import chunk_text, close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 from whatsapp_inbox import router as whatsapp_inbox_router
@@ -1285,6 +1288,8 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app.state.limiter = slowapi_limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 app.add_middleware(
     CORSMiddleware,
@@ -2495,17 +2500,20 @@ async def _get_client_whatsapp_status_payload(current_client: dict, request: Req
 
 
 @app.get("/api/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("30/minute")
 async def get_client_whatsapp_status(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
     return await _get_client_whatsapp_status_payload(current_client, request)
 
 
 @app.get("/api/backend/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("30/minute")
 async def get_backend_client_whatsapp_status(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
     return await _get_client_whatsapp_status_payload(current_client, request)
 
 
 @app.post("/api/client/whatsapp/init", dependencies=[Depends(rate_limit_request)])
-async def init_client_whatsapp(current_client: dict = Depends(get_current_client)) -> dict:
+@slowapi_limiter.limit("8/minute")
+async def init_client_whatsapp(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
     profile = await get_business_profile(current_client["client_id"]) or {}
     result = await _call_whatsapp_gateway(
         "POST",
@@ -2521,6 +2529,7 @@ async def init_client_whatsapp(current_client: dict = Depends(get_current_client
 
 
 @app.delete("/api/client/whatsapp/session", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("8/minute")
 async def disconnect_client_whatsapp_session(
     request: Request,
     current_client: dict = Depends(get_current_client),
@@ -2543,7 +2552,8 @@ async def disconnect_client_whatsapp_session(
 
 
 @app.get("/api/client/whatsapp/qr", dependencies=[Depends(rate_limit_request)])
-async def get_client_whatsapp_qr(current_client: dict = Depends(get_current_client)) -> dict:
+@slowapi_limiter.limit("20/minute")
+async def get_client_whatsapp_qr(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
     account = await get_whatsapp_account(current_client["client_id"])
     try:
         gateway_state = await _call_whatsapp_gateway(
@@ -2564,7 +2574,12 @@ async def get_client_whatsapp_qr(current_client: dict = Depends(get_current_clie
 
 
 @app.post("/api/client/whatsapp/lead-alert", dependencies=[Depends(rate_limit_request)])
-async def send_client_whatsapp_lead_alert(payload: WhatsAppLeadAlertPayload, current_client: dict = Depends(get_current_client)) -> dict:
+@slowapi_limiter.limit("15/minute")
+async def send_client_whatsapp_lead_alert(
+    request: Request,
+    payload: WhatsAppLeadAlertPayload,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
     safe_message = _validate_admin_text(payload.message, field_name="Lead alert message", max_length=2000)
     if not safe_message:
         raise HTTPException(status_code=400, detail="Lead alert message is required.")

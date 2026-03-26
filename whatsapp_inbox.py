@@ -28,6 +28,7 @@ from chat_memory import (
 from database import get_whatsapp_chat_setting, list_whatsapp_chat_settings, upsert_whatsapp_chat_setting
 from env_loader import load_backend_env
 from security import ensure_safe_text_input, rate_limit_request, sanitize_text
+from slowapi_config import limiter as slowapi_limiter
 from whatsapp_crypto import decrypt_whatsapp_payload, encrypt_whatsapp_payload, whatsapp_payload_encryption_enabled
 
 load_backend_env()
@@ -74,6 +75,14 @@ class WhatsAppChatPreviewPayload(BaseModel):
 def _normalize_phone(value: str | None) -> str:
     digits = "".join(character for character in str(value or "") if character.isdigit())
     return digits
+
+
+def _sanitize_whatsapp_message(value: str | None, *, field_name: str) -> str:
+    raw = str(value or "")
+    lowered = raw.lower()
+    if any(token in lowered for token in ("javascript:", "vbscript:", "data:text/html", "<script", "onerror=", "onload=")):
+        raise HTTPException(status_code=400, detail="Unsafe WhatsApp message content detected.")
+    return ensure_safe_text_input(raw, field_name=field_name, max_length=4000)
 
 
 def _require_internal_whatsapp_key(request: Request) -> None:
@@ -285,7 +294,7 @@ def _resolve_incoming_message_key(
 async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) -> dict:
     client_id = sanitize_text(payload.client_id, max_length=100) or ""
     normalized_phone = _normalize_phone(payload.phone_number)
-    safe_message = ensure_safe_text_input(payload.message, field_name="WhatsApp incoming message", max_length=4000)
+    safe_message = _sanitize_whatsapp_message(payload.message, field_name="WhatsApp incoming message")
     sender_name = sanitize_text(payload.push_name, max_length=120)
     remote_jid = sanitize_text(payload.remote_jid, max_length=120)
     raw_message_id = sanitize_text(payload.message_id, max_length=120)
@@ -365,7 +374,7 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
             user_message=safe_message,
             page_url="whatsapp",
         )
-        reply = sanitize_text(result.get("reply"), max_length=4000) or ""
+        reply = _sanitize_whatsapp_message(result.get("reply"), field_name="WhatsApp AI reply") if result.get("reply") else ""
         if not reply:
             await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
             return {"status": "stored_only", "reason": "empty_ai_reply", "message_id": message_id}
@@ -425,7 +434,9 @@ async def _handle_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload) -> 
 
 
 @router.get("/api/client/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("120/minute")
 async def get_client_whatsapp_chats(
+    request: Request,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_client: dict = Depends(get_current_client),
@@ -449,7 +460,9 @@ async def get_client_whatsapp_chats(
 
 
 @router.get("/api/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("120/minute")
 async def get_whatsapp_chats(
+    request: Request,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     current_client: dict = Depends(get_current_client),
@@ -473,7 +486,12 @@ async def get_whatsapp_chats(
 
 
 @router.get("/api/client/whatsapp/chats/{phone_number}/messages", dependencies=[Depends(rate_limit_request)])
-async def get_client_whatsapp_chat_messages(phone_number: str, current_client: dict = Depends(get_current_client)) -> dict:
+@slowapi_limiter.limit("180/minute")
+async def get_client_whatsapp_chat_messages(
+    request: Request,
+    phone_number: str,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
     normalized_phone = _normalize_phone(phone_number)
     if not normalized_phone:
         raise HTTPException(status_code=400, detail="Phone number is required.")
@@ -483,7 +501,9 @@ async def get_client_whatsapp_chat_messages(phone_number: str, current_client: d
 
 
 @router.post("/api/client/whatsapp/send-manual-message", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("24/minute")
 async def send_client_whatsapp_manual_message(
+    request: Request,
     payload: WhatsAppManualSendPayload,
     current_client: dict = Depends(get_current_client),
 ) -> dict:
@@ -491,7 +511,7 @@ async def send_client_whatsapp_manual_message(
     if not normalized_phone:
         raise HTTPException(status_code=400, detail="Phone number is required.")
 
-    safe_message = ensure_safe_text_input(payload.message, field_name="WhatsApp manual message", max_length=4000)
+    safe_message = _sanitize_whatsapp_message(payload.message, field_name="WhatsApp manual message")
     gateway_result = await _call_whatsapp_gateway(
         "POST",
         "/api/whatsapp/manual-send",
@@ -557,7 +577,9 @@ async def send_client_whatsapp_manual_message(
 
 
 @router.post("/api/client/whatsapp/bot-mode", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("30/minute")
 async def update_client_whatsapp_bot_mode(
+    request: Request,
     payload: WhatsAppBotModePayload,
     current_client: dict = Depends(get_current_client),
 ) -> dict:
@@ -572,6 +594,7 @@ async def update_client_whatsapp_bot_mode(
 
 
 @router.post("/api/internal/whatsapp/incoming", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("240/minute")
 async def receive_internal_whatsapp_incoming(request: Request) -> dict:
     _require_internal_whatsapp_key(request)
     payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
@@ -579,6 +602,7 @@ async def receive_internal_whatsapp_incoming(request: Request) -> dict:
 
 
 @router.post("/api/internal/whatsapp/chat-preview", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("360/minute")
 async def receive_internal_whatsapp_chat_preview(request: Request) -> dict:
     _require_internal_whatsapp_key(request)
     payload = WhatsAppChatPreviewPayload(**decrypt_whatsapp_payload(await request.json()))
@@ -586,6 +610,7 @@ async def receive_internal_whatsapp_chat_preview(request: Request) -> dict:
 
 
 @router.post("/api/whatsapp/webhook", dependencies=[Depends(rate_limit_request)])
+@slowapi_limiter.limit("240/minute")
 async def receive_whatsapp_webhook(request: Request) -> dict:
     payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     print(

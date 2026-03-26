@@ -16,3 +16,4 @@ beautifulsoup4
 stripe
 apscheduler>=3.10.4
 reportlab
+slowapi>=0.1.9

@@ -468,9 +468,15 @@ async function sendOutboundJob(job: OutboundJob) {
   emitQueueEvent(job, "sending");
 
   try {
-    await activateTypingIndicator(state, job.jid, 10_000);
-    await delay(randomInt(400, 1200));
-    await delay(randomInt(300, 700));
+    if (job.kind === "ai_reply") {
+      const totalDelayMs = randomInt(5_000, 15_000);
+      const preTypingDelayMs = Math.max(totalDelayMs - 2_000, 0);
+      if (preTypingDelayMs > 0) {
+        await delay(preTypingDelayMs);
+      }
+      await activateTypingIndicator(state, job.jid, 4_000);
+      await delay(2_000);
+    }
     await state.socket.sendMessage(job.jid, { text: job.text });
     stopTypingIndicatorForJid(state, job.jid);
     gatewayLogger.info(
@@ -944,6 +950,10 @@ export function attachSocketServer(io: Server) {
       clientId,
       queueProvider: outboundQueue ? "bullmq" : "memory",
       connectedAt: new Date().toISOString(),
+    });
+    socket.on("disconnect", (reason) => {
+      gatewayLogger.debug({ clientId, socketId: socket.id, reason }, "WhatsApp realtime client disconnected");
+      socket.removeAllListeners();
     });
   });
 }
