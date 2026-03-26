@@ -77,6 +77,7 @@ from chat_memory import (
     delete_cache_value,
     delete_cache_values,
     get_active_session_summary,
+    get_ai_pause_until,
     get_human_last_active,
     get_human_mode,
     get_human_owner,
@@ -87,6 +88,7 @@ from chat_memory import (
     mark_human_activity,
     register_active_session,
     release_human_owner,
+    set_ai_pause,
     set_cache_value,
     set_current_page,
     set_handover_request,
@@ -195,6 +197,7 @@ READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
 LIVE_CHAT_SNAPSHOT_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
+LIVE_CHAT_ADMIN_PAUSE_SECONDS = 30 * 60
 HUMAN_MODE_IDLE_TIMEOUT_SECONDS = int(os.getenv("HUMAN_MODE_IDLE_TIMEOUT_SECONDS", "120"))
 HUMAN_MODE_AUTO_RESUME_ENABLED = os.getenv("HUMAN_MODE_AUTO_RESUME_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
@@ -529,6 +532,52 @@ def _sanitize_page_url(value: str | None) -> str:
     if query:
         sanitized = f"{sanitized}?{query}"
     return sanitize_text(sanitized, max_length=255) or ""
+
+
+def _parse_browser_os(user_agent: str | None) -> tuple[str, str]:
+    raw = (user_agent or "").strip().lower()
+    if not raw:
+        return "Unknown browser", "Unknown OS"
+
+    browser = "Unknown browser"
+    os_name = "Unknown OS"
+
+    if "edg/" in raw:
+        browser = "Edge"
+    elif "chrome/" in raw and "edg/" not in raw:
+        browser = "Chrome"
+    elif "safari/" in raw and "chrome/" not in raw:
+        browser = "Safari"
+    elif "firefox/" in raw:
+        browser = "Firefox"
+    elif "opr/" in raw or "opera" in raw:
+        browser = "Opera"
+
+    if "windows" in raw:
+        os_name = "Windows"
+    elif "android" in raw:
+        os_name = "Android"
+    elif "iphone" in raw or "ipad" in raw or "ios" in raw:
+        os_name = "iOS"
+    elif "mac os x" in raw or "macintosh" in raw:
+        os_name = "macOS"
+    elif "linux" in raw:
+        os_name = "Linux"
+
+    return browser, os_name
+
+
+def _resolve_geo_location(headers: Any) -> str:
+    country = sanitize_text(
+        headers.get("cf-ipcountry")
+        or headers.get("x-vercel-ip-country")
+        or headers.get("x-country-code"),
+        max_length=32,
+    )
+    region = sanitize_text(headers.get("x-vercel-ip-country-region"), max_length=64)
+    city = sanitize_text(headers.get("x-vercel-ip-city"), max_length=80)
+    parts = [part for part in [city, region, country] if part]
+    return ", ".join(parts[:3]) or "Unknown"
 
 
 def _looks_like_jpeg(file_bytes: bytes) -> bool:
@@ -2058,9 +2107,11 @@ async def _send_live_chat_admin_message(
             return existing_payload
 
     event_timestamp = datetime.now(timezone.utc).isoformat()
+    pause_until = (datetime.now(timezone.utc) + timedelta(seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS)).isoformat()
     await set_human_mode(safe_session_id, True)
     await mark_human_activity(safe_session_id)
     await set_handover_request(safe_session_id, False)
+    await set_ai_pause(safe_session_id, pause_until, actor_label=actor_label)
     await append_message(
         safe_session_id,
         "assistant",
@@ -3043,8 +3094,10 @@ async def takeover_session(payload: SessionPayload, request: Request, current_cl
     if not actor_id:
         raise HTTPException(status_code=400, detail="Live actor identity is required.")
     await _ensure_human_owner_access(payload.session_id, actor_id, actor_label, allow_claim=True)
+    pause_until = (datetime.now(timezone.utc) + timedelta(seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS)).isoformat()
     await set_human_mode(payload.session_id, True)
     await claim_human_owner(payload.session_id, actor_id, actor_label)
+    await set_ai_pause(payload.session_id, pause_until, actor_label=actor_label)
     system_message = "An agent has joined the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
     
@@ -3063,6 +3116,7 @@ async def release_session(payload: SessionPayload, request: Request, current_cli
     await _ensure_human_owner_access(payload.session_id, actor_id, actor_label, allow_claim=False)
     await set_human_mode(payload.session_id, False)
     await release_human_owner(payload.session_id)
+    await set_ai_pause(payload.session_id, None, actor_label=actor_label)
     system_message = "The AI assistant has resumed the chat."
     await append_message(payload.session_id, "system", system_message, {"channel": "system"})
     
@@ -3391,10 +3445,26 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         await release_websocket_slot("widget-session", safe_session_id)
         return
     client_ip = websocket.client.host if websocket.client else "unknown"
+    user_agent = sanitize_text(websocket.headers.get("user-agent"), max_length=255)
+    browser_name, os_name = _parse_browser_os(user_agent)
+    geo_location = _resolve_geo_location(websocket.headers)
+    if not await reserve_websocket_slot("widget-ip", client_ip, 5):
+        await websocket.close(code=1013)
+        await release_websocket_slot("widget-session", safe_session_id)
+        return
     VISITOR_CONNECTIONS[safe_session_id] = websocket
     VISITOR_CLIENTS[safe_session_id] = client_id
     try:
-        await register_active_session(client_id, safe_session_id, "widget", client_ip=client_ip)
+        await register_active_session(
+            client_id,
+            safe_session_id,
+            "widget",
+            client_ip=client_ip,
+            user_agent=user_agent,
+            browser_name=browser_name,
+            os_name=os_name,
+            geo_location=geo_location,
+        )
         await delete_cache_values([_cache_key_client_dashboard(client_id)])
         await _broadcast_session_delta(client_id, safe_session_id)
         await append_message(safe_session_id, "system", "Connected to AI agent.", {"channel": "system"})
@@ -3433,7 +3503,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         logger.exception("Page view sync failed for client %s session %s.", client_id, safe_session_id)
                     continue
 
-                user_message = sanitize_text(payload.get("message"), max_length=4000)
+                user_message = ensure_safe_text_input(payload.get("message"), field_name="Widget live chat message", max_length=4000)
                 if not user_message:
                     continue
                 event_timestamp = datetime.now(timezone.utc).isoformat()
@@ -3469,18 +3539,24 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
 
                 try:
                     human_mode = await get_human_mode(safe_session_id)
+                    ai_pause_until = await get_ai_pause_until(safe_session_id)
                 except Exception:  # noqa: BLE001
                     logger.exception("Human mode lookup failed for client %s session %s.", client_id, safe_session_id)
                     human_mode = False
+                    ai_pause_until = None
 
                 if human_mode:
                     human_mode_active = True
+                    parsed_pause_until = _parse_iso_datetime(ai_pause_until)
                     try:
                         last_human_active = await get_human_last_active(safe_session_id)
                         parsed_last_human_active = _parse_iso_datetime(last_human_active)
+                        pause_expired = parsed_pause_until is not None and parsed_pause_until <= datetime.now(timezone.utc)
+                        if pause_expired:
+                            human_mode_active = False
                         if parsed_last_human_active is not None:
                             idle_seconds = (datetime.now(timezone.utc) - parsed_last_human_active).total_seconds()
-                            if idle_seconds >= HUMAN_MODE_IDLE_TIMEOUT_SECONDS:
+                            if idle_seconds >= HUMAN_MODE_IDLE_TIMEOUT_SECONDS and (pause_expired or parsed_pause_until is None):
                                 human_mode_active = False
                     except Exception:  # noqa: BLE001
                         logger.exception("Human mode idle check failed for client %s session %s.", client_id, safe_session_id)
@@ -3496,6 +3572,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                                 await set_human_mode(safe_session_id, False)
                                 await set_handover_request(safe_session_id, False)
                                 await release_human_owner(safe_session_id)
+                                await set_ai_pause(safe_session_id, None)
                                 auto_resume_message = "The AI assistant has resumed because the human agent was inactive."
                                 await append_message(safe_session_id, "system", auto_resume_message, {"channel": "system"})
                                 await _broadcast_to_admins(
@@ -3631,6 +3708,7 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         VISITOR_CONNECTIONS.pop(safe_session_id, None)
         VISITOR_CLIENTS.pop(safe_session_id, None)
         await release_websocket_slot("widget-session", safe_session_id)
+        await release_websocket_slot("widget-ip", client_ip)
         try:
             await unregister_active_session(client_id, safe_session_id)
             await delete_cache_values([_cache_key_client_dashboard(client_id)])
@@ -3704,10 +3782,12 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                         ticket_payload.get("actor_label"),
                         allow_claim=True,
                     )
+                    pause_until = (datetime.now(timezone.utc) + timedelta(seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS)).isoformat()
                     await set_human_mode(session_id, True)
                     await set_handover_request(session_id, False)
                     await mark_human_activity(session_id)
                     await claim_human_owner(session_id, ticket_payload["actor_id"], ticket_payload.get("actor_label"))
+                    await set_ai_pause(session_id, pause_until, actor_label=ticket_payload.get("actor_label"))
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp}, client_id=client_id)
                     await _broadcast_to_admins(
@@ -3728,6 +3808,7 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                     await set_human_mode(session_id, False)
                     await set_handover_request(session_id, False)
                     await release_human_owner(session_id)
+                    await set_ai_pause(session_id, None, actor_label=ticket_payload.get("actor_label"))
                     await append_message(session_id, "system", system_message, {"channel": "system"})
                     await _notify_visitor(session_id, {"type": "assistant", "content": system_message, "createdAt": event_timestamp}, client_id=client_id)
                     await _broadcast_to_admins(

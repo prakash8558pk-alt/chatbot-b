@@ -299,6 +299,16 @@ async def _build_session_summary(client_id: str, session_id: str) -> dict[str, A
 
     normalized["session_id"] = session_id
     normalized["human_mode"] = _truthy_flag(normalized.get("human_mode"))
+    started_at = _normalize_value(normalized.get("started_at"))
+    if isinstance(started_at, str) and started_at:
+        try:
+            started_at_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
+            normalized["time_on_site_seconds"] = max(int((datetime.now(timezone.utc) - started_at_dt).total_seconds()), 0)
+        except ValueError:
+            normalized["time_on_site_seconds"] = 0
+    else:
+        normalized["time_on_site_seconds"] = 0
+    normalized["ai_paused"] = _truthy_flag(normalized.get("human_mode"))
     return normalized
 
 
@@ -313,6 +323,10 @@ async def register_active_session(
     session_id: str,
     channel: str = "widget",
     client_ip: str | None = None,
+    user_agent: str | None = None,
+    browser_name: str | None = None,
+    os_name: str | None = None,
+    geo_location: str | None = None,
 ) -> None:
     if redis is None:
         return
@@ -330,6 +344,11 @@ async def register_active_session(
             "session_id": session_id,
             "channel": channel,
             "client_ip": client_ip or "unknown",
+            "user_agent": user_agent or "",
+            "browser_name": browser_name or "",
+            "os_name": os_name or "",
+            "geo_location": geo_location or "",
+            "started_at": datetime.now(timezone.utc).isoformat(),
             "last_seen": datetime.now(timezone.utc).isoformat(),
             "human_mode": "0",
             **hydrated_fields,
@@ -454,6 +473,29 @@ async def release_human_owner(session_id: str) -> None:
         },
     )
     await _touch_session_ttl(session_id)
+
+
+async def set_ai_pause(session_id: str, paused_until: str | None, *, actor_label: str | None = None) -> None:
+    if redis is None:
+        return
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "ai_paused_until": paused_until or "",
+            "ai_status": "paused" if paused_until else "active",
+            "ai_paused_by": actor_label or "",
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+
+
+async def get_ai_pause_until(session_id: str) -> str | None:
+    if redis is None:
+        return None
+    value = await redis.hget(_meta_key(session_id), "ai_paused_until")
+    value = _normalize_value(value)
+    return value if isinstance(value, str) and value else None
 
 
 async def get_human_owner(session_id: str) -> dict[str, Any]:
