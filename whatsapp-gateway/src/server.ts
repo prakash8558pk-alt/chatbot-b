@@ -8,6 +8,7 @@ import { Server } from "socket.io";
 
 import {
   attachSocketServer,
+  disconnectWhatsApp,
   decryptIncomingGatewayPayload,
   gatewayLogger,
   getWhatsAppConnectionState,
@@ -215,6 +216,29 @@ app.get("/api/whatsapp/status", async (req, res) => {
     gatewayLogger.error({ error }, "WhatsApp status failed");
     return res.status(500).json({
       error: "Failed to fetch WhatsApp status",
+      details: error?.message || "Unknown error",
+    });
+  }
+});
+
+app.delete("/api/whatsapp/session", async (req, res) => {
+  try {
+    const validated = validatePayload(requestBodySchemas.init, req.body);
+    if (validated.error || !validated.value) {
+      return res.status(400).json({ error: validated.error || "Invalid payload" });
+    }
+
+    const clientId = ensureSafeText(validated.value.clientId, 100);
+    const item = await disconnectWhatsApp(clientId);
+    return res.json({
+      ok: true,
+      item,
+      message: "WhatsApp session disconnected. Scan a fresh QR to reconnect.",
+    });
+  } catch (error: any) {
+    gatewayLogger.error({ error }, "WhatsApp disconnect failed");
+    return res.status(500).json({
+      error: "Failed to disconnect WhatsApp session",
       details: error?.message || "Unknown error",
     });
   }

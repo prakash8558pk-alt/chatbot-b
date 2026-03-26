@@ -1033,6 +1033,25 @@ export async function getWhatsAppConnectionState(clientId: string) {
   };
 }
 
+export async function disconnectWhatsApp(clientId: string) {
+  const state = getOrCreateState(clientId);
+  await resetStateSession(state, { removeSession: true });
+  state.lastError = "WhatsApp disconnected by admin. Reconnect to generate a fresh QR.";
+  await syncStatusToBackend(state);
+  emitStatus(state);
+
+  return {
+    clientId: state.clientId,
+    status: "disconnected",
+    connected: false,
+    phone: null,
+    qrAvailable: false,
+    lastQrAt: null,
+    lastError: state.lastError,
+    queueProvider: outboundQueue ? "bullmq" : "memory",
+  };
+}
+
 export async function sendLeadAlert(clientId: string, message: string, phoneNumber?: string | null) {
   const state = await initializeWhatsApp(clientId);
   const normalizedTarget = withCountryCode(phoneNumber || state.ownNumber || state.phone, state.ownNumber || state.phone);

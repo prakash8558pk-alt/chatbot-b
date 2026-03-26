@@ -2520,6 +2520,28 @@ async def init_client_whatsapp(current_client: dict = Depends(get_current_client
     return {"item": result}
 
 
+@app.delete("/api/client/whatsapp/session", dependencies=[Depends(rate_limit_request)])
+async def disconnect_client_whatsapp_session(
+    request: Request,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    result = await _call_whatsapp_gateway(
+        "DELETE",
+        "/api/whatsapp/session",
+        json_body={"clientId": current_client["client_id"]},
+        extra_headers=_build_gateway_forward_headers(request),
+    )
+    await upsert_whatsapp_account(
+        current_client["client_id"],
+        connection_status="disconnected",
+        connected_phone=None,
+        qr_available=False,
+        last_error="WhatsApp disconnected by admin. Reconnect to generate a fresh QR.",
+    )
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": result}
+
+
 @app.get("/api/client/whatsapp/qr", dependencies=[Depends(rate_limit_request)])
 async def get_client_whatsapp_qr(current_client: dict = Depends(get_current_client)) -> dict:
     account = await get_whatsapp_account(current_client["client_id"])
