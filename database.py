@@ -75,7 +75,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("whatsapp_accounts", "qr_available"): "ALTER TABLE whatsapp_accounts ADD COLUMN qr_available INTEGER NOT NULL DEFAULT 0",
     ("whatsapp_accounts", "last_qr_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_qr_at TEXT",
     ("whatsapp_accounts", "last_error"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_error TEXT",
-    ("whatsapp_accounts", "updated_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
+    ("whatsapp_accounts", "updated_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN updated_at TEXT",
 }
 
 
