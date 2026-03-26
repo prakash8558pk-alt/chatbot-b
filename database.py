@@ -851,12 +851,17 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
 
     conditions: list[str] = []
     params: list[str] = []
+    normalized_last_ten = last_ten_digits
     if "phone_number" in columns:
         conditions.extend("phone_number = ?" for _ in deduped_candidates)
         params.extend(deduped_candidates)
+        conditions.append("substr(replace(replace(replace(phone_number, '+', ''), ' ', ''), '-', ''), -10) = ?")
+        params.append(normalized_last_ten)
     if "phone" in columns:
         conditions.extend("phone = ?" for _ in deduped_candidates)
         params.extend(deduped_candidates)
+        conditions.append("substr(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), -10) = ?")
+        params.append(normalized_last_ten)
     if not conditions:
         return None
     return await fetch_one(f"SELECT * FROM clients WHERE {' OR '.join(conditions)} LIMIT 1", tuple(params))
