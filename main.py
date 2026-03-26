@@ -450,6 +450,9 @@ def _normalize_widget_session_id(value: str | None) -> str:
 
 
 def _extract_widget_session_token(request: Request, fallback: str | None = None) -> str:
+    authorization = (request.headers.get("authorization") or "").strip()
+    if authorization.lower().startswith("bearer "):
+        return sanitize_text(authorization[7:].strip(), max_length=2048) or ""
     header_token = (request.headers.get("x-widget-session-token") or "").strip()
     if header_token:
         return header_token
@@ -3468,12 +3471,6 @@ async def generate_whatsapp_ai_reply(payload: WhatsAppInboundPayload, request: R
 
 @app.websocket("/ws/chat/{client_id}/{session_id}")
 async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, token: str = Query(default="")) -> None:
-    try:
-        safe_session_id = _require_widget_session(client_id, session_id, token)
-    except HTTPException:
-        await websocket.close(code=1008)
-        return
-
     current_client = await get_client_by_id(client_id)
     if not current_client:
         await websocket.close(code=1008)
@@ -3483,6 +3480,22 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
     except HTTPException:
         await websocket.close(code=1008)
         return
+
+    await websocket.accept()
+    try:
+        raw_auth_message = await asyncio.wait_for(websocket.receive_text(), timeout=5)
+        ensure_websocket_message_size(raw_auth_message)
+        auth_payload = json.loads(raw_auth_message)
+        if not isinstance(auth_payload, dict) or auth_payload.get("type") != "auth":
+            raise HTTPException(status_code=401, detail="Widget auth payload is required.")
+        widget_token = sanitize_text(auth_payload.get("token") or auth_payload.get("sessionToken") or token, max_length=2048) or ""
+        safe_session_id = _require_widget_session(client_id, session_id, widget_token)
+        initial_page_url = _sanitize_page_url(auth_payload.get("pageUrl", ""))
+    except (asyncio.TimeoutError, json.JSONDecodeError, HTTPException):
+        await _safe_send(websocket, {"type": "auth_error", "content": "Widget authentication failed."})
+        await websocket.close(code=1008)
+        return
+
     client_ip = websocket.client.host if websocket.client else "unknown"
     user_agent = sanitize_text(websocket.headers.get("user-agent"), max_length=255)
     browser_name, os_name = _parse_browser_os(user_agent)
@@ -3500,7 +3513,6 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         await websocket.close(code=1013)
         await release_websocket_slot("widget-session", safe_session_id)
         return
-    await websocket.accept()
     _cancel_session_disconnect_task(client_id, safe_session_id)
     VISITOR_CONNECTIONS[safe_session_id] = websocket
     VISITOR_CLIENTS[safe_session_id] = client_id
@@ -3515,10 +3527,20 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
             os_name=os_name,
             geo_location=geo_location,
         )
+        if initial_page_url:
+            await set_current_page(safe_session_id, initial_page_url)
         await delete_cache_values([_cache_key_client_dashboard(client_id)])
         await _broadcast_session_delta(client_id, safe_session_id)
+        await _safe_send(websocket, {"type": "auth_ok", "sessionId": safe_session_id})
     except Exception:  # noqa: BLE001
         logger.exception("Widget websocket setup failed for client %s session %s.", client_id, safe_session_id)
+        await _safe_send(websocket, {"type": "auth_error", "content": "Widget session setup failed."})
+        await websocket.close(code=1011)
+        await release_websocket_slot("widget-session", safe_session_id)
+        await release_websocket_slot("widget-ip", client_ip)
+        VISITOR_CONNECTIONS.pop(safe_session_id, None)
+        VISITOR_CLIENTS.pop(safe_session_id, None)
+        return
 
     try:
         while True:
@@ -3535,8 +3557,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                     payload = {"type": "message", "message": raw_message}
 
                 message_type = payload.get("type", "message")
-                if message_type not in {"message", "ping", "page_view", "typing"}:
+                if message_type not in {"message", "ping", "page_view", "typing", "auth"}:
                     await _safe_send(websocket, {"type": "system", "content": "Unsupported widget event."})
+                    continue
+
+                if message_type == "auth":
                     continue
 
                 if message_type == "ping":
