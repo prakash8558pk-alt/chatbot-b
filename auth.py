@@ -44,7 +44,12 @@ from env_loader import load_backend_env
 load_backend_env()
 
 DEFAULT_JWT_SECRET = "change-this-secret-in-production"
-JWT_SECRET = os.getenv("JWT_SECRET", DEFAULT_JWT_SECRET)
+JWT_SECRET = (
+    os.getenv("JWT_SECRET")
+    or os.getenv("AUTH_SECRET")
+    or os.getenv("NEXTAUTH_SECRET")
+    or DEFAULT_JWT_SECRET
+)
 JWT_ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", str(60 * 24)))
 REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("JWT_REFRESH_EXPIRE_DAYS", "30"))

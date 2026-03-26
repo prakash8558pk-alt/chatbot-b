@@ -70,6 +70,12 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
     ("clients", "updated_at"): "ALTER TABLE clients ADD COLUMN updated_at TEXT",
+    ("whatsapp_accounts", "connection_status"): "ALTER TABLE whatsapp_accounts ADD COLUMN connection_status TEXT NOT NULL DEFAULT 'disconnected'",
+    ("whatsapp_accounts", "connected_phone"): "ALTER TABLE whatsapp_accounts ADD COLUMN connected_phone TEXT",
+    ("whatsapp_accounts", "qr_available"): "ALTER TABLE whatsapp_accounts ADD COLUMN qr_available INTEGER NOT NULL DEFAULT 0",
+    ("whatsapp_accounts", "last_qr_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_qr_at TEXT",
+    ("whatsapp_accounts", "last_error"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_error TEXT",
+    ("whatsapp_accounts", "updated_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP",
 }
 
 
@@ -625,6 +631,12 @@ async def init_db() -> None:
         )
         """
     )
+    await _ensure_column("whatsapp_accounts", "connection_status")
+    await _ensure_column("whatsapp_accounts", "connected_phone")
+    await _ensure_column("whatsapp_accounts", "qr_available")
+    await _ensure_column("whatsapp_accounts", "last_qr_at")
+    await _ensure_column("whatsapp_accounts", "last_error")
+    await _ensure_column("whatsapp_accounts", "updated_at")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS client_billing (
@@ -1749,6 +1761,12 @@ async def upsert_whatsapp_account(
     last_qr_at: str | None = None,
     last_error: str | None = None,
 ) -> dict[str, Any] | None:
+    await _ensure_column("whatsapp_accounts", "connection_status")
+    await _ensure_column("whatsapp_accounts", "connected_phone")
+    await _ensure_column("whatsapp_accounts", "qr_available")
+    await _ensure_column("whatsapp_accounts", "last_qr_at")
+    await _ensure_column("whatsapp_accounts", "last_error")
+    await _ensure_column("whatsapp_accounts", "updated_at")
     await execute(
         """
         INSERT INTO whatsapp_accounts (
