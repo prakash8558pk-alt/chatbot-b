@@ -1,6 +1,6 @@
 fastapi
 uvicorn[standard]
-python-dotenv
+python-dotenv>=1.0.1
 libsql-client
 python-jose[cryptography]
 email-validator
@@ -14,5 +14,5 @@ cloudinary
 python-multipart
 beautifulsoup4
 stripe
-apscheduler
+apscheduler>=3.10.4
 reportlab
