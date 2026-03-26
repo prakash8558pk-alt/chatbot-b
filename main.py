@@ -3,7 +3,11 @@ import json
 import os
 import inspect
 import asyncio
+import base64
+import hashlib
+import hmac
 import logging
+import time
 import uuid
 from io import BytesIO, StringIO
 from contextlib import asynccontextmanager
@@ -170,6 +174,7 @@ from security import (
 from vector_store import chunk_text, close_vector_resources, delete_knowledge_record, embed_knowledge, update_knowledge_record
 from whatsapp import router as whatsapp_router
 from whatsapp_inbox import router as whatsapp_inbox_router
+from whatsapp_crypto import decrypt_whatsapp_payload, encrypt_whatsapp_payload, whatsapp_payload_encryption_enabled
 
 load_backend_env()
 logger = logging.getLogger(__name__)
@@ -191,6 +196,7 @@ HUMAN_MODE_IDLE_TIMEOUT_SECONDS = int(os.getenv("HUMAN_MODE_IDLE_TIMEOUT_SECONDS
 HUMAN_MODE_AUTO_RESUME_ENABLED = os.getenv("HUMAN_MODE_AUTO_RESUME_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
 WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
+WHATSAPP_SOCKET_TOKEN_TTL_SECONDS = 60 * 10
 KNOWLEDGE_CRAWLER_ENABLED = os.getenv("KNOWLEDGE_CRAWLER_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 
 
@@ -705,6 +711,34 @@ def _get_whatsapp_gateway_key() -> str:
     return (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
 
 
+def _urlsafe_b64encode(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).decode("utf-8").rstrip("=")
+
+
+def _get_whatsapp_socket_secret() -> str:
+    return (
+        os.getenv("WHATSAPP_SOCKET_SECRET")
+        or os.getenv("WHATSAPP_INTERNAL_SECRET")
+        or os.getenv("AUTH_SECRET")
+        or os.getenv("NEXTAUTH_SECRET")
+        or os.getenv("JWT_SECRET")
+        or ""
+    ).strip()
+
+
+def _build_whatsapp_socket_token(client_id: str) -> str:
+    secret = _get_whatsapp_socket_secret()
+    if not secret:
+        return ""
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    if not safe_client_id:
+        return ""
+    expires_at = int(time.time()) + WHATSAPP_SOCKET_TOKEN_TTL_SECONDS
+    payload = f"{safe_client_id}:{expires_at}"
+    signature = hmac.new(secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).digest()
+    return _urlsafe_b64encode(f"{safe_client_id}:{expires_at}:{_urlsafe_b64encode(signature)}".encode("utf-8"))
+
+
 def _format_whatsapp_gateway_error(response: httpx.Response, data: Any) -> str:
     raw_detail = ""
     if isinstance(data, dict):
@@ -734,9 +768,12 @@ async def _call_whatsapp_gateway(
     gateway_key = _get_whatsapp_gateway_key()
     if gateway_key:
         headers["x-gateway-key"] = gateway_key
+    payload = encrypt_whatsapp_payload(json_body)
+    if json_body is not None and whatsapp_payload_encryption_enabled():
+        headers["x-whatsapp-payload-encrypted"] = "1"
     try:
         async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
-            response = await client.request(method, url, params=params, json=json_body, headers=headers)
+            response = await client.request(method, url, params=params, json=payload, headers=headers)
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
@@ -1257,6 +1294,7 @@ async def add_security_headers(request: Request, call_next):
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
 
     if path.startswith("/api/") or path in {"/health"}:
         response.headers.setdefault("X-Robots-Tag", "noindex, nofollow, noarchive, nosnippet")
@@ -2404,6 +2442,11 @@ async def get_client_whatsapp_status(current_client: dict = Depends(get_current_
         )
         item = _serialize_whatsapp_account(account, gateway_state)
         item["gateway_reachable"] = True
+        item["realtime"] = {
+            "socket_url": _get_whatsapp_gateway_url(),
+            "socket_token": _build_whatsapp_socket_token(current_client["client_id"]),
+            "client_id": current_client["client_id"],
+        }
         return {"item": item}
     except HTTPException as exc:
         if exc.status_code < 500:
@@ -2411,11 +2454,21 @@ async def get_client_whatsapp_status(current_client: dict = Depends(get_current_
         account_payload = _serialize_whatsapp_account(locals().get("account"))
         account_payload["gateway_reachable"] = False
         account_payload["last_error"] = sanitize_text(str(exc.detail), max_length=500) or account_payload.get("last_error")
+        account_payload["realtime"] = {
+            "socket_url": _get_whatsapp_gateway_url(),
+            "socket_token": _build_whatsapp_socket_token(current_client["client_id"]),
+            "client_id": current_client["client_id"],
+        }
         return {"item": account_payload}
     except Exception as exc:
         account_payload = _serialize_whatsapp_account(locals().get("account"))
         account_payload["gateway_reachable"] = False
         account_payload["last_error"] = sanitize_text(str(exc), max_length=500) or account_payload.get("last_error")
+        account_payload["realtime"] = {
+            "socket_url": _get_whatsapp_gateway_url(),
+            "socket_token": _build_whatsapp_socket_token(current_client["client_id"]),
+            "client_id": current_client["client_id"],
+        }
         return {"item": account_payload}
 
 
@@ -3193,8 +3246,10 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
 
 
 @app.post("/api/internal/whatsapp/status-sync")
-async def sync_whatsapp_status(payload: WhatsAppStatusSyncPayload, request: Request) -> dict:
+async def sync_whatsapp_status(request: Request) -> dict:
     _require_internal_whatsapp_key(request)
+    raw_payload = await request.json()
+    payload = WhatsAppStatusSyncPayload(**decrypt_whatsapp_payload(raw_payload))
     item = await upsert_whatsapp_account(
         sanitize_text(payload.client_id, max_length=100) or "",
         connection_status=sanitize_text(payload.status, max_length=40) or "disconnected",

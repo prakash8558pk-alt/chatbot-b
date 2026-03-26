@@ -8,10 +8,15 @@
   },
   "dependencies": {
     "@whiskeysockets/baileys": "^6.7.18",
+    "bullmq": "^5.71.1",
     "cors": "^2.8.5",
     "express": "^4.21.2",
+    "helmet": "^8.1.0",
+    "ioredis": "^5.10.1",
+    "joi": "^18.1.1",
     "pino": "^9.9.4",
-    "qrcode": "^1.5.4"
+    "qrcode": "^1.5.4",
+    "socket.io": "^4.8.3"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",

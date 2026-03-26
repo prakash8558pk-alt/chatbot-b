@@ -28,6 +28,7 @@ from chat_memory import (
 from database import get_whatsapp_chat_setting, list_whatsapp_chat_settings, upsert_whatsapp_chat_setting
 from env_loader import load_backend_env
 from security import ensure_safe_text_input, rate_limit_request, sanitize_text
+from whatsapp_crypto import decrypt_whatsapp_payload, encrypt_whatsapp_payload, whatsapp_payload_encryption_enabled
 
 load_backend_env()
 
@@ -40,6 +41,7 @@ HUMAN_TAKEOVER_SECONDS = 20 * 60
 class WhatsAppManualSendPayload(BaseModel):
     phone_number: str
     message: str
+    client_message_id: str | None = None
 
 
 class WhatsAppBotModePayload(BaseModel):
@@ -160,7 +162,10 @@ async def _call_whatsapp_gateway(
 
     try:
         async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
-            response = await client.request(method, url, params=params, json=json_body, headers=headers)
+            payload = encrypt_whatsapp_payload(json_body)
+            if json_body is not None and whatsapp_payload_encryption_enabled():
+                headers["x-whatsapp-payload-encrypted"] = "1"
+            response = await client.request(method, url, params=params, json=payload, headers=headers)
     except httpx.RequestError as exc:
         raise HTTPException(
             status_code=503,
@@ -181,12 +186,15 @@ async def _call_whatsapp_gateway(
 def _serialize_message(item: dict[str, Any]) -> dict[str, Any]:
     direction = sanitize_text(item.get("direction"), max_length=20) or "incoming"
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    delivery_status = sanitize_text(metadata.get("delivery_status"), max_length=20) or ("delivered" if direction == "outgoing" else "")
     return {
         "id": f"{direction}:{sanitize_text(item.get('created_at'), max_length=80) or datetime.now(timezone.utc).isoformat()}",
         "direction": direction,
         "content": sanitize_text(item.get("content"), max_length=4000) or "",
         "created_at": sanitize_text(item.get("created_at"), max_length=80),
         "sender_type": sanitize_text(metadata.get("sender_type"), max_length=40) or ("human" if direction == "outgoing" else "visitor"),
+        "delivery_status": delivery_status or None,
+        "client_message_id": sanitize_text(metadata.get("client_message_id"), max_length=120) or None,
     }
 
 
@@ -370,6 +378,7 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
                 "phoneNumber": normalized_phone,
                 "message": reply,
                 "kind": "ai_reply",
+                "messageId": f"ai:{client_id}:{normalized_phone}:{message_id}",
             },
         )
         await append_whatsapp_message(
@@ -491,6 +500,7 @@ async def send_client_whatsapp_manual_message(
             "phoneNumber": normalized_phone,
             "message": safe_message,
             "kind": "manual_reply",
+            "messageId": sanitize_text(payload.client_message_id, max_length=120),
         },
     )
 
@@ -512,7 +522,11 @@ async def send_client_whatsapp_manual_message(
             direction="outgoing",
             content=safe_message,
             created_at=created_at,
-            metadata={"sender_type": "human"},
+            metadata={
+                "sender_type": "human",
+                "client_message_id": sanitize_text(payload.client_message_id, max_length=120),
+                "delivery_status": "pending",
+            },
         )
         takeover_until = await set_whatsapp_human_takeover(
             current_client["client_id"],
@@ -558,19 +572,22 @@ async def update_client_whatsapp_bot_mode(
 
 
 @router.post("/api/internal/whatsapp/incoming", dependencies=[Depends(rate_limit_request)])
-async def receive_internal_whatsapp_incoming(payload: WhatsAppIncomingPayload, request: Request) -> dict:
+async def receive_internal_whatsapp_incoming(request: Request) -> dict:
     _require_internal_whatsapp_key(request)
+    payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_incoming_whatsapp_message(payload)
 
 
 @router.post("/api/internal/whatsapp/chat-preview", dependencies=[Depends(rate_limit_request)])
-async def receive_internal_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload, request: Request) -> dict:
+async def receive_internal_whatsapp_chat_preview(request: Request) -> dict:
     _require_internal_whatsapp_key(request)
+    payload = WhatsAppChatPreviewPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_whatsapp_chat_preview(payload)
 
 
 @router.post("/api/whatsapp/webhook", dependencies=[Depends(rate_limit_request)])
-async def receive_whatsapp_webhook(payload: WhatsAppIncomingPayload, request: Request) -> dict:
+async def receive_whatsapp_webhook(request: Request) -> dict:
+    payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     print(
         "[FASTAPI WEBHOOK RECEIVED]",
         {

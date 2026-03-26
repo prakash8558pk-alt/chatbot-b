@@ -1,5 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+
 import makeWASocket, {
   Browsers,
   DisconnectReason,
@@ -8,13 +10,19 @@ import makeWASocket, {
   useMultiFileAuthState,
   type WASocket,
 } from "@whiskeysockets/baileys";
-import QRCode from "qrcode";
+import { Queue, Worker } from "bullmq";
+import { Redis } from "ioredis";
 import pino from "pino";
+import QRCode from "qrcode";
+import type { Server, Socket } from "socket.io";
 
 type OutboundJob = {
+  clientId: string;
   jid: string;
+  phoneNumber: string;
   text: string;
   kind: "ai_reply" | "lead_alert" | "manual_reply";
+  clientMessageId?: string | null;
 };
 
 type InboundJob = {
@@ -52,19 +60,111 @@ type InitializeOptions = {
   forceNewSession?: boolean;
 };
 
-const logger = pino({ level: process.env.WHATSAPP_LOG_LEVEL || "info" });
+const gatewayLogger = pino({
+  level: process.env.WHATSAPP_LOG_LEVEL || "info",
+  base: { service: "trainingai-whatsapp-gateway" },
+});
+
 const sessions = new Map<string, GatewayState>();
+let socketServer: Server | null = null;
 const SESSION_ROOT =
   process.env.WHATSAPP_SESSION_DIR ||
-  // Render mounts the persistent disk at /opt/render/project/src/.session-store,
-  // while this service runs from /opt/render/project/src/whatsapp-gateway.
-  // Use the mounted parent path so Baileys auth survives deploys/restarts.
   (process.env.RENDER
     ? path.join("/opt/render/project/src", ".session-store", "whatsapp")
     : path.join(process.cwd(), ".session-store", "whatsapp"));
 const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const INTERNAL_SECRET = (process.env.WHATSAPP_INTERNAL_SECRET || "").trim();
 const GATEWAY_KEY = (process.env.WHATSAPP_GATEWAY_KEY || "").trim();
+const SOCKET_SECRET =
+  (process.env.WHATSAPP_SOCKET_SECRET ||
+    process.env.WHATSAPP_INTERNAL_SECRET ||
+    process.env.AUTH_SECRET ||
+    process.env.NEXTAUTH_SECRET ||
+    process.env.JWT_SECRET ||
+    "").trim();
+const PAYLOAD_ENCRYPTION_SECRET = (process.env.WHATSAPP_PAYLOAD_ENCRYPTION_KEY || "").trim();
+const OUTBOUND_QUEUE_REDIS_URL = (
+  process.env.WHATSAPP_QUEUE_REDIS_URL ||
+  process.env.REDIS_URL ||
+  process.env.UPSTASH_REDIS_URL ||
+  ""
+).trim();
+const outboundQueueName = "trainingai-whatsapp-outbound";
+
+const redisOptions = {
+  maxRetriesPerRequest: null as null,
+  enableReadyCheck: false,
+};
+
+const queueConnection =
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+    ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
+    : null;
+const workerConnection =
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+    ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
+    : null;
+const outboundQueue = queueConnection
+  ? new Queue<OutboundJob>(outboundQueueName, { connection: queueConnection })
+  : null;
+
+function encryptionEnabled() {
+  return Boolean(PAYLOAD_ENCRYPTION_SECRET);
+}
+
+function payloadEncryptionKey() {
+  return createHash("sha256").update(PAYLOAD_ENCRYPTION_SECRET, "utf8").digest();
+}
+
+function urlsafeBase64(value: Buffer) {
+  return value.toString("base64url");
+}
+
+function decodeBase64Url(value: string) {
+  return Buffer.from(value, "base64url");
+}
+
+function encryptPayload<T extends Record<string, unknown>>(payload: T): Record<string, string> | T {
+  if (!encryptionEnabled()) {
+    return payload;
+  }
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", payloadEncryptionKey(), iv);
+  const encrypted = Buffer.concat([cipher.update(JSON.stringify(payload), "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return { payload: urlsafeBase64(Buffer.concat([iv, tag, encrypted])) };
+}
+
+export function decryptIncomingGatewayPayload(payload: unknown) {
+  if (!encryptionEnabled()) {
+    return (payload && typeof payload === "object" ? payload : {}) as Record<string, unknown>;
+  }
+  const token = String((payload as Record<string, unknown> | null)?.payload || "").trim();
+  if (!token) {
+    throw new Error("Encrypted WhatsApp payload is required");
+  }
+  const raw = decodeBase64Url(token);
+  const iv = raw.subarray(0, 12);
+  const tag = raw.subarray(12, 28);
+  const encrypted = raw.subarray(28);
+  const decipher = createDecipheriv("aes-256-gcm", payloadEncryptionKey(), iv);
+  decipher.setAuthTag(tag);
+  const plaintext = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString("utf8");
+  const parsed = JSON.parse(plaintext);
+  if (!parsed || typeof parsed !== "object") {
+    throw new Error("Decrypted WhatsApp payload is invalid");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function buildInternalHeaders() {
+  return {
+    "Content-Type": "application/json",
+    ...(INTERNAL_SECRET ? { "x-whatsapp-internal-secret": INTERNAL_SECRET } : {}),
+    ...(GATEWAY_KEY ? { "x-gateway-key": GATEWAY_KEY } : {}),
+    ...(encryptionEnabled() ? { "x-whatsapp-payload-encrypted": "1" } : {}),
+  };
+}
 
 function randomInt(min: number, max: number) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
@@ -187,6 +287,48 @@ async function clearSessionDir(clientId: string) {
   await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
 }
 
+function clientRoom(clientId: string) {
+  return `client:${sanitizeClientId(clientId)}`;
+}
+
+function emitClientEvent(clientId: string, event: string, payload: Record<string, unknown>) {
+  if (!socketServer) {
+    return;
+  }
+  socketServer.to(clientRoom(clientId)).emit(event, payload);
+}
+
+function emitQueueEvent(job: OutboundJob, status: "pending" | "sending" | "delivered" | "failed", error?: unknown) {
+  emitClientEvent(job.clientId, "whatsapp:queue", {
+    phoneNumber: job.phoneNumber,
+    kind: job.kind,
+    status,
+    clientMessageId: job.clientMessageId || null,
+    error: error ? String((error as Error)?.message || error) : null,
+    at: new Date().toISOString(),
+  });
+}
+
+function emitActivity(clientId: string, payload: Record<string, unknown>) {
+  emitClientEvent(clientId, "whatsapp:activity", {
+    ...payload,
+    at: new Date().toISOString(),
+  });
+}
+
+function emitStatus(state: GatewayState) {
+  emitClientEvent(state.clientId, "whatsapp:status", {
+    clientId: state.clientId,
+    status: state.connected ? "connected" : state.qrCodeDataUrl ? "qr_ready" : "disconnected",
+    connected: state.connected,
+    connected_phone: state.phone,
+    qr_available: Boolean(state.qrCodeDataUrl),
+    last_qr_at: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+    last_error: state.lastError,
+    gateway_reachable: true,
+  });
+}
+
 async function resetStateSession(state: GatewayState, options?: { removeSession?: boolean }) {
   if (state.reconnectTimer) {
     clearTimeout(state.reconnectTimer);
@@ -223,31 +365,22 @@ async function syncStatusToBackend(state: GatewayState) {
   }
 
   try {
+    const payload = encryptPayload({
+      client_id: state.clientId,
+      status: state.connected ? "connected" : state.qrCodeDataUrl ? "qr_ready" : state.lastError ? "error" : "disconnected",
+      connected: state.connected,
+      phone: state.phone,
+      qr_available: Boolean(state.qrCodeDataUrl),
+      last_qr_at: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+      last_error: state.lastError,
+    });
     await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/status-sync`, {
       method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(INTERNAL_SECRET ? { "x-whatsapp-internal-secret": INTERNAL_SECRET } : {}),
-          ...(GATEWAY_KEY ? { "x-gateway-key": GATEWAY_KEY } : {}),
-        },
-      body: JSON.stringify({
-        client_id: state.clientId,
-        status: state.connected
-          ? "connected"
-          : state.qrCodeDataUrl
-            ? "qr_ready"
-            : state.lastError
-              ? "error"
-              : "disconnected",
-        connected: state.connected,
-        phone: state.phone,
-        qr_available: Boolean(state.qrCodeDataUrl),
-        last_qr_at: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
-        last_error: state.lastError,
-      }),
+      headers: buildInternalHeaders(),
+      body: JSON.stringify(payload),
     });
   } catch (error) {
-    logger.warn({ clientId: state.clientId, error }, "Unable to sync WhatsApp state to backend");
+    gatewayLogger.warn({ clientId: state.clientId, error }, "Unable to sync WhatsApp state to backend");
   }
 }
 
@@ -326,6 +459,81 @@ async function activateTypingIndicator(state: GatewayState, jid: string, duratio
   state.typingKeepAliveTimers.set(jid, timer);
 }
 
+async function sendOutboundJob(job: OutboundJob) {
+  const state = await initializeWhatsApp(job.clientId);
+  if (!state.connected || !state.socket) {
+    throw new Error("WhatsApp is not connected yet.");
+  }
+
+  emitQueueEvent(job, "sending");
+
+  try {
+    await activateTypingIndicator(state, job.jid, 10_000);
+    await delay(randomInt(400, 1200));
+    await delay(randomInt(300, 700));
+    await state.socket.sendMessage(job.jid, { text: job.text });
+    stopTypingIndicatorForJid(state, job.jid);
+    gatewayLogger.info(
+      {
+        clientId: state.clientId,
+        jid: job.jid,
+        kind: job.kind,
+        clientMessageId: job.clientMessageId || null,
+      },
+      "WhatsApp outbound message delivered",
+    );
+    emitQueueEvent(job, "delivered");
+    emitActivity(job.clientId, {
+      phoneNumber: job.phoneNumber,
+      direction: "outgoing",
+      queueStatus: "delivered",
+      clientMessageId: job.clientMessageId || null,
+    });
+    return {
+      queued: true,
+      target: job.phoneNumber,
+      provider: outboundQueue ? "bullmq" : "memory",
+    };
+  } catch (error) {
+    stopTypingIndicatorForJid(state, job.jid);
+    emitQueueEvent(job, "failed", error);
+    gatewayLogger.error(
+      {
+        clientId: state.clientId,
+        jid: job.jid,
+        kind: job.kind,
+        clientMessageId: job.clientMessageId || null,
+        error,
+      },
+      "WhatsApp outbound queue item failed",
+    );
+    throw error;
+  }
+}
+
+if (outboundQueue && workerConnection) {
+  const worker = new Worker<OutboundJob>(
+    outboundQueueName,
+    async (job) => sendOutboundJob(job.data),
+    {
+      connection: workerConnection,
+      concurrency: 1,
+    },
+  );
+
+  worker.on("failed", (job, error) => {
+    if (!job?.data) {
+      return;
+    }
+    emitQueueEvent(job.data, "failed", error);
+    gatewayLogger.error({ error, jobId: job.id, data: job.data }, "BullMQ WhatsApp outbound job failed");
+  });
+
+  worker.on("error", (error) => {
+    gatewayLogger.error({ error }, "BullMQ worker error");
+  });
+}
+
 async function processOutboundQueue(state: GatewayState) {
   if (state.outboundProcessing) {
     return;
@@ -335,30 +543,45 @@ async function processOutboundQueue(state: GatewayState) {
   try {
     while (state.outboundQueue.length > 0) {
       const job = state.outboundQueue.shift();
-      if (!job || !state.socket || !state.connected) {
+      if (!job) {
         continue;
       }
-      try {
-        await activateTypingIndicator(state, job.jid, 30_000);
-        await delay(randomInt(8000, 15000));
-        await delay(randomInt(3000, 6000));
-
-        await state.socket.sendMessage(job.jid, { text: job.text });
-        stopTypingIndicatorForJid(state, job.jid);
-        logger.info({ clientId: state.clientId, jid: job.jid, kind: job.kind }, "WhatsApp outbound message sent");
-      } catch (error) {
-        stopTypingIndicatorForJid(state, job.jid);
-        logger.error({ clientId: state.clientId, jid: job.jid, kind: job.kind, error }, "WhatsApp outbound queue item failed");
-      }
+      await sendOutboundJob(job);
     }
   } finally {
     state.outboundProcessing = false;
   }
 }
 
-async function enqueueOutboundMessage(clientId: string, jid: string, text: string, kind: OutboundJob["kind"]) {
+async function enqueueOutboundMessage(
+  clientId: string,
+  jid: string,
+  phoneNumber: string,
+  text: string,
+  kind: OutboundJob["kind"],
+  clientMessageId?: string | null,
+) {
+  const job: OutboundJob = {
+    clientId: sanitizeClientId(clientId),
+    jid,
+    phoneNumber,
+    text,
+    kind,
+    clientMessageId: clientMessageId || null,
+  };
+  emitQueueEvent(job, "pending");
+  if (outboundQueue) {
+    await outboundQueue.add("send", job, {
+      removeOnComplete: 200,
+      removeOnFail: 500,
+      attempts: 3,
+      backoff: { type: "exponential", delay: 2500 },
+    });
+    return;
+  }
+
   const state = getOrCreateState(clientId);
-  state.outboundQueue.push({ jid, text, kind });
+  state.outboundQueue.push(job);
   await processOutboundQueue(state);
 }
 
@@ -374,54 +597,23 @@ async function forwardIncomingMessage(
   createdAt?: string | null,
   isHistory = false,
 ) {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-
-  if (GATEWAY_KEY) {
-    headers["x-gateway-key"] = GATEWAY_KEY;
-  }
-
-  if (INTERNAL_SECRET) {
-    headers["x-whatsapp-internal-secret"] = INTERNAL_SECRET;
-  }
-
-  console.log(
-    "[WA GATEWAY -> FASTAPI]",
-    JSON.stringify(
-      {
-        clientId,
-        phoneNumber,
-        pushName: pushName || null,
-        remoteJid: remoteJid || null,
-        messageId: messageId || null,
-        direction,
-        senderType,
-        createdAt: createdAt || null,
-        isHistory,
-        message,
-        webhookUrl: `${BACKEND_BASE_URL}/api/whatsapp/webhook`,
-      },
-      null,
-      2,
-    ),
-  );
+  const payload = encryptPayload({
+    client_id: clientId,
+    phone_number: phoneNumber,
+    message,
+    push_name: pushName || undefined,
+    remote_jid: remoteJid || undefined,
+    message_id: messageId || undefined,
+    direction,
+    sender_type: senderType,
+    created_at: createdAt || undefined,
+    is_history: isHistory,
+  });
 
   const response = await fetch(`${BACKEND_BASE_URL}/api/whatsapp/webhook`, {
     method: "POST",
-    headers,
-    body: JSON.stringify({
-      client_id: clientId,
-      phone_number: phoneNumber,
-      message,
-      push_name: pushName || undefined,
-      remote_jid: remoteJid || undefined,
-      message_id: messageId || undefined,
-      direction,
-      sender_type: senderType,
-      created_at: createdAt || undefined,
-      is_history: isHistory,
-    }),
+    headers: buildInternalHeaders(),
+    body: JSON.stringify(payload),
   });
 
   let data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
@@ -429,22 +621,8 @@ async function forwardIncomingMessage(
   if (!response.ok && INTERNAL_SECRET) {
     const fallbackResponse = await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/incoming`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-whatsapp-internal-secret": INTERNAL_SECRET,
-      },
-      body: JSON.stringify({
-        client_id: clientId,
-        phone_number: phoneNumber,
-        message,
-        push_name: pushName || undefined,
-        remote_jid: remoteJid || undefined,
-        message_id: messageId || undefined,
-        direction,
-        sender_type: senderType,
-        created_at: createdAt || undefined,
-        is_history: isHistory,
-      }),
+      headers: buildInternalHeaders(),
+      body: JSON.stringify(payload),
     });
 
     data = (await fallbackResponse.json().catch(() => ({}))) as Record<string, unknown>;
@@ -454,7 +632,7 @@ async function forwardIncomingMessage(
   }
 
   if (!response.ok) {
-    throw new Error((data as any)?.detail || "AI reply request failed");
+    throw new Error(String((data as any)?.detail || "AI reply request failed"));
   }
 
   return data;
@@ -475,21 +653,20 @@ async function forwardChatPreview(
   try {
     await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/chat-preview`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-whatsapp-internal-secret": INTERNAL_SECRET,
-      },
-      body: JSON.stringify({
-        client_id: clientId,
-        phone_number: phoneNumber,
-        push_name: pushName || undefined,
-        created_at: createdAt || undefined,
-        direction,
-        unread_increment: unreadIncrement,
-      }),
+      headers: buildInternalHeaders(),
+      body: JSON.stringify(
+        encryptPayload({
+          client_id: clientId,
+          phone_number: phoneNumber,
+          push_name: pushName || undefined,
+          created_at: createdAt || undefined,
+          direction,
+          unread_increment: unreadIncrement,
+        }),
+      ),
     });
   } catch (error) {
-    logger.warn({ clientId, phoneNumber, error }, "WhatsApp chat preview sync failed");
+    gatewayLogger.warn({ clientId, phoneNumber, error }, "WhatsApp chat preview sync failed");
   }
 }
 
@@ -519,7 +696,7 @@ async function processInboundQueue(state: GatewayState) {
           job.isHistory,
         );
       } catch (error) {
-        logger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
+        gatewayLogger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
       }
     }
   } finally {
@@ -530,6 +707,7 @@ async function processInboundQueue(state: GatewayState) {
 function registerSocketHandlers(state: GatewayState, socket: WASocket) {
   socket.ev.on("creds.update", async () => {
     await syncStatusToBackend(state);
+    emitStatus(state);
   });
 
   socket.ev.on("connection.update", async (update) => {
@@ -546,6 +724,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       state.lastQrAt = Date.now();
       state.lastError = null;
       await syncStatusToBackend(state);
+      emitStatus(state);
     }
 
     if (connection === "open") {
@@ -554,7 +733,8 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       state.phone = socket.user?.id?.split(":")[0] || null;
       state.lastError = null;
       await syncStatusToBackend(state);
-      logger.info({ clientId: state.clientId, phone: state.phone }, "WhatsApp connected");
+      emitStatus(state);
+      gatewayLogger.info({ clientId: state.clientId, phone: state.phone }, "WhatsApp connected");
     }
 
     if (connection === "close") {
@@ -575,7 +755,8 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
       }
 
       await syncStatusToBackend(state);
-      logger.warn({ clientId: state.clientId, statusCode, loggedOut }, "WhatsApp connection closed");
+      emitStatus(state);
+      gatewayLogger.warn({ clientId: state.clientId, statusCode, loggedOut }, "WhatsApp connection closed");
 
       if (state.reconnectTimer) {
         clearTimeout(state.reconnectTimer);
@@ -595,82 +776,64 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
     try {
       const messages = payload.messages || [];
 
-        for (const item of messages) {
-          if (item.key?.fromMe) {
-            continue;
-          }
-          const remoteJid = item.key?.remoteJid;
-          if (!remoteJid || (!remoteJid.endsWith("@s.whatsapp.net") && !remoteJid.endsWith("@lid"))) {
-            continue;
-          }
+      for (const item of messages) {
+        if (item.key?.fromMe) {
+          continue;
+        }
+        const remoteJid = item.key?.remoteJid;
+        if (!remoteJid || (!remoteJid.endsWith("@s.whatsapp.net") && !remoteJid.endsWith("@lid"))) {
+          continue;
+        }
 
         const text = extractMessageText(item.message);
         const phoneNumber = extractInboundPhone(item, state.ownNumber || state.phone);
-          if (!phoneNumber) {
-            logger.warn(
-              {
-                clientId: state.clientId,
-                remoteJid,
-                participantPn: item.key?.participantPn || null,
-                senderPn: item.key?.senderPn || null,
-              },
-              "WhatsApp inbound message skipped because phone number could not be resolved",
-            );
-            continue;
-          }
-          if (!text) {
-            await forwardChatPreview(
-              state.clientId,
-              phoneNumber,
-              item.pushName || null,
-              typeof item.messageTimestamp === "number"
-                ? new Date(item.messageTimestamp * 1000).toISOString()
-                : null,
-              "incoming",
-              true,
-            );
-            continue;
-          }
-
-          console.log(
-            "[WA GATEWAY RECEIVED]",
-            JSON.stringify(
-              {
-                clientId: state.clientId,
-                remoteJid: item.key?.remoteJid || null,
-                phoneNumber,
-                participantPn: item.key?.participantPn || null,
-                senderPn: item.key?.senderPn || null,
-                fromMe: item.key?.fromMe || false,
-                messageId: item.key?.id || null,
-                pushName: item.pushName || null,
-              text,
-              messageTimestamp: item.messageTimestamp || null,
+        if (!phoneNumber) {
+          gatewayLogger.warn(
+            {
+              clientId: state.clientId,
+              remoteJid,
+              participantPn: item.key?.participantPn || null,
+              senderPn: item.key?.senderPn || null,
             },
-            null,
-            2,
-          ),
-        );
+            "WhatsApp inbound message skipped because phone number could not be resolved",
+          );
+          continue;
+        }
+        const createdAt =
+          typeof item.messageTimestamp === "number" ? new Date(item.messageTimestamp * 1000).toISOString() : null;
 
-          state.inboundQueue.push({
-            jid: remoteJid,
+        if (!text) {
+          await forwardChatPreview(state.clientId, phoneNumber, item.pushName || null, createdAt, "incoming", true);
+          emitActivity(state.clientId, {
             phoneNumber,
-            text,
-            pushName: item.pushName || null,
-            messageId: item.key?.id || null,
+            direction: "incoming",
+            queueStatus: "preview",
+          });
+          continue;
+        }
+
+        state.inboundQueue.push({
+          jid: remoteJid,
+          phoneNumber,
+          text,
+          pushName: item.pushName || null,
+          messageId: item.key?.id || null,
           direction: "incoming",
           senderType: "visitor",
-          createdAt:
-            typeof item.messageTimestamp === "number"
-              ? new Date(item.messageTimestamp * 1000).toISOString()
-              : null,
+          createdAt,
           isHistory: false,
+        });
+        emitActivity(state.clientId, {
+          phoneNumber,
+          direction: "incoming",
+          messageId: item.key?.id || null,
+          queueStatus: "received",
         });
       }
 
       await processInboundQueue(state);
     } catch (error) {
-      logger.error({ clientId: state.clientId, error }, "WhatsApp messages.upsert handler failed");
+      gatewayLogger.error({ clientId: state.clientId, error }, "WhatsApp messages.upsert handler failed");
     }
   });
 
@@ -689,8 +852,7 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
         }
 
         const rawTimestamp = item.messageTimestamp as number | { low?: number } | undefined;
-        const timestampSeconds =
-          typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
+        const timestampSeconds = typeof rawTimestamp === "number" ? rawTimestamp : Number(rawTimestamp?.low || 0);
         const createdAt = timestampSeconds ? new Date(timestampSeconds * 1000).toISOString() : null;
 
         if (!text) {
@@ -720,8 +882,69 @@ function registerSocketHandlers(state: GatewayState, socket: WASocket) {
 
       await processInboundQueue(state);
     } catch (error) {
-      logger.error({ clientId: state.clientId, error }, "WhatsApp messaging-history.set handler failed");
+      gatewayLogger.error({ clientId: state.clientId, error }, "WhatsApp messaging-history.set handler failed");
     }
+  });
+}
+
+export function attachSocketServer(io: Server) {
+  socketServer = io;
+
+  io.use((socket: Socket, next) => {
+    const clientId = sanitizeClientId(String(socket.handshake.auth.clientId || socket.handshake.query.clientId || ""));
+    const token = String(socket.handshake.auth.token || socket.handshake.query.token || "");
+    if (!clientId || !SOCKET_SECRET) {
+      next(new Error("Realtime authentication is unavailable"));
+      return;
+    }
+
+    const decoded = Buffer.from(token || "", "base64url").toString("utf8");
+    const [tokenClientId, expiresAtRaw, signature] = decoded.split(":");
+    if (!tokenClientId || !expiresAtRaw || !signature) {
+      next(new Error("Invalid socket token"));
+      return;
+    }
+
+    const expectedPayload = `${tokenClientId}:${expiresAtRaw}`;
+    const expectedSignature = createHmac("sha256", SOCKET_SECRET).update(expectedPayload, "utf8").digest();
+    let providedSignature: Buffer;
+    try {
+      providedSignature = Buffer.from(signature, "base64url");
+    } catch {
+      next(new Error("Invalid socket token"));
+      return;
+    }
+
+    if (tokenClientId !== clientId) {
+      next(new Error("Socket token client mismatch"));
+      return;
+    }
+    if (Number(expiresAtRaw) <= Math.floor(Date.now() / 1000)) {
+      next(new Error("Socket token expired"));
+      return;
+    }
+    if (expectedSignature.length !== providedSignature.length || !timingSafeEqual(expectedSignature, providedSignature)) {
+      next(new Error("Socket token signature mismatch"));
+      return;
+    }
+
+    socket.data.clientId = clientId;
+    next();
+  });
+
+  io.on("connection", (socket) => {
+    const clientId = sanitizeClientId(String(socket.data.clientId || ""));
+    if (!clientId) {
+      socket.disconnect(true);
+      return;
+    }
+    socket.join(clientRoom(clientId));
+    gatewayLogger.debug({ clientId, socketId: socket.id }, "WhatsApp realtime client connected");
+    socket.emit("whatsapp:ready", {
+      clientId,
+      queueProvider: outboundQueue ? "bullmq" : "memory",
+      connectedAt: new Date().toISOString(),
+    });
   });
 }
 
@@ -733,11 +956,9 @@ export async function initializeWhatsApp(clientId: string, ownNumber?: string, o
     await resetStateSession(state, { removeSession: true });
     state.lastError = null;
     await syncStatusToBackend(state);
+    emitStatus(state);
   }
 
-  // Status/QR polling can call initialize repeatedly while the socket is still
-  // handshaking. Reusing any live socket avoids Baileys session replacement
-  // conflicts ("stream:error conflict/replaced").
   if (state.socket) {
     return state;
   }
@@ -757,12 +978,12 @@ export async function initializeWhatsApp(clientId: string, ownNumber?: string, o
       browser: Browsers.windows("TrainingAI B2B AI Growth System"),
       auth: {
         creds: authState.creds,
-        keys: makeCacheableSignalKeyStore(authState.keys, logger),
+        keys: makeCacheableSignalKeyStore(authState.keys, gatewayLogger),
       },
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: true,
-      logger,
+      logger: gatewayLogger,
       defaultQueryTimeoutMs: 60_000,
       connectTimeoutMs: 60_000,
       keepAliveIntervalMs: 25_000,
@@ -793,6 +1014,7 @@ export async function getWhatsAppQrState(clientId: string) {
     qrCodeDataUrl: state.connected ? null : state.qrCodeDataUrl,
     lastQrAt: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
     lastError: state.lastError,
+    queueProvider: outboundQueue ? "bullmq" : "memory",
   };
 }
 
@@ -807,45 +1029,57 @@ export async function getWhatsAppConnectionState(clientId: string) {
     qrAvailable: Boolean(state.qrCodeDataUrl),
     lastQrAt: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
     lastError: state.lastError,
+    queueProvider: outboundQueue ? "bullmq" : "memory",
   };
 }
 
 export async function sendLeadAlert(clientId: string, message: string, phoneNumber?: string | null) {
   const state = await initializeWhatsApp(clientId);
-  const targetJid = toJid(phoneNumber || state.ownNumber || state.phone, state.ownNumber || state.phone);
+  const normalizedTarget = withCountryCode(phoneNumber || state.ownNumber || state.phone, state.ownNumber || state.phone);
+  const targetJid = toJid(normalizedTarget, state.ownNumber || state.phone);
 
   if (!state.connected || !state.socket) {
     throw new Error("WhatsApp is not connected yet.");
   }
 
-  if (!targetJid) {
+  if (!targetJid || !normalizedTarget) {
     throw new Error("No connected WhatsApp number is available for this client.");
   }
 
-  await enqueueOutboundMessage(state.clientId, targetJid, message, "lead_alert");
+  await enqueueOutboundMessage(state.clientId, targetJid, normalizedTarget, message, "lead_alert");
 
   return {
     queued: true,
-    target: targetJid.replace("@s.whatsapp.net", ""),
+    target: normalizedTarget,
+    provider: outboundQueue ? "bullmq" : "memory",
   };
 }
 
-export async function sendManualMessage(clientId: string, message: string, phoneNumber: string, kind: "manual_reply" | "ai_reply" = "manual_reply") {
+export async function sendManualMessage(
+  clientId: string,
+  message: string,
+  phoneNumber: string,
+  kind: "manual_reply" | "ai_reply" = "manual_reply",
+  clientMessageId?: string,
+) {
   const state = await initializeWhatsApp(clientId);
-  const targetJid = toJid(phoneNumber, state.ownNumber || state.phone);
+  const normalizedTarget = withCountryCode(phoneNumber, state.ownNumber || state.phone);
+  const targetJid = toJid(normalizedTarget, state.ownNumber || state.phone);
 
   if (!state.connected || !state.socket) {
     throw new Error("WhatsApp is not connected yet.");
   }
 
-  if (!targetJid) {
+  if (!targetJid || !normalizedTarget) {
     throw new Error("A valid WhatsApp phone number is required.");
   }
 
-  await enqueueOutboundMessage(state.clientId, targetJid, message, kind);
+  await enqueueOutboundMessage(state.clientId, targetJid, normalizedTarget, message, kind, clientMessageId);
   return {
     queued: true,
-    target: targetJid.replace("@s.whatsapp.net", ""),
+    target: normalizedTarget,
+    provider: outboundQueue ? "bullmq" : "memory",
+    clientMessageId: clientMessageId || null,
   };
 }
 
@@ -868,3 +1102,5 @@ export async function sendTypingIndicator(clientId: string, phoneNumber: string,
     typingUntil: new Date(state.typingActiveUntil.get(targetJid) || Date.now()).toISOString(),
   };
 }
+
+export { gatewayLogger };
