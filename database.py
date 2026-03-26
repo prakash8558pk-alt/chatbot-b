@@ -90,6 +90,11 @@ def _safe_table_name(table_name: str) -> str:
         "client_billing",
         "users",
         "super_admins",
+        "auth_token_denylist",
+        "auth_refresh_tokens",
+        "auth_failed_attempts",
+        "auth_exchange_codes",
+        "request_rate_limits",
         "activity_logs",
         "settings_audit_logs",
         "scheduled_tasks",
@@ -683,6 +688,69 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS auth_token_denylist (
+            jti TEXT PRIMARY KEY,
+            token_type TEXT NOT NULL,
+            client_id TEXT,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_refresh_tokens (
+            jti TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            family_id TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            replaced_by_jti TEXT,
+            revoked_at TEXT,
+            revoke_reason TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_used_at TEXT,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_failed_attempts (
+            scope_key TEXT PRIMARY KEY,
+            attempt_count INTEGER NOT NULL DEFAULT 0,
+            window_expires_at TEXT NOT NULL,
+            locked_until TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS auth_exchange_codes (
+            code TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            access_token TEXT NOT NULL,
+            refresh_token TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            used_at TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS request_rate_limits (
+            scope_key TEXT PRIMARY KEY,
+            hit_count INTEGER NOT NULL DEFAULT 0,
+            window_expires_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS activity_logs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -762,6 +830,7 @@ async def init_db() -> None:
         name=DEFAULT_SUPER_ADMIN_NAME,
     )
     await ensure_client_uniqueness_constraints()
+    await ensure_auth_security_indexes()
 
 
 async def create_client(
@@ -1254,6 +1323,305 @@ async def ensure_client_uniqueness_constraints() -> None:
             await execute(statement)
         except Exception as exc:
             logger.warning("Unable to ensure client uniqueness/index statement: %s", str(exc).strip() or exc)
+
+
+async def ensure_auth_security_indexes() -> None:
+    statements = [
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_denylist_expires_at
+        ON auth_token_denylist(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_refresh_client
+        ON auth_refresh_tokens(client_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_refresh_family
+        ON auth_refresh_tokens(family_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_refresh_expires_at
+        ON auth_refresh_tokens(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_failed_attempts_updated_at
+        ON auth_failed_attempts(updated_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_auth_exchange_expires_at
+        ON auth_exchange_codes(expires_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_request_rate_limits_updated_at
+        ON request_rate_limits(updated_at)
+        """,
+    ]
+    for statement in statements:
+        try:
+            await execute(statement)
+        except Exception as exc:
+            logger.warning("Unable to ensure auth security index statement: %s", str(exc).strip() or exc)
+
+
+async def add_token_to_denylist(
+    jti: str,
+    *,
+    token_type: str,
+    expires_at: datetime,
+    client_id: str | None = None,
+) -> None:
+    normalized_jti = sanitize_text(jti, max_length=120)
+    if not normalized_jti:
+        return
+    await execute(
+        """
+        INSERT INTO auth_token_denylist (jti, token_type, client_id, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(jti) DO UPDATE SET
+            token_type = excluded.token_type,
+            client_id = COALESCE(excluded.client_id, auth_token_denylist.client_id),
+            expires_at = excluded.expires_at
+        """,
+        (
+            normalized_jti,
+            sanitize_text(token_type, max_length=20) or "access",
+            sanitize_text(client_id, max_length=64) or None,
+            _to_iso(expires_at) or _to_iso(_utc_now()),
+        ),
+    )
+
+
+async def is_token_denied(jti: str) -> bool:
+    normalized_jti = sanitize_text(jti, max_length=120)
+    if not normalized_jti:
+        return False
+    row = await fetch_one("SELECT expires_at FROM auth_token_denylist WHERE jti = ?", (normalized_jti,))
+    if not row:
+        return False
+    expires_at = _parse_datetime(str(row.get("expires_at") or ""))
+    if expires_at is None:
+        return True
+    if expires_at <= _utc_now():
+        try:
+            await execute("DELETE FROM auth_token_denylist WHERE jti = ?", (normalized_jti,))
+        except Exception:
+            logger.warning("Unable to clean expired denylist token for jti=%s", normalized_jti)
+        return False
+    return True
+
+
+async def store_refresh_token(
+    *,
+    jti: str,
+    client_id: str,
+    family_id: str,
+    expires_at: datetime,
+) -> None:
+    await execute(
+        """
+        INSERT INTO auth_refresh_tokens (jti, client_id, family_id, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(jti) DO UPDATE SET
+            client_id = excluded.client_id,
+            family_id = excluded.family_id,
+            expires_at = excluded.expires_at,
+            revoked_at = NULL,
+            revoke_reason = NULL
+        """,
+        (
+            sanitize_text(jti, max_length=120) or "",
+            sanitize_text(client_id, max_length=64) or "",
+            sanitize_text(family_id, max_length=120) or "",
+            _to_iso(expires_at) or _to_iso(_utc_now()),
+        ),
+    )
+
+
+async def get_refresh_token_record(jti: str) -> dict[str, Any] | None:
+    normalized_jti = sanitize_text(jti, max_length=120)
+    if not normalized_jti:
+        return None
+    return await fetch_one("SELECT * FROM auth_refresh_tokens WHERE jti = ?", (normalized_jti,))
+
+
+async def mark_refresh_token_used(
+    jti: str,
+    *,
+    replaced_by_jti: str | None = None,
+    revoke_reason: str | None = None,
+    revoke: bool = False,
+) -> dict[str, Any] | None:
+    normalized_jti = sanitize_text(jti, max_length=120)
+    if not normalized_jti:
+        return None
+    revoked_at = _to_iso(_utc_now()) if revoke else None
+    await execute(
+        """
+        UPDATE auth_refresh_tokens
+        SET last_used_at = CURRENT_TIMESTAMP,
+            replaced_by_jti = COALESCE(?, replaced_by_jti),
+            revoked_at = COALESCE(?, revoked_at),
+            revoke_reason = COALESCE(?, revoke_reason)
+        WHERE jti = ?
+        """,
+        (
+            sanitize_text(replaced_by_jti, max_length=120) or None,
+            revoked_at,
+            sanitize_text(revoke_reason, max_length=120) or None,
+            normalized_jti,
+        ),
+    )
+    return await get_refresh_token_record(normalized_jti)
+
+
+async def revoke_refresh_token_family(family_id: str, *, revoke_reason: str) -> None:
+    normalized_family_id = sanitize_text(family_id, max_length=120)
+    if not normalized_family_id:
+        return
+    await execute(
+        """
+        UPDATE auth_refresh_tokens
+        SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP),
+            revoke_reason = COALESCE(?, revoke_reason)
+        WHERE family_id = ? AND revoked_at IS NULL
+        """,
+        (
+            sanitize_text(revoke_reason, max_length=120) or "revoked",
+            normalized_family_id,
+        ),
+    )
+
+
+async def create_auth_exchange_code(
+    *,
+    client_id: str,
+    access_token: str,
+    refresh_token: str,
+    expires_at: datetime,
+) -> str:
+    code = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO auth_exchange_codes (code, client_id, access_token, refresh_token, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            code,
+            sanitize_text(client_id, max_length=64) or "",
+            sanitize_text(access_token, max_length=4000) or "",
+            sanitize_text(refresh_token, max_length=4000) or "",
+            _to_iso(expires_at) or _to_iso(_utc_now()),
+        ),
+    )
+    return code
+
+
+async def consume_auth_exchange_code(code: str) -> dict[str, Any] | None:
+    normalized_code = sanitize_text(code, max_length=120)
+    if not normalized_code:
+        return None
+    row = await fetch_one("SELECT * FROM auth_exchange_codes WHERE code = ?", (normalized_code,))
+    if not row:
+        return None
+    expires_at = _parse_datetime(str(row.get("expires_at") or ""))
+    used_at = _parse_datetime(str(row.get("used_at") or ""))
+    if used_at is not None or expires_at is None or expires_at <= _utc_now():
+        try:
+            await execute("DELETE FROM auth_exchange_codes WHERE code = ?", (normalized_code,))
+        except Exception:
+            logger.warning("Unable to delete expired auth exchange code for code=%s", normalized_code)
+        return None
+    await execute(
+        "UPDATE auth_exchange_codes SET used_at = CURRENT_TIMESTAMP WHERE code = ?",
+        (normalized_code,),
+    )
+    return row
+
+
+async def get_auth_failed_attempt_state(scope_key: str) -> dict[str, Any] | None:
+    normalized_scope_key = sanitize_text(scope_key, max_length=255)
+    if not normalized_scope_key:
+        return None
+    row = await fetch_one("SELECT * FROM auth_failed_attempts WHERE scope_key = ?", (normalized_scope_key,))
+    if not row:
+        return None
+    expires_at = _parse_datetime(str(row.get("window_expires_at") or ""))
+    if expires_at is not None and expires_at <= _utc_now():
+        await execute("DELETE FROM auth_failed_attempts WHERE scope_key = ?", (normalized_scope_key,))
+        return None
+    return row
+
+
+async def record_auth_failed_attempt(scope_key: str, *, window_seconds: int, max_attempts: int) -> dict[str, Any]:
+    normalized_scope_key = sanitize_text(scope_key, max_length=255)
+    now = _utc_now()
+    current = await get_auth_failed_attempt_state(normalized_scope_key)
+    if current:
+        attempt_count = int(current.get("attempt_count") or 0) + 1
+        expires_at = _parse_datetime(str(current.get("window_expires_at") or "")) or (now + timedelta(seconds=window_seconds))
+    else:
+        attempt_count = 1
+        expires_at = now + timedelta(seconds=window_seconds)
+    locked_until = expires_at if attempt_count >= max_attempts else None
+    await execute(
+        """
+        INSERT INTO auth_failed_attempts (scope_key, attempt_count, window_expires_at, locked_until, updated_at)
+        VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(scope_key) DO UPDATE SET
+            attempt_count = excluded.attempt_count,
+            window_expires_at = excluded.window_expires_at,
+            locked_until = excluded.locked_until,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            normalized_scope_key,
+            attempt_count,
+            _to_iso(expires_at) or _to_iso(now),
+            _to_iso(locked_until),
+        ),
+    )
+    return {
+        "scope_key": normalized_scope_key,
+        "attempt_count": attempt_count,
+        "window_expires_at": _to_iso(expires_at),
+        "locked_until": _to_iso(locked_until),
+    }
+
+
+async def clear_auth_failed_attempts(scope_key: str) -> None:
+    normalized_scope_key = sanitize_text(scope_key, max_length=255)
+    if not normalized_scope_key:
+        return
+    await execute("DELETE FROM auth_failed_attempts WHERE scope_key = ?", (normalized_scope_key,))
+
+
+async def increment_rate_limit_counter(scope_key: str, *, window_seconds: int) -> int:
+    normalized_scope_key = sanitize_text(scope_key, max_length=255)
+    now = _utc_now()
+    row = await fetch_one("SELECT * FROM request_rate_limits WHERE scope_key = ?", (normalized_scope_key,))
+    expires_at = _parse_datetime(str((row or {}).get("window_expires_at") or ""))
+    if row and expires_at is not None and expires_at > now:
+        hit_count = int(row.get("hit_count") or 0) + 1
+        next_expiry = expires_at
+    else:
+        hit_count = 1
+        next_expiry = now + timedelta(seconds=window_seconds)
+    await execute(
+        """
+        INSERT INTO request_rate_limits (scope_key, hit_count, window_expires_at, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(scope_key) DO UPDATE SET
+            hit_count = excluded.hit_count,
+            window_expires_at = excluded.window_expires_at,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            normalized_scope_key,
+            hit_count,
+            _to_iso(next_expiry) or _to_iso(now),
+        ),
+    )
+    return hit_count
 
 
 async def update_persona_settings(

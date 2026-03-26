@@ -1,6 +1,7 @@
 import os
 import re
 import secrets
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 from urllib.parse import urlencode, urlparse
@@ -15,15 +16,26 @@ from pydantic import BaseModel
 from chat_memory import redis
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
+    add_token_to_denylist,
+    clear_auth_failed_attempts,
     complete_client_auth_setup,
     create_client,
+    create_auth_exchange_code,
+    consume_auth_exchange_code,
     ensure_client_billing,
+    get_auth_failed_attempt_state,
     get_client_by_email,
     get_client_by_id,
     get_client_by_phone_number,
+    get_refresh_token_record,
     get_super_admin_by_email,
     get_super_admin_by_id,
+    is_token_denied,
+    mark_refresh_token_used,
     normalize_phone_number,
+    record_auth_failed_attempt,
+    revoke_refresh_token_family,
+    store_refresh_token,
     update_client_auth_credentials,
     verify_super_admin_password,
 )
@@ -31,9 +43,12 @@ from env_loader import load_backend_env
 
 load_backend_env()
 
-JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production")
+DEFAULT_JWT_SECRET = "change-this-secret-in-production"
+JWT_SECRET = os.getenv("JWT_SECRET", DEFAULT_JWT_SECRET)
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", str(60 * 24 * 365)))
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", str(60 * 24)))
+REFRESH_TOKEN_EXPIRE_DAYS = int(os.getenv("JWT_REFRESH_EXPIRE_DAYS", "30"))
+GOOGLE_AUTH_EXCHANGE_EXPIRE_SECONDS = int(os.getenv("GOOGLE_AUTH_EXCHANGE_EXPIRE_SECONDS", "60"))
 WIDGET_SESSION_EXPIRE_MINUTES = int(os.getenv("WIDGET_SESSION_EXPIRE_MINUTES", str(60 * 24 * 3)))
 LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES = int(os.getenv("LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES", "5"))
 AUTH_CACHE_TTL_SECONDS = 300
@@ -42,9 +57,21 @@ FAILED_AUTH_MAX_ATTEMPTS = 5
 FAILED_AUTH_WINDOW_SECONDS = 15 * 60
 PASSWORD_MIN_LENGTH = 8
 GOOGLE_OAUTH_STATE_EXPIRE_MINUTES = 10
+PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
 GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
 GOOGLE_CLIENT_SECRET = (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
 GOOGLE_OAUTH_SCOPE = "openid email profile"
+
+ENVIRONMENT_NAME = (
+    os.getenv("ENVIRONMENT")
+    or os.getenv("APP_ENV")
+    or os.getenv("NODE_ENV")
+    or ""
+).strip().lower()
+IS_PRODUCTION_ENV = ENVIRONMENT_NAME in PRODUCTION_ENVIRONMENT_NAMES or os.getenv("RENDER") == "true"
+
+if not JWT_SECRET or (IS_PRODUCTION_ENV and JWT_SECRET == DEFAULT_JWT_SECRET):
+    raise RuntimeError("JWT_SECRET must be configured with a strong non-default value in production.")
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
 super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
@@ -78,6 +105,7 @@ class LoginPayload(BaseModel):
 
 class TokenResponse(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"
     client_id: str
     business_name: str
@@ -101,6 +129,14 @@ class GoogleSetupPayload(BaseModel):
     phone_number: str | None = None
     password: str | None = None
     m_pin: str | None = None
+
+
+class RefreshTokenPayload(BaseModel):
+    refresh_token: str
+
+
+class LogoutPayload(BaseModel):
+    refresh_token: str | None = None
 
 
 def _client_cache_key(client_id: str) -> str:
@@ -127,8 +163,25 @@ def _client_failed_email_login_key(email: str) -> str:
     return f"auth:failed:client-email:{email}"
 
 
+def _parse_iso_datetime(value: str | None) -> datetime | None:
+    candidate = (value or "").strip()
+    if not candidate:
+        return None
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 async def _ensure_not_locked(key: str, message: str) -> None:
     if redis is None:
+        state = await get_auth_failed_attempt_state(key)
+        locked_until = _parse_iso_datetime(str((state or {}).get("locked_until") or ""))
+        if locked_until is not None and locked_until > datetime.now(timezone.utc):
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
         return
     attempts = await redis.get(key)
     if attempts is not None and int(attempts) >= FAILED_AUTH_MAX_ATTEMPTS:
@@ -137,6 +190,11 @@ async def _ensure_not_locked(key: str, message: str) -> None:
 
 async def _record_failed_auth_attempt(key: str) -> None:
     if redis is None:
+        await record_auth_failed_attempt(
+            key,
+            window_seconds=FAILED_AUTH_WINDOW_SECONDS,
+            max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
+        )
         return
     count = await redis.incr(key)
     if int(count) == 1:
@@ -145,6 +203,7 @@ async def _record_failed_auth_attempt(key: str) -> None:
 
 async def _clear_failed_auth_attempts(key: str) -> None:
     if redis is None:
+        await clear_auth_failed_attempts(key)
         return
     await redis.delete(key)
 
@@ -236,10 +295,79 @@ def _verify_password(plain_password: str, password_hash: str | None) -> tuple[bo
     return False, None
 
 
-def create_access_token(client_id: str) -> str:
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
-    payload = {"sub": client_id, "role": "client", "exp": expires_at}
+def _jwt_expiry(minutes: int = 0, days: int = 0) -> datetime:
+    return datetime.now(timezone.utc) + timedelta(minutes=minutes, days=days)
+
+
+def _encode_client_token(
+    *,
+    client_id: str,
+    token_type: str,
+    expires_at: datetime,
+    jti: str | None = None,
+    family_id: str | None = None,
+) -> str:
+    payload: dict[str, Any] = {
+        "sub": client_id,
+        "role": "client",
+        "token_type": token_type,
+        "exp": expires_at,
+        "jti": jti or str(uuid.uuid4()),
+    }
+    if family_id:
+        payload["family_id"] = family_id
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+
+def create_access_token(client_id: str, *, expires_at: datetime | None = None, jti: str | None = None) -> str:
+    resolved_expires_at = expires_at or _jwt_expiry(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    return _encode_client_token(
+        client_id=client_id,
+        token_type="access",
+        expires_at=resolved_expires_at,
+        jti=jti,
+    )
+
+
+def create_refresh_token(
+    client_id: str,
+    *,
+    family_id: str | None = None,
+    expires_at: datetime | None = None,
+    jti: str | None = None,
+) -> str:
+    resolved_expires_at = expires_at or _jwt_expiry(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    return _encode_client_token(
+        client_id=client_id,
+        token_type="refresh",
+        expires_at=resolved_expires_at,
+        jti=jti,
+        family_id=family_id or str(uuid.uuid4()),
+    )
+
+
+async def issue_client_tokens(client_id: str, *, refresh_family_id: str | None = None) -> dict[str, str]:
+    access_expires_at = _jwt_expiry(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    refresh_expires_at = _jwt_expiry(days=REFRESH_TOKEN_EXPIRE_DAYS)
+    refresh_jti = str(uuid.uuid4())
+    refresh_family = refresh_family_id or str(uuid.uuid4())
+    access_token = create_access_token(client_id, expires_at=access_expires_at)
+    refresh_token = create_refresh_token(
+        client_id,
+        family_id=refresh_family,
+        expires_at=refresh_expires_at,
+        jti=refresh_jti,
+    )
+    await store_refresh_token(
+        jti=refresh_jti,
+        client_id=client_id,
+        family_id=refresh_family,
+        expires_at=refresh_expires_at,
+    )
+    return {
+        "access_token": access_token,
+        "refresh_token": refresh_token,
+    }
 
 
 def create_super_admin_access_token(admin_id: str) -> str:
@@ -345,10 +473,15 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
         client_id = payload.get("sub")
-        if payload.get("role") not in {None, "client"} or not client_id:
+        jti = str(payload.get("jti") or "").strip()
+        token_type = str(payload.get("token_type") or "access").strip().lower()
+        if payload.get("role") not in {None, "client"} or not client_id or token_type != "access" or not jti:
             raise credentials_error
     except JWTError as exc:
         raise credentials_error from exc
+
+    if await is_token_denied(jti):
+        raise credentials_error
 
     cache_key = _client_cache_key(str(client_id))
     cached_client = await get_json_cache(cache_key)
@@ -361,6 +494,29 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     await ensure_client_billing(str(client_id))
     await set_json_cache(cache_key, client, AUTH_CACHE_TTL_SECONDS)
     return client
+
+
+def decode_refresh_token(token: str) -> dict[str, Any]:
+    credentials_error = HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or expired refresh token.",
+    )
+    try:
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        client_id = str(payload.get("sub") or "").strip()
+        jti = str(payload.get("jti") or "").strip()
+        family_id = str(payload.get("family_id") or "").strip()
+        token_type = str(payload.get("token_type") or "").strip().lower()
+        if payload.get("role") != "client" or not client_id or token_type != "refresh" or not jti or not family_id:
+            raise credentials_error
+        return {
+            "client_id": client_id,
+            "jti": jti,
+            "family_id": family_id,
+            "exp": payload.get("exp"),
+        }
+    except JWTError as exc:
+        raise credentials_error from exc
 
 
 def decode_widget_session_token(token: str) -> dict[str, Any]:
@@ -502,9 +658,10 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
         await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     if email:
         await set_json_cache(_email_cache_key(email), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
-    token = create_access_token(client["client_id"])
+    tokens = await issue_client_tokens(client["client_id"])
     return {
-        "access_token": token,
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
         "client_id": client["client_id"],
         "business_name": client["business_name"],
     }
@@ -562,9 +719,10 @@ async def complete_google_client_setup(current_client: dict[str, Any], payload: 
     if normalized_phone:
         await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
 
-    token = create_access_token(updated_client["client_id"])
+    tokens = await issue_client_tokens(updated_client["client_id"])
     return {
-        "access_token": token,
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
         "client_id": updated_client["client_id"],
         "business_name": updated_client["business_name"],
     }
@@ -589,12 +747,118 @@ async def login_or_register_google_user(email: str, name: str | None = None) -> 
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     await set_json_cache(_email_cache_key(normalized_email), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
-    token = create_access_token(client["client_id"])
+    tokens = await issue_client_tokens(client["client_id"])
     return {
-        "access_token": token,
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
         "client_id": client["client_id"],
         "business_name": client["business_name"],
     }
+
+
+async def create_google_auth_exchange(auth_result: dict[str, str]) -> str:
+    return await create_auth_exchange_code(
+        client_id=auth_result["client_id"],
+        access_token=auth_result["access_token"],
+        refresh_token=auth_result["refresh_token"],
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=GOOGLE_AUTH_EXCHANGE_EXPIRE_SECONDS),
+    )
+
+
+async def consume_google_auth_exchange(code: str) -> dict[str, str]:
+    record = await consume_auth_exchange_code(code)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Google sign-in code is invalid or expired.")
+    return {
+        "access_token": str(record.get("access_token") or ""),
+        "refresh_token": str(record.get("refresh_token") or ""),
+        "client_id": str(record.get("client_id") or ""),
+    }
+
+
+async def refresh_client_session(refresh_token: str) -> dict[str, str]:
+    payload = decode_refresh_token(refresh_token)
+    current_jti = payload["jti"]
+    if await is_token_denied(current_jti):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is no longer valid.")
+
+    record = await get_refresh_token_record(current_jti)
+    if not record:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is not recognized.")
+
+    if str(record.get("client_id") or "") != payload["client_id"]:
+        await revoke_refresh_token_family(payload["family_id"], revoke_reason="client_mismatch")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is invalid.")
+
+    revoked_at = _parse_iso_datetime(str(record.get("revoked_at") or ""))
+    expires_at = _parse_iso_datetime(str(record.get("expires_at") or ""))
+    if revoked_at is not None or expires_at is None or expires_at <= datetime.now(timezone.utc):
+        await revoke_refresh_token_family(payload["family_id"], revoke_reason="expired_or_reused")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has expired.")
+
+    tokens = await issue_client_tokens(payload["client_id"], refresh_family_id=payload["family_id"])
+    next_refresh_payload = decode_refresh_token(tokens["refresh_token"])
+    await mark_refresh_token_used(
+        current_jti,
+        replaced_by_jti=next_refresh_payload["jti"],
+        revoke_reason="rotated",
+        revoke=True,
+    )
+    await add_token_to_denylist(
+        current_jti,
+        token_type="refresh",
+        client_id=payload["client_id"],
+        expires_at=expires_at,
+    )
+
+    client = await get_client_by_id(payload["client_id"])
+    if not client:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Client account no longer exists.")
+
+    return {
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
+        "client_id": client["client_id"],
+        "business_name": client["business_name"],
+    }
+
+
+async def logout_client(access_token: str | None = None, refresh_token: str | None = None) -> str | None:
+    revoked_client_id: str | None = None
+    if access_token:
+        try:
+            payload = jwt.decode(access_token, JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
+            access_jti = str(payload.get("jti") or "").strip()
+            access_exp = payload.get("exp")
+            client_id = str(payload.get("sub") or "").strip() or None
+            if access_jti and access_exp:
+                expires_at = datetime.fromtimestamp(float(access_exp), tz=timezone.utc)
+                await add_token_to_denylist(access_jti, token_type="access", client_id=client_id, expires_at=expires_at)
+                revoked_client_id = client_id or revoked_client_id
+        except Exception:
+            pass
+
+    if refresh_token:
+        try:
+            payload = decode_refresh_token(refresh_token)
+            record = await get_refresh_token_record(payload["jti"])
+            expires_at = _parse_iso_datetime(str((record or {}).get("expires_at") or "")) or datetime.now(timezone.utc)
+            await add_token_to_denylist(
+                payload["jti"],
+                token_type="refresh",
+                client_id=payload["client_id"],
+                expires_at=expires_at,
+            )
+            revoked_client_id = payload["client_id"] or revoked_client_id
+            await mark_refresh_token_used(
+                payload["jti"],
+                revoke_reason="logout",
+                revoke=True,
+            )
+            await revoke_refresh_token_family(payload["family_id"], revoke_reason="logout")
+        except HTTPException:
+            pass
+    return revoked_client_id
 
 
 async def exchange_google_code(*, code: str, callback_uri: str) -> dict[str, Any]:
@@ -713,9 +977,10 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
     normalized_phone = normalize_phone_number(phone_number)
     if normalized_phone:
         await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
-    token = create_access_token(client["client_id"])
+    tokens = await issue_client_tokens(client["client_id"])
     return {
-        "access_token": token,
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
         "client_id": client["client_id"],
         "business_name": client["business_name"],
     }

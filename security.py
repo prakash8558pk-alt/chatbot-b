@@ -61,6 +61,14 @@ BLOCKED_OUTBOUND_SUFFIXES = (".localhost", ".local", ".internal")
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
     if redis is None:
+        from database import increment_rate_limit_counter
+
+        count = await increment_rate_limit_counter(identifier, window_seconds=WINDOW_SECONDS)
+        if int(count) > limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Maximum {limit} requests per minute.",
+            )
         return
     key = f"ratelimit:{identifier}"
     count = await redis.incr(key)
@@ -90,7 +98,15 @@ async def rate_limit_request(request: Request) -> None:
         await _check_rate_limit(f"api-super-admin-login:{client_host}", SUPER_ADMIN_LOGIN_RATE_LIMIT)
         return
 
-    if path in {"/api/auth/login", "/api/auth/register", "/api/auth/check-phone"}:
+    if path in {
+        "/api/auth/login",
+        "/api/auth/register",
+        "/api/auth/check-phone",
+        "/api/auth/check-account",
+        "/api/auth/refresh",
+        "/api/auth/logout",
+        "/api/auth/google/exchange",
+    }:
         await _check_rate_limit(f"api-auth:{method}:{path}:{client_host}", AUTH_RATE_LIMIT)
         return
 

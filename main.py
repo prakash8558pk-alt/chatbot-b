@@ -34,9 +34,12 @@ from auth import (
     CheckPhonePayload,
     client_auth_setup_required,
     complete_google_client_setup,
+    consume_google_auth_exchange,
     GoogleSetupPayload,
     LoginPayload,
+    LogoutPayload,
     RegisterPayload,
+    RefreshTokenPayload,
     build_google_authorization_url,
     SuperAdminLoginPayload,
     SuperAdminTokenResponse,
@@ -53,10 +56,13 @@ from auth import (
     get_current_client,
     get_current_super_admin,
     invalidate_client_auth_cache,
+    logout_client,
     login_or_register_google_user,
     login_client,
     login_super_admin,
     register_client,
+    refresh_client_session,
+    create_google_auth_exchange,
 )
 from chat_memory import (
     append_message,
@@ -2124,10 +2130,11 @@ async def google_auth_callback(
             email=str(google_profile.get("email") or ""),
             name=google_profile.get("name"),
         )
+        exchange_code = await create_google_auth_exchange(auth_result)
         return RedirectResponse(
             url=_append_query_params(
                 frontend_redirect_uri,
-                auth_token=auth_result["access_token"],
+                code=exchange_code,
                 client_id=auth_result["client_id"],
             ),
             status_code=302,
@@ -2145,6 +2152,43 @@ async def google_auth_callback(
             url=_append_query_params(frontend_redirect_uri, auth_error=detail),
             status_code=302,
         )
+
+
+@app.post("/api/auth/refresh", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def refresh_auth_session(payload: RefreshTokenPayload) -> dict[str, str]:
+    return await refresh_client_session(payload.refresh_token)
+
+
+@app.post("/api/auth/logout", dependencies=[Depends(rate_limit_request)])
+async def logout_auth_session(
+    payload: LogoutPayload,
+    request: Request,
+) -> dict[str, bool]:
+    authorization = request.headers.get("authorization") or ""
+    access_token = authorization.removeprefix("Bearer ").strip() if authorization.startswith("Bearer ") else None
+    revoked_client_id = await logout_client(access_token, payload.refresh_token)
+    if revoked_client_id:
+        current_client = await get_client_by_id(revoked_client_id)
+        await _invalidate_client_read_caches(
+            revoked_client_id,
+            phone_number=current_client.get("phone_number") if current_client else None,
+            include_widget=True,
+        )
+    return {"ok": True}
+
+
+@app.get("/api/auth/google/exchange", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def google_auth_exchange(code: str = Query(...)) -> dict[str, str]:
+    result = await consume_google_auth_exchange(code)
+    client = await get_client_by_id(result["client_id"])
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+    return {
+        "access_token": result["access_token"],
+        "refresh_token": result["refresh_token"],
+        "client_id": client["client_id"],
+        "business_name": client["business_name"],
+    }
 
 
 @app.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
