@@ -64,9 +64,9 @@ class RegisterPayload(BaseModel):
     phone_number: str | None = None
     business_name: str | None = None
     name: str
-    m_pin: str | None = None
-    email: str | None = None
-    password: str | None = None
+    m_pin: str
+    email: str
+    password: str
 
 
 class LoginPayload(BaseModel):
@@ -473,37 +473,20 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
     name = (payload.name or "").strip()
     if len(name) < 2:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
-
-    using_phone = bool((payload.phone_number or "").strip())
-    using_email = bool((payload.email or "").strip())
-    if not using_phone and not using_email:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Add at least one email or mobile number to create your account.",
-        )
+    email = _validate_email(payload.email)
+    existing_email_client = await get_client_by_email(email)
+    if existing_email_client:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
 
     phone_number: str | None = None
-    email: str | None = None
-    m_pin_hash: str
-    password_hash: str | None = None
-
-    if using_phone:
+    if (payload.phone_number or "").strip():
         phone_number = _validate_phone_number(payload.phone_number or "")
         existing_client = await get_client_by_phone_number(phone_number)
         if existing_client:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
-        m_pin_hash = _hash_m_pin(payload.m_pin or "")
-    else:
-        m_pin_hash = _build_shadow_m_pin_hash()
 
-    if using_email:
-        email = _validate_email(payload.email)
-        existing_email_client = await get_client_by_email(email)
-        if existing_email_client:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
-        password_hash = _hash_password(payload.password or "")
-    elif using_phone:
-        password_hash = None
+    password_hash = _hash_password(payload.password)
+    m_pin_hash = _hash_m_pin(payload.m_pin)
 
     client = await create_client(
         phone_number=phone_number,
@@ -707,7 +690,7 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
 
         if not is_valid:
             await _record_failed_auth_attempt(failed_key)
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or password.")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number, password, or M-PIN.")
         if (
             upgraded_password_hash
             or upgraded_m_pin_hash
