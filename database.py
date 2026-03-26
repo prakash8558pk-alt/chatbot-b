@@ -864,7 +864,21 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
         params.append(normalized_last_ten)
     if not conditions:
         return None
-    return await fetch_one(f"SELECT * FROM clients WHERE {' OR '.join(conditions)} LIMIT 1", tuple(params))
+    rows = await fetch_all(f"SELECT * FROM clients WHERE {' OR '.join(conditions)}", tuple(params))
+    if not rows:
+        return None
+
+    def _score(row: dict[str, Any]) -> tuple[int, int, str]:
+        row_phone = str(row.get("phone_number") or row.get("phone") or "").strip()
+        normalized_row_phone = normalize_phone_number(row_phone) or ""
+        exact_match = 0 if row_phone in deduped_candidates or normalized_row_phone == normalized else 1
+        last_ten_match = 0 if normalized_row_phone[-10:] == normalized_last_ten else 1
+        placeholder_penalty = 1 if row_phone.startswith("email:") else 0
+        created_at = str(row.get("created_at") or "")
+        return (exact_match + last_ten_match + placeholder_penalty, placeholder_penalty, created_at)
+
+    rows.sort(key=_score)
+    return rows[0]
 
 
 async def get_client_by_email(email: str) -> dict[str, Any] | None:
