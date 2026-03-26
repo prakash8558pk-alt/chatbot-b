@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from chat_memory import redis
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
+    complete_client_auth_setup,
     create_client,
     ensure_client_billing,
     get_client_by_email,
@@ -91,6 +92,14 @@ class SuperAdminTokenResponse(BaseModel):
     token_type: str = "bearer"
     admin_id: str
     name: str
+
+
+class GoogleSetupPayload(BaseModel):
+    name: str
+    business_name: str
+    phone_number: str | None = None
+    password: str | None = None
+    m_pin: str | None = None
 
 
 def _client_cache_key(client_id: str) -> str:
@@ -482,6 +491,66 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
         "access_token": token,
         "client_id": client["client_id"],
         "business_name": client["business_name"],
+    }
+
+
+def client_auth_setup_required(client: dict[str, Any]) -> bool:
+    phone_number = str(client.get("phone_number") or "").strip()
+    has_real_phone = bool(phone_number) and not phone_number.startswith("email:")
+    has_password = bool(client.get("password_hash"))
+    has_m_pin = bool(client.get("m_pin_hash")) and has_real_phone
+    return (not has_real_phone) and (not has_password) and (not has_m_pin)
+
+
+async def complete_google_client_setup(current_client: dict[str, Any], payload: GoogleSetupPayload) -> dict[str, str]:
+    name = (payload.name or "").strip()
+    business_name = (payload.business_name or "").strip()
+    if len(name) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
+    if len(business_name) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Company name is required.")
+
+    normalized_phone: str | None = None
+    password_hash: str | None = None
+    m_pin_hash: str | None = None
+
+    if (payload.phone_number or "").strip():
+        normalized_phone = _validate_phone_number(payload.phone_number or "")
+        existing_client = await get_client_by_phone_number(normalized_phone)
+        if existing_client and existing_client.get("client_id") != current_client.get("client_id"):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
+        m_pin_hash = _hash_m_pin(payload.m_pin or "")
+
+    if (payload.password or "").strip():
+        password_hash = _hash_password(payload.password or "")
+
+    if not password_hash and not m_pin_hash:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Set a password or add mobile number with a 6-digit M-PIN to finish setup.",
+        )
+
+    updated_client = await complete_client_auth_setup(
+        current_client["client_id"],
+        name=name,
+        business_name=business_name,
+        phone_number=normalized_phone,
+        password_hash=password_hash,
+        m_pin_hash=m_pin_hash,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found.")
+
+    await ensure_client_billing(updated_client["client_id"])
+    await set_json_cache(_client_cache_key(updated_client["client_id"]), updated_client, AUTH_CACHE_TTL_SECONDS)
+    if normalized_phone:
+        await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
+
+    token = create_access_token(updated_client["client_id"])
+    return {
+        "access_token": token,
+        "client_id": updated_client["client_id"],
+        "business_name": updated_client["business_name"],
     }
 
 

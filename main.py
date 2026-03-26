@@ -32,6 +32,9 @@ from ai_engine import generate_ai_reply, generate_tts_audio_bytes
 from auth import (
     CheckAccountPayload,
     CheckPhonePayload,
+    client_auth_setup_required,
+    complete_google_client_setup,
+    GoogleSetupPayload,
     LoginPayload,
     RegisterPayload,
     build_google_authorization_url,
@@ -1714,7 +1717,8 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
 
 
 async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
-    phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
+    raw_phone_number = sanitize_text(client.get("phone_number"), max_length=40) or None
+    phone_number = None if raw_phone_number and raw_phone_number.startswith("email:") else raw_phone_number
     billing = await get_client_billing_snapshot(client["client_id"])
     widget_preferences = await get_widget_preferences(client["client_id"]) or {}
     whatsapp_account = await get_whatsapp_account(client["client_id"])
@@ -1741,6 +1745,9 @@ async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
         "email": sanitize_text(client.get("email"), max_length=255) or None,
         "phone": phone_number,
         "phone_number": phone_number,
+        "auth_setup_required": client_auth_setup_required(client),
+        "has_password": bool(client.get("password_hash")),
+        "has_m_pin": bool(client.get("m_pin_hash")) and bool(phone_number),
         "settings_revision": client_revision,
         "integrations_revision": client_revision,
         "widget_revision": widget_revision,
@@ -2219,6 +2226,13 @@ async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
         READ_CACHE_SHORT_TTL_SECONDS,
         lambda: _serialize_client(current_client),
     )
+
+
+@app.post("/api/auth/complete-google-setup", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
+async def complete_google_setup(payload: GoogleSetupPayload, current_client: dict = Depends(get_current_client)) -> dict[str, str]:
+    result = await complete_google_client_setup(current_client, payload)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"), include_widget=True)
+    return result
 
 
 @app.get("/api/client/billing/status", dependencies=[Depends(rate_limit_request)])

@@ -1098,6 +1098,47 @@ async def update_client_profile(
     return await get_client_by_id(client_id)
 
 
+async def complete_client_auth_setup(
+    client_id: str,
+    *,
+    name: str,
+    business_name: str,
+    phone_number: str | None = None,
+    password_hash: str | None = None,
+    m_pin_hash: str | None = None,
+) -> dict[str, Any] | None:
+    current_client = await get_client_by_id(client_id)
+    if not current_client:
+        return None
+
+    normalized_phone = normalize_phone_number(phone_number) if phone_number else None
+    next_phone = normalized_phone or current_client.get("phone_number")
+    if isinstance(next_phone, str) and next_phone.startswith("email:") and normalized_phone is None:
+        next_phone = current_client.get("phone_number")
+
+    await execute(
+        """
+        UPDATE clients
+        SET name = ?,
+            business_name = ?,
+            phone_number = ?,
+            password_hash = COALESCE(?, password_hash),
+            m_pin_hash = COALESCE(?, m_pin_hash),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            _normalize_name(name),
+            _normalize_business_name(business_name),
+            next_phone,
+            _normalize_text(password_hash, max_length=255),
+            _normalize_text(m_pin_hash, max_length=255),
+            client_id,
+        ),
+    )
+    return await get_client_by_id(client_id)
+
+
 async def update_persona_settings(
     client_id: str,
     system_prompt: str,
