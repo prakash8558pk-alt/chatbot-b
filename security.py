@@ -30,9 +30,10 @@ INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT = 360
 WIDGET_CONFIG_RATE_LIMIT = 120
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
-WEBSOCKET_IP_RATE_LIMIT = 10
+WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 10
-WEBSOCKET_CONNECT_RATE_LIMIT = 5
+WEBSOCKET_FINGERPRINT_RATE_LIMIT = 20
+WEBSOCKET_CONNECT_RATE_LIMIT = 50
 WEBSOCKET_MAX_MESSAGE_CHARS = 8000
 WEBSOCKET_WIDGET_CONNECTION_LIMIT = 3
 WEBSOCKET_ADMIN_CONNECTION_LIMIT = 10
@@ -168,10 +169,12 @@ async def rate_limit_session(session_id: str, source: str | None = None) -> None
     await _check_rate_limit(f"chat:{scope}:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
 
 
-async def rate_limit_websocket_message(websocket: WebSocket, session_id: str) -> bool:
+async def rate_limit_websocket_message(websocket: WebSocket, session_id: str, *, fingerprint: str | None = None) -> bool:
     try:
         client_host = websocket.client.host if websocket.client else "unknown"
         await _check_rate_limit(f"ws-ip:{client_host}", WEBSOCKET_IP_RATE_LIMIT)
+        if fingerprint:
+            await _check_rate_limit(f"ws-fingerprint:{fingerprint}", WEBSOCKET_FINGERPRINT_RATE_LIMIT)
         await _check_rate_limit(f"ws-session:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
         return True
     except HTTPException:
@@ -184,10 +187,12 @@ async def rate_limit_websocket_message(websocket: WebSocket, session_id: str) ->
         return False
 
 
-async def rate_limit_websocket_connect(websocket: WebSocket, scope: str) -> bool:
+async def rate_limit_websocket_connect(websocket: WebSocket, scope: str, *, fingerprint: str | None = None) -> bool:
     try:
         client_host = websocket.client.host if websocket.client else "unknown"
         await _check_rate_limit(f"ws-connect-ip:{client_host}", WEBSOCKET_CONNECT_RATE_LIMIT)
+        if fingerprint:
+            await _check_rate_limit(f"ws-connect-fingerprint:{fingerprint}", WEBSOCKET_FINGERPRINT_RATE_LIMIT)
         await _check_rate_limit(f"ws-connect-scope:{scope}", WEBSOCKET_CONNECT_RATE_LIMIT)
         return True
     except HTTPException:

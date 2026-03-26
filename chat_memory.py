@@ -16,7 +16,7 @@ if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN")
         token=os.getenv("UPSTASH_REDIS_REST_TOKEN"),
     )
 
-MAX_MESSAGES = 24
+MAX_MESSAGES = 120
 SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
@@ -40,6 +40,10 @@ def _sessions_key(client_id: str) -> str:
 
 def _human_mode_key(session_id: str) -> str:
     return f"human_mode_{session_id}"
+
+
+def _session_connection_count_key(session_id: str) -> str:
+    return f"chat:{session_id}:connections"
 
 
 def _memory_key(session_id: str) -> str:
@@ -115,6 +119,23 @@ def _truthy_flag(value: Any) -> bool:
     return str(_normalize_value(value) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    normalized = _normalize_value(value)
+    if not isinstance(normalized, str) or not normalized:
+        return None
+    try:
+        return datetime.fromisoformat(normalized.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _is_future_iso_datetime(value: Any) -> bool:
+    parsed = _parse_iso_datetime(value)
+    if parsed is None:
+        return False
+    return parsed > datetime.now(timezone.utc)
+
+
 async def _hset_many(key: str, values: dict[str, Any]) -> None:
     if redis is None:
         return
@@ -129,6 +150,7 @@ async def _touch_session_ttl(session_id: str) -> None:
     await redis.expire(_meta_key(session_id), SESSION_HISTORY_TTL_SECONDS)
     await redis.expire(_memory_key(session_id), SESSION_HISTORY_TTL_SECONDS)
     await redis.expire(_human_mode_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+    await redis.expire(_session_connection_count_key(session_id), SESSION_HISTORY_TTL_SECONDS)
 
 
 async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
@@ -298,17 +320,18 @@ async def _build_session_summary(client_id: str, session_id: str) -> dict[str, A
                     normalized[key] = memory.get(key)
 
     normalized["session_id"] = session_id
-    normalized["human_mode"] = _truthy_flag(normalized.get("human_mode"))
-    started_at = _normalize_value(normalized.get("started_at"))
-    if isinstance(started_at, str) and started_at:
-        try:
-            started_at_dt = datetime.fromisoformat(started_at.replace("Z", "+00:00"))
-            normalized["time_on_site_seconds"] = max(int((datetime.now(timezone.utc) - started_at_dt).total_seconds()), 0)
-        except ValueError:
-            normalized["time_on_site_seconds"] = 0
+    ai_pause_active = _is_future_iso_datetime(normalized.get("ai_paused_until"))
+    normalized["human_mode"] = _truthy_flag(normalized.get("human_mode")) or ai_pause_active
+    started_at_dt = _parse_iso_datetime(normalized.get("started_at"))
+    if started_at_dt is not None:
+        normalized["time_on_site_seconds"] = max(int((datetime.now(timezone.utc) - started_at_dt).total_seconds()), 0)
     else:
         normalized["time_on_site_seconds"] = 0
-    normalized["ai_paused"] = _truthy_flag(normalized.get("human_mode"))
+    if ai_pause_active:
+        normalized["ai_status"] = "paused"
+    else:
+        normalized["ai_status"] = str(normalized.get("ai_status") or "active")
+    normalized["ai_paused"] = normalized["human_mode"]
     return normalized
 
 
@@ -330,13 +353,22 @@ async def register_active_session(
 ) -> None:
     if redis is None:
         return
+    existing_metadata = await get_session_meta(session_id)
     hydrated_fields: dict[str, Any] = {}
     if client_ip:
         ip_memory = await get_ip_memory(client_id, client_ip)
         for key in ("visitor_name", "visitor_phone", "intent_summary"):
             if ip_memory.get(key):
                 hydrated_fields[key] = ip_memory.get(key)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing_started_at = _normalize_value(existing_metadata.get("started_at"))
+    if not isinstance(existing_started_at, str) or not existing_started_at:
+        existing_started_at = now_iso
+    preserved_human_mode = existing_metadata.get("human_mode")
+    if preserved_human_mode in {None, ""}:
+        preserved_human_mode = "1" if _is_future_iso_datetime(existing_metadata.get("ai_paused_until")) else "0"
     await redis.sadd(_sessions_key(client_id), session_id)
+    connection_count = await redis.incr(_session_connection_count_key(session_id))
     await _hset_many(
         _meta_key(session_id),
         {
@@ -348,19 +380,45 @@ async def register_active_session(
             "browser_name": browser_name or "",
             "os_name": os_name or "",
             "geo_location": geo_location or "",
-            "started_at": datetime.now(timezone.utc).isoformat(),
-            "last_seen": datetime.now(timezone.utc).isoformat(),
-            "human_mode": "0",
+            "started_at": existing_started_at,
+            "last_seen": now_iso,
+            "human_mode": str(preserved_human_mode),
+            "connection_count": int(connection_count or 1),
             **hydrated_fields,
         },
     )
     await _touch_session_ttl(session_id)
 
 
-async def unregister_active_session(client_id: str, session_id: str) -> None:
+async def unregister_active_session(client_id: str, session_id: str) -> bool:
     if redis is None:
-        return
+        return True
+    remaining_connections = 0
+    try:
+        remaining_connections = int(await redis.decr(_session_connection_count_key(session_id)) or 0)
+    except Exception:
+        remaining_connections = 0
+    if remaining_connections > 0:
+        await _hset_many(
+            _meta_key(session_id),
+            {
+                "connection_count": remaining_connections,
+                "last_seen": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        await _touch_session_ttl(session_id)
+        return False
+    await redis.delete(_session_connection_count_key(session_id))
     await redis.srem(_sessions_key(client_id), session_id)
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "connection_count": 0,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+    return True
 
 
 async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
@@ -496,6 +554,37 @@ async def get_ai_pause_until(session_id: str) -> str | None:
     value = await redis.hget(_meta_key(session_id), "ai_paused_until")
     value = _normalize_value(value)
     return value if isinstance(value, str) and value else None
+
+
+async def set_pending_seen_admin_message(session_id: str, client_message_id: str | None) -> None:
+    if redis is None or not client_message_id:
+        return
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "pending_seen_admin_message_id": client_message_id,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+
+
+async def consume_pending_seen_admin_message(session_id: str) -> str | None:
+    if redis is None:
+        return None
+    metadata = await get_session_meta(session_id)
+    value = str(metadata.get("pending_seen_admin_message_id") or "").strip()
+    if not value:
+        return None
+    await _hset_many(
+        _meta_key(session_id),
+        {
+            "pending_seen_admin_message_id": "",
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_session_ttl(session_id)
+    return value
 
 
 async def get_human_owner(session_id: str) -> dict[str, Any]:

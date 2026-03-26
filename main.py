@@ -73,6 +73,7 @@ from auth import (
 from chat_memory import (
     append_message,
     claim_human_owner,
+    consume_pending_seen_admin_message,
     count_active_sessions,
     delete_cache_value,
     delete_cache_values,
@@ -88,6 +89,7 @@ from chat_memory import (
     mark_human_activity,
     register_active_session,
     release_human_owner,
+    set_pending_seen_admin_message,
     set_ai_pause,
     set_cache_value,
     set_current_page,
@@ -198,6 +200,7 @@ READ_CACHE_LONG_TTL_SECONDS = 300
 LIVE_CHAT_SNAPSHOT_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
 LIVE_CHAT_ADMIN_PAUSE_SECONDS = 30 * 60
+LIVE_CHAT_DISCONNECT_GRACE_SECONDS = 6
 HUMAN_MODE_IDLE_TIMEOUT_SECONDS = int(os.getenv("HUMAN_MODE_IDLE_TIMEOUT_SECONDS", "120"))
 HUMAN_MODE_AUTO_RESUME_ENABLED = os.getenv("HUMAN_MODE_AUTO_RESUME_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
@@ -1359,6 +1362,7 @@ ADMIN_CONNECTIONS: dict[str, set[WebSocket]] = defaultdict(set)
 SESSION_SNAPSHOT_TASKS: dict[str, asyncio.Task[None]] = {}
 SESSION_SNAPSHOT_DIRTY: dict[str, bool] = defaultdict(bool)
 SESSION_SNAPSHOT_LOCKS: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+SESSION_DISCONNECT_TASKS: dict[str, asyncio.Task[None]] = {}
 
 
 @app.middleware("http")
@@ -1989,6 +1993,41 @@ async def _broadcast_session_delta(client_id: str, session_id: str, *, removed: 
     await _broadcast_session_event(client_id, {"type": "session_upsert", "session": item}, session_id=session_id)
 
 
+def _session_disconnect_task_key(client_id: str, session_id: str) -> str:
+    return f"{client_id}:{session_id}"
+
+
+def _cancel_session_disconnect_task(client_id: str, session_id: str) -> None:
+    task_key = _session_disconnect_task_key(client_id, session_id)
+    existing_task = SESSION_DISCONNECT_TASKS.pop(task_key, None)
+    if existing_task and not existing_task.done():
+        existing_task.cancel()
+
+
+def _schedule_session_disconnect_broadcast(client_id: str, session_id: str) -> None:
+    _cancel_session_disconnect_task(client_id, session_id)
+    task_key = _session_disconnect_task_key(client_id, session_id)
+
+    async def _worker() -> None:
+        try:
+            await asyncio.sleep(LIVE_CHAT_DISCONNECT_GRACE_SECONDS)
+            if VISITOR_CLIENTS.get(session_id) == client_id:
+                return
+            item = await get_active_session_summary(client_id, session_id)
+            if item:
+                await _broadcast_session_event(client_id, {"type": "session_upsert", "session": item}, session_id=session_id)
+                return
+            await _broadcast_session_event(client_id, {"type": "session_remove", "sessionId": session_id}, session_id=session_id)
+        except asyncio.CancelledError:
+            return
+        except Exception:  # noqa: BLE001
+            logger.exception("Live chat delayed disconnect broadcast failed for client %s session %s.", client_id, session_id)
+        finally:
+            SESSION_DISCONNECT_TASKS.pop(task_key, None)
+
+    SESSION_DISCONNECT_TASKS[task_key] = asyncio.create_task(_worker())
+
+
 async def _send_session_snapshot(client_id: str, *, immediate: bool = False) -> None:
     if immediate:
         SESSION_SNAPSHOT_DIRTY[client_id] = False
@@ -2021,11 +2060,11 @@ async def _broadcast_to_admins(client_id: str, payload: dict[str, Any]) -> None:
     await emit_admin_event(client_id, payload, _local_delivery)
 
 
-async def _notify_visitor(session_id: str, payload: dict[str, Any], *, client_id: str | None = None) -> None:
+async def _notify_visitor(session_id: str, payload: dict[str, Any], *, client_id: str | None = None) -> int:
     async def _local_delivery(local_payload: dict[str, Any]) -> int:
         return await _deliver_visitor_payload_local(session_id, local_payload)
 
-    await emit_visitor_event(session_id, payload, _local_delivery, client_id=client_id)
+    return await emit_visitor_event(session_id, payload, _local_delivery, client_id=client_id)
 
 
 async def _ensure_human_owner_access(session_id: str, actor_id: str, actor_label: str | None = None, *, allow_claim: bool = False) -> None:
@@ -2112,6 +2151,8 @@ async def _send_live_chat_admin_message(
     await mark_human_activity(safe_session_id)
     await set_handover_request(safe_session_id, False)
     await set_ai_pause(safe_session_id, pause_until, actor_label=actor_label)
+    if safe_client_message_id:
+        await set_pending_seen_admin_message(safe_session_id, safe_client_message_id)
     await append_message(
         safe_session_id,
         "assistant",
@@ -2121,7 +2162,16 @@ async def _send_live_chat_admin_message(
             "client_message_id": safe_client_message_id or "",
         },
     )
-    await _notify_visitor(safe_session_id, {"type": "assistant", "content": safe_message, "createdAt": event_timestamp}, client_id=client_id)
+    delivered_count = await _notify_visitor(
+        safe_session_id,
+        {
+            "type": "assistant",
+            "content": safe_message,
+            "createdAt": event_timestamp,
+            "clientMessageId": safe_client_message_id,
+        },
+        client_id=client_id,
+    )
 
     admin_payload = {
         "type": "admin_message",
@@ -2129,6 +2179,7 @@ async def _send_live_chat_admin_message(
         "content": safe_message,
         "createdAt": event_timestamp,
         "clientMessageId": safe_client_message_id,
+        "deliveryStatus": "delivered" if delivered_count > 0 else "sent",
     }
     await _broadcast_to_admins(client_id, admin_payload)
     await _broadcast_session_delta(client_id, safe_session_id)
@@ -3096,6 +3147,8 @@ async def takeover_session(payload: SessionPayload, request: Request, current_cl
     await _ensure_human_owner_access(payload.session_id, actor_id, actor_label, allow_claim=True)
     pause_until = (datetime.now(timezone.utc) + timedelta(seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS)).isoformat()
     await set_human_mode(payload.session_id, True)
+    await set_handover_request(payload.session_id, False)
+    await mark_human_activity(payload.session_id)
     await claim_human_owner(payload.session_id, actor_id, actor_label)
     await set_ai_pause(payload.session_id, pause_until, actor_label=actor_label)
     system_message = "An agent has joined the chat."
@@ -3115,6 +3168,7 @@ async def release_session(payload: SessionPayload, request: Request, current_cli
     actor_id, actor_label = _extract_live_actor_from_request(request)
     await _ensure_human_owner_access(payload.session_id, actor_id, actor_label, allow_claim=False)
     await set_human_mode(payload.session_id, False)
+    await set_handover_request(payload.session_id, False)
     await release_human_owner(payload.session_id)
     await set_ai_pause(payload.session_id, None, actor_label=actor_label)
     system_message = "The AI assistant has resumed the chat."
@@ -3420,38 +3474,34 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         await websocket.close(code=1008)
         return
 
-    await websocket.accept()
-    if not await rate_limit_websocket_connect(websocket, f"widget:{client_id}:{session_id}"):
-        return
-    if not await reserve_websocket_slot("widget-session", safe_session_id, WEBSOCKET_WIDGET_CONNECTION_LIMIT):
-        await websocket.close(code=1013)
-        return
     current_client = await get_client_by_id(client_id)
     if not current_client:
         await websocket.close(code=1008)
-        await release_websocket_slot("widget-session", safe_session_id)
         return
     try:
-        billing = await _ensure_client_access(current_client)
+        await _ensure_client_access(current_client)
     except HTTPException:
-        await _safe_send(
-            websocket,
-            {
-                "type": "assistant",
-                "content": "This workspace is temporarily unavailable because the plan is inactive or the lead limit has been reached.",
-            },
-        )
         await websocket.close(code=1008)
-        await release_websocket_slot("widget-session", safe_session_id)
         return
     client_ip = websocket.client.host if websocket.client else "unknown"
     user_agent = sanitize_text(websocket.headers.get("user-agent"), max_length=255)
     browser_name, os_name = _parse_browser_os(user_agent)
     geo_location = _resolve_geo_location(websocket.headers)
+    if not await rate_limit_websocket_connect(
+        websocket,
+        f"widget:{client_id}:{safe_session_id}",
+        fingerprint=f"widget:{client_id}:{safe_session_id}",
+    ):
+        return
+    if not await reserve_websocket_slot("widget-session", safe_session_id, WEBSOCKET_WIDGET_CONNECTION_LIMIT):
+        await websocket.close(code=1013)
+        return
     if not await reserve_websocket_slot("widget-ip", client_ip, 5):
         await websocket.close(code=1013)
         await release_websocket_slot("widget-session", safe_session_id)
         return
+    await websocket.accept()
+    _cancel_session_disconnect_task(client_id, safe_session_id)
     VISITOR_CONNECTIONS[safe_session_id] = websocket
     VISITOR_CLIENTS[safe_session_id] = client_id
     try:
@@ -3467,7 +3517,6 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         )
         await delete_cache_values([_cache_key_client_dashboard(client_id)])
         await _broadcast_session_delta(client_id, safe_session_id)
-        await append_message(safe_session_id, "system", "Connected to AI agent.", {"channel": "system"})
     except Exception:  # noqa: BLE001
         logger.exception("Widget websocket setup failed for client %s session %s.", client_id, safe_session_id)
 
@@ -3486,12 +3535,24 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                     payload = {"type": "message", "message": raw_message}
 
                 message_type = payload.get("type", "message")
-                if message_type not in {"message", "ping", "page_view"}:
+                if message_type not in {"message", "ping", "page_view", "typing"}:
                     await _safe_send(websocket, {"type": "system", "content": "Unsupported widget event."})
                     continue
 
                 if message_type == "ping":
                     await websocket.send_json({"type": "pong"})
+                    continue
+
+                if message_type == "typing":
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "visitor_typing",
+                            "sessionId": safe_session_id,
+                            "active": bool(payload.get("active", True)),
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
                     continue
 
                 if message_type == "page_view":
@@ -3509,7 +3570,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                 event_timestamp = datetime.now(timezone.utc).isoformat()
 
                 try:
-                    rate_limited_ok = await rate_limit_websocket_message(websocket, safe_session_id)
+                    rate_limited_ok = await rate_limit_websocket_message(
+                        websocket,
+                        safe_session_id,
+                        fingerprint=f"widget:{client_id}:{safe_session_id}",
+                    )
                 except Exception:  # noqa: BLE001
                     logger.exception("Websocket rate-limit check failed for client %s session %s.", client_id, safe_session_id)
                     rate_limited_ok = True
@@ -3544,10 +3609,12 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                     logger.exception("Human mode lookup failed for client %s session %s.", client_id, safe_session_id)
                     human_mode = False
                     ai_pause_until = None
+                parsed_pause_until = _parse_iso_datetime(ai_pause_until)
+                if parsed_pause_until is not None and parsed_pause_until > datetime.now(timezone.utc):
+                    human_mode = True
 
                 if human_mode:
                     human_mode_active = True
-                    parsed_pause_until = _parse_iso_datetime(ai_pause_until)
                     try:
                         last_human_active = await get_human_last_active(safe_session_id)
                         parsed_last_human_active = _parse_iso_datetime(last_human_active)
@@ -3563,6 +3630,18 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
 
                     try:
                         await append_message(safe_session_id, "user", user_message, {"page_url": _sanitize_page_url(payload.get("pageUrl")), "channel": "human"})
+                        seen_message_id = await consume_pending_seen_admin_message(safe_session_id)
+                        if seen_message_id:
+                            await _broadcast_to_admins(
+                                client_id,
+                                {
+                                    "type": "message_status",
+                                    "sessionId": safe_session_id,
+                                    "clientMessageId": seen_message_id,
+                                    "status": "seen",
+                                    "createdAt": event_timestamp,
+                                },
+                            )
                     except Exception:  # noqa: BLE001
                         logger.exception("Human-mode message append failed for client %s session %s.", client_id, safe_session_id)
                     if not ADMIN_CONNECTIONS.get(client_id) or not human_mode_active:
@@ -3624,6 +3703,16 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         continue
 
                 try:
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "assistant_typing",
+                            "sessionId": safe_session_id,
+                            "active": True,
+                            "createdAt": event_timestamp,
+                        },
+                    )
+
                     async def _emit_ai_stream(stream_payload: dict[str, Any]) -> None:
                         await _notify_visitor(safe_session_id, stream_payload, client_id=client_id)
                         await _broadcast_to_admins(
@@ -3649,6 +3738,16 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                         "lead_captured": False,
                         "streamed": False,
                     }
+                finally:
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "assistant_typing",
+                            "sessionId": safe_session_id,
+                            "active": False,
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
 
                 try:
                     if not result.get("streamed"):
@@ -3710,9 +3809,12 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         await release_websocket_slot("widget-session", safe_session_id)
         await release_websocket_slot("widget-ip", client_ip)
         try:
-            await unregister_active_session(client_id, safe_session_id)
+            session_removed = await unregister_active_session(client_id, safe_session_id)
             await delete_cache_values([_cache_key_client_dashboard(client_id)])
-            await _broadcast_session_delta(client_id, safe_session_id, removed=True)
+            if session_removed:
+                _schedule_session_disconnect_broadcast(client_id, safe_session_id)
+            else:
+                await _broadcast_session_delta(client_id, safe_session_id)
         except Exception:  # noqa: BLE001
             logger.exception("Widget websocket cleanup failed for client %s session %s.", client_id, safe_session_id)
 
@@ -3728,12 +3830,13 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
         await websocket.close(code=1008)
         return
 
-    await websocket.accept(subprotocol="rf-admin-v1")
-    if not await rate_limit_websocket_connect(websocket, f"admin:{client_id}"):
+    actor_fingerprint = f"admin:{client_id}:{ticket_payload['actor_id']}"
+    if not await rate_limit_websocket_connect(websocket, f"admin:{client_id}", fingerprint=actor_fingerprint):
         return
     if not await reserve_websocket_slot("admin-client", client_id, WEBSOCKET_ADMIN_CONNECTION_LIMIT):
         await websocket.close(code=1013)
         return
+    await websocket.accept(subprotocol="rf-admin-v1")
     ADMIN_CONNECTIONS[client_id].add(websocket)
     try:
         await _send_session_snapshot(client_id, immediate=True)
@@ -3751,7 +3854,11 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                     await _safe_send(websocket, {"type": "system", "content": "Message too large. Please keep it shorter."})
                     continue
                 try:
-                    rate_limited_ok = await rate_limit_websocket_message(websocket, f"admin:{client_id}")
+                    rate_limited_ok = await rate_limit_websocket_message(
+                        websocket,
+                        actor_fingerprint,
+                        fingerprint=actor_fingerprint,
+                    )
                 except Exception:  # noqa: BLE001
                     logger.exception("Admin websocket rate-limit check failed for client %s.", client_id)
                     rate_limited_ok = True
@@ -3768,6 +3875,19 @@ async def admin_socket(websocket: WebSocket, client_id: str) -> None:
                 session_id = payload.get("sessionId")
                 if message_type == "ping":
                     await websocket.send_json({"type": "pong", "createdAt": datetime.now(timezone.utc).isoformat()})
+                    continue
+                if message_type == "admin_typing" and session_id:
+                    await _broadcast_to_admins(
+                        client_id,
+                        {
+                            "type": "admin_typing",
+                            "sessionId": session_id,
+                            "active": bool(payload.get("active", True)),
+                            "actorId": ticket_payload["actor_id"],
+                            "actorLabel": ticket_payload.get("actor_label"),
+                            "createdAt": datetime.now(timezone.utc).isoformat(),
+                        },
+                    )
                     continue
                 if message_type not in {"takeover", "release", "admin_message"}:
                     await websocket.send_json({"type": "system", "content": "Unsupported admin event."})
