@@ -698,7 +698,7 @@ def _normalize_domain(value: str) -> str | None:
 
 
 def _get_whatsapp_gateway_url() -> str:
-    return (os.getenv("WHATSAPP_GATEWAY_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
+    return (os.getenv("WHATSAPP_GATEWAY_URL") or "https://resultfast-whatsapp-gateway.onrender.com").strip().rstrip("/")
 
 
 def _get_whatsapp_gateway_key() -> str:
