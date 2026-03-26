@@ -24,6 +24,7 @@ from database import (
     get_super_admin_by_email,
     get_super_admin_by_id,
     normalize_phone_number,
+    update_client_auth_credentials,
     verify_super_admin_password,
 )
 from env_loader import load_backend_env
@@ -32,7 +33,7 @@ load_backend_env()
 
 JWT_SECRET = os.getenv("JWT_SECRET", "change-this-secret-in-production")
 JWT_ALGORITHM = "HS256"
-ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
+ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", str(60 * 24 * 365)))
 WIDGET_SESSION_EXPIRE_MINUTES = int(os.getenv("WIDGET_SESSION_EXPIRE_MINUTES", str(60 * 24 * 3)))
 LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES = int(os.getenv("LIVE_CHAT_WS_TICKET_EXPIRE_MINUTES", "5"))
 AUTH_CACHE_TTL_SECONDS = 300
@@ -187,20 +188,52 @@ def _hash_password(password: str) -> str:
     return password_context.hash(_validate_password(password))
 
 
+def _hash_legacy_password(password: str) -> str:
+    candidate = (password or "").strip()
+    if not candidate:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password is required.")
+    return password_context.hash(candidate)
+
+
 def _build_shadow_m_pin_hash() -> str:
     return password_context.hash(secrets.token_urlsafe(24))
 
 
-def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> bool:
+def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> tuple[bool, str | None]:
     if not m_pin_hash:
-        return False
-    return password_context.verify(_validate_m_pin(plain_m_pin), m_pin_hash)
+        return False, None
+    normalized = _validate_m_pin(plain_m_pin)
+    candidate_hash = (m_pin_hash or "").strip()
+    try:
+        if candidate_hash.startswith("$2"):
+            return password_context.verify(normalized, candidate_hash), None
+    except Exception:
+        pass
+    if candidate_hash == normalized:
+        return True, _hash_m_pin(normalized)
+    return False, None
 
 
-def _verify_password(plain_password: str, password_hash: str | None) -> bool:
+def _verify_password(plain_password: str, password_hash: str | None) -> tuple[bool, str | None]:
     if not password_hash:
-        return False
-    return password_context.verify(_validate_password(plain_password), password_hash)
+        return False, None
+    raw_password = (plain_password or "").strip()
+    if not raw_password:
+        return False, None
+    candidate_hash = (password_hash or "").strip()
+    validated_password = raw_password
+    try:
+        validated_password = _validate_password(raw_password)
+    except HTTPException:
+        validated_password = raw_password
+    try:
+        if candidate_hash.startswith("$2"):
+            return password_context.verify(validated_password, candidate_hash), None
+    except Exception:
+        pass
+    if candidate_hash == raw_password or candidate_hash == validated_password:
+        return True, _hash_legacy_password(raw_password)
+    return False, None
 
 
 def create_access_token(client_id: str) -> str:
@@ -635,9 +668,15 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
         failed_key = _client_failed_email_login_key(email)
         await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
         client = await get_client_by_email(email)
-        if not client or not _verify_password(payload.password or "", client.get("password_hash")):
+        is_valid = False
+        upgraded_password_hash: str | None = None
+        if client:
+            is_valid, upgraded_password_hash = _verify_password(payload.password or "", client.get("password_hash"))
+        if not client or not is_valid:
             await _record_failed_auth_attempt(failed_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+        if upgraded_password_hash:
+            client = await update_client_auth_credentials(client["client_id"], password_hash=upgraded_password_hash) or client
         phone_number = client.get("phone_number")
     elif phone_candidate:
         phone_number = _validate_phone_number(payload.phone_number or "")
@@ -651,22 +690,37 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
         password_candidate = (payload.password or "").strip()
         m_pin_candidate = (payload.m_pin or "").strip()
         is_valid = False
+        upgraded_password_hash: str | None = None
+        upgraded_m_pin_hash: str | None = None
 
         if password_candidate and client.get("password_hash"):
             try:
-                is_valid = _verify_password(password_candidate, client.get("password_hash"))
+                is_valid, upgraded_password_hash = _verify_password(password_candidate, client.get("password_hash"))
             except HTTPException:
                 is_valid = False
 
         if not is_valid and password_candidate and MPIN_REGEX.fullmatch(password_candidate):
-            is_valid = _verify_m_pin(password_candidate, client.get("m_pin_hash"))
+            is_valid, upgraded_m_pin_hash = _verify_m_pin(password_candidate, client.get("m_pin_hash"))
 
         if not is_valid and m_pin_candidate:
-            is_valid = _verify_m_pin(m_pin_candidate, client.get("m_pin_hash"))
+            is_valid, upgraded_m_pin_hash = _verify_m_pin(m_pin_candidate, client.get("m_pin_hash"))
 
         if not is_valid:
             await _record_failed_auth_attempt(failed_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or password.")
+        if (
+            upgraded_password_hash
+            or upgraded_m_pin_hash
+            or str(client.get("phone_number") or "").strip() != phone_number
+        ):
+            client = (
+                await update_client_auth_credentials(
+                    client["client_id"],
+                    phone_number=phone_number,
+                    password_hash=upgraded_password_hash,
+                    m_pin_hash=upgraded_m_pin_hash,
+                )
+            ) or client
     else:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email or phone number is required.")
 

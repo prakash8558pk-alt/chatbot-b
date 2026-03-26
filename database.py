@@ -61,6 +61,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "password_hash"): "ALTER TABLE clients ADD COLUMN password_hash TEXT",
     ("clients", "phone_number"): "ALTER TABLE clients ADD COLUMN phone_number TEXT",
     ("clients", "m_pin_hash"): "ALTER TABLE clients ADD COLUMN m_pin_hash TEXT",
+    ("clients", "created_at"): "ALTER TABLE clients ADD COLUMN created_at TEXT",
     ("clients", "subscription_status"): "ALTER TABLE clients ADD COLUMN subscription_status TEXT NOT NULL DEFAULT 'trial'",
     ("clients", "crm_webhook_url"): "ALTER TABLE clients ADD COLUMN crm_webhook_url TEXT",
     ("clients", "google_sheets_webhook_url"): "ALTER TABLE clients ADD COLUMN google_sheets_webhook_url TEXT",
@@ -103,6 +104,15 @@ async def _ensure_remote_client():
     global REMOTE_CLIENT
     if REMOTE_CLIENT is not None:
         return REMOTE_CLIENT
+    async with DB_INIT_LOCK:
+        if REMOTE_CLIENT is not None:
+            return REMOTE_CLIENT
+        if TURSO_DATABASE_URL and libsql_client is not None:
+            REMOTE_CLIENT = libsql_client.create_client(
+                TURSO_DATABASE_URL,
+                auth_token=TURSO_AUTH_TOKEN or None,
+            )
+        return REMOTE_CLIENT
 
 
 def _compact_query(query: str) -> str:
@@ -141,17 +151,6 @@ async def _remote_execute(query: str, params: Sequence[Any] = ()):
             error_message,
         )
         raise DatabaseExecutionError(error_message) from exc
-
-    async with DB_INIT_LOCK:
-        if REMOTE_CLIENT is not None:
-            return REMOTE_CLIENT
-        if TURSO_DATABASE_URL and libsql_client is not None:
-            REMOTE_CLIENT = libsql_client.create_client(
-                TURSO_DATABASE_URL,
-                auth_token=TURSO_AUTH_TOKEN or None,
-            )
-        return REMOTE_CLIENT
-
 
 def _sqlite_execute(query: str, params: Sequence[Any] = (), fetch: str = "none") -> Any:
     connection = sqlite3.connect(str(LOCAL_DB_PATH))
@@ -347,8 +346,10 @@ async def _migrate_clients_schema() -> None:
     name_source = "name" if "name" in columns else "'User'"
     m_pin_source = "m_pin_hash" if "m_pin_hash" in columns else "''"
     email_source = "email" if "email" in columns else "NULL"
+    password_source = "password_hash" if "password_hash" in columns else "NULL"
     telegram_source = "telegram_chat_id" if "telegram_chat_id" in columns else "NULL"
     prompt_source = "system_prompt" if "system_prompt" in columns else "'You are a helpful AI assistant.'"
+    created_source = "created_at" if "created_at" in columns else "CURRENT_TIMESTAMP"
     subscription_source = "subscription_status" if "subscription_status" in columns else "'trial'"
     crm_source = "crm_webhook_url" if "crm_webhook_url" in columns else "NULL"
     sheets_source = "google_sheets_webhook_url" if "google_sheets_webhook_url" in columns else "NULL"
@@ -356,6 +357,7 @@ async def _migrate_clients_schema() -> None:
     welcome_source = "widget_welcome_msg" if "widget_welcome_msg" in columns else "NULL"
     tone_source = "tone" if "tone" in columns else "'professional'"
     guardrails_source = "guardrails" if "guardrails" in columns else "NULL"
+    updated_source = "updated_at" if "updated_at" in columns else "CURRENT_TIMESTAMP"
 
     await execute("DROP TABLE IF EXISTS clients_new")
     await execute(
@@ -367,15 +369,18 @@ async def _migrate_clients_schema() -> None:
             business_name TEXT NOT NULL,
             m_pin_hash TEXT NOT NULL,
             email TEXT,
+            password_hash TEXT,
             telegram_chat_id TEXT,
             system_prompt TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
             crm_webhook_url TEXT,
             google_sheets_webhook_url TEXT,
             widget_color TEXT NOT NULL DEFAULT '#007bff',
             widget_welcome_msg TEXT,
             tone TEXT NOT NULL DEFAULT 'professional',
-            guardrails TEXT
+            guardrails TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
     )
@@ -388,15 +393,18 @@ async def _migrate_clients_schema() -> None:
             business_name,
             m_pin_hash,
             email,
+            password_hash,
             telegram_chat_id,
             system_prompt,
+            created_at,
             subscription_status,
             crm_webhook_url,
             google_sheets_webhook_url,
             widget_color,
             widget_welcome_msg,
             tone,
-            guardrails
+            guardrails,
+            updated_at
         )
         SELECT
             COALESCE(NULLIF({phone_source}, ''), 'migrated_' || client_id),
@@ -405,15 +413,18 @@ async def _migrate_clients_schema() -> None:
             {business_name_source},
             COALESCE({m_pin_source}, ''),
             {email_source},
+            {password_source},
             {telegram_source},
             {prompt_source},
+            {created_source},
             {subscription_source},
             {crm_source},
             {sheets_source},
             {widget_color_source},
             {welcome_source},
             {tone_source},
-            {guardrails_source}
+            {guardrails_source},
+            {updated_source}
         FROM clients
         """
     )
@@ -435,6 +446,7 @@ async def init_db() -> None:
             password_hash TEXT,
             telegram_chat_id TEXT,
             system_prompt TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             subscription_status TEXT NOT NULL DEFAULT 'trial',
             crm_webhook_url TEXT,
             google_sheets_webhook_url TEXT,
@@ -453,6 +465,7 @@ async def init_db() -> None:
     await _ensure_column("clients", "password_hash")
     await _ensure_column("clients", "phone_number")
     await _ensure_column("clients", "m_pin_hash")
+    await _ensure_column("clients", "created_at")
     await _ensure_column("clients", "subscription_status")
     await _ensure_column("clients", "crm_webhook_url")
     await _ensure_column("clients", "google_sheets_webhook_url")
@@ -460,6 +473,7 @@ async def init_db() -> None:
     await _ensure_column("clients", "widget_welcome_msg")
     await _ensure_column("clients", "tone")
     await _ensure_column("clients", "guardrails")
+    await _ensure_column("clients", "updated_at")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS leads (
@@ -747,6 +761,7 @@ async def init_db() -> None:
         password=DEFAULT_SUPER_ADMIN_PASSWORD,
         name=DEFAULT_SUPER_ADMIN_NAME,
     )
+    await ensure_client_uniqueness_constraints()
 
 
 async def create_client(
@@ -815,7 +830,36 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
     normalized = normalize_phone_number(phone_number)
     if not normalized:
         return None
-    return await fetch_one("SELECT * FROM clients WHERE phone_number = ?", (normalized,))
+    columns = await _get_table_columns("clients")
+    if not columns:
+        return None
+
+    last_ten_digits = normalized[-10:]
+    candidates = [
+        normalized,
+        last_ten_digits,
+        f"91{last_ten_digits}",
+        f"+91{last_ten_digits}",
+    ]
+    seen: set[str] = set()
+    deduped_candidates = []
+    for candidate in candidates:
+        cleaned = (candidate or "").strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            deduped_candidates.append(cleaned)
+
+    conditions: list[str] = []
+    params: list[str] = []
+    if "phone_number" in columns:
+        conditions.extend("phone_number = ?" for _ in deduped_candidates)
+        params.extend(deduped_candidates)
+    if "phone" in columns:
+        conditions.extend("phone = ?" for _ in deduped_candidates)
+        params.extend(deduped_candidates)
+    if not conditions:
+        return None
+    return await fetch_one(f"SELECT * FROM clients WHERE {' OR '.join(conditions)} LIMIT 1", tuple(params))
 
 
 async def get_client_by_email(email: str) -> dict[str, Any] | None:
@@ -1137,6 +1181,60 @@ async def complete_client_auth_setup(
         ),
     )
     return await get_client_by_id(client_id)
+
+
+async def update_client_auth_credentials(
+    client_id: str,
+    *,
+    phone_number: str | None = None,
+    password_hash: str | None = None,
+    m_pin_hash: str | None = None,
+) -> dict[str, Any] | None:
+    current_client = await get_client_by_id(client_id)
+    if not current_client:
+        return None
+
+    normalized_phone = normalize_phone_number(phone_number) if phone_number else None
+    next_phone = normalized_phone or current_client.get("phone_number")
+    if not next_phone:
+        next_phone = f"email:{client_id}"
+
+    await execute(
+        """
+        UPDATE clients
+        SET phone_number = ?,
+            password_hash = COALESCE(?, password_hash),
+            m_pin_hash = COALESCE(?, m_pin_hash),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            next_phone,
+            _normalize_text(password_hash, max_length=255),
+            _normalize_text(m_pin_hash, max_length=255),
+            client_id,
+        ),
+    )
+    return await get_client_by_id(client_id)
+
+
+async def ensure_client_uniqueness_constraints() -> None:
+    statements = [
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_email_unique
+        ON clients(lower(email))
+        WHERE email IS NOT NULL AND trim(email) <> ''
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_clients_phone_lookup
+        ON clients(phone_number)
+        """,
+    ]
+    for statement in statements:
+        try:
+            await execute(statement)
+        except Exception as exc:
+            logger.warning("Unable to ensure client uniqueness/index statement: %s", str(exc).strip() or exc)
 
 
 async def update_persona_settings(
