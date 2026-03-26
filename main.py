@@ -762,12 +762,15 @@ async def _call_whatsapp_gateway(
     *,
     params: dict[str, Any] | None = None,
     json_body: dict[str, Any] | None = None,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     url = f"{_get_whatsapp_gateway_url()}{path}"
     headers: dict[str, str] = {}
     gateway_key = _get_whatsapp_gateway_key()
     if gateway_key:
         headers["x-gateway-key"] = gateway_key
+    if extra_headers:
+        headers.update({key: value for key, value in extra_headers.items() if value})
     payload = encrypt_whatsapp_payload(json_body)
     if json_body is not None and whatsapp_payload_encryption_enabled():
         headers["x-whatsapp-payload-encrypted"] = "1"
@@ -786,6 +789,25 @@ async def _call_whatsapp_gateway(
     if response.status_code >= 400:
         raise HTTPException(status_code=response.status_code, detail=_format_whatsapp_gateway_error(response, data))
     return data if isinstance(data, dict) else {}
+
+
+def _build_gateway_forward_headers(request: Request | None = None) -> dict[str, str]:
+    if request is None:
+        return {}
+    forwarded: dict[str, str] = {}
+    request_id = sanitize_text(request.headers.get("x-request-id"), max_length=120)
+    forwarded_for = sanitize_text(request.headers.get("x-forwarded-for"), max_length=255)
+    forwarded_host = sanitize_text(request.headers.get("x-forwarded-host"), max_length=255)
+    forwarded_proto = sanitize_text(request.headers.get("x-forwarded-proto"), max_length=30)
+    if request_id:
+        forwarded["x-request-id"] = request_id
+    if forwarded_for:
+        forwarded["x-forwarded-for"] = forwarded_for
+    if forwarded_host:
+        forwarded["x-forwarded-host"] = forwarded_host
+    if forwarded_proto:
+        forwarded["x-forwarded-proto"] = forwarded_proto
+    return forwarded
 
 
 def _serialize_whatsapp_account(account: dict[str, Any] | None, gateway_state: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -2431,14 +2453,14 @@ async def save_widget_config(payload: WidgetSettingsPayload, current_client: dic
     return await _serialize_client(updated_client)
 
 
-@app.get("/api/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
-async def get_client_whatsapp_status(current_client: dict = Depends(get_current_client)) -> dict:
+async def _get_client_whatsapp_status_payload(current_client: dict, request: Request | None = None) -> dict:
     try:
         account = await get_whatsapp_account(current_client["client_id"])
         gateway_state: dict[str, Any] | None = await _call_whatsapp_gateway(
             "GET",
             "/api/whatsapp/status",
             params={"clientId": current_client["client_id"]},
+            extra_headers=_build_gateway_forward_headers(request),
         )
         item = _serialize_whatsapp_account(account, gateway_state)
         item["gateway_reachable"] = True
@@ -2470,6 +2492,16 @@ async def get_client_whatsapp_status(current_client: dict = Depends(get_current_
             "client_id": current_client["client_id"],
         }
         return {"item": account_payload}
+
+
+@app.get("/api/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
+async def get_client_whatsapp_status(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+    return await _get_client_whatsapp_status_payload(current_client, request)
+
+
+@app.get("/api/backend/client/whatsapp/status", dependencies=[Depends(rate_limit_request)])
+async def get_backend_client_whatsapp_status(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+    return await _get_client_whatsapp_status_payload(current_client, request)
 
 
 @app.post("/api/client/whatsapp/init", dependencies=[Depends(rate_limit_request)])

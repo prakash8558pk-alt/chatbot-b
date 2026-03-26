@@ -300,7 +300,7 @@ app.post("/api/whatsapp/typing", async (req, res) => {
   }
 });
 
-const port = Number(process.env.WHATSAPP_GATEWAY_PORT || 3011);
+const port = Number(process.env.PORT || process.env.WHATSAPP_GATEWAY_PORT || 3011);
 const httpServer = createServer(app);
 const io = new Server(httpServer, {
   cors: {
