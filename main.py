@@ -291,6 +291,7 @@ def _safe_widget_color(value: str | None) -> str:
 ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
 MAX_BUSINESS_PROFILE_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024
+MAX_KNOWLEDGE_REQUEST_BYTES = 15 * 1024 * 1024
 WIDGET_ALLOWED_FILENAME_EXTENSIONS = {
     "image/jpeg": {".jpg", ".jpeg"},
     "image/png": {".png"},
@@ -352,6 +353,18 @@ def _clean_knowledge_chunk_text(value: str | None) -> str:
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+
+def _ensure_request_size_within_limit(request: Request, *, max_bytes: int, raw_body: bytes | None = None) -> None:
+    content_length_header = (request.headers.get("content-length") or "").strip()
+    if content_length_header:
+        try:
+            if int(content_length_header) > max_bytes:
+                raise HTTPException(status_code=413, detail="Payload too large. Maximum 15MB allowed.")
+        except ValueError:
+            pass
+    if raw_body is not None and len(raw_body) > max_bytes:
+        raise HTTPException(status_code=413, detail="Payload too large. Maximum 15MB allowed.")
 
 
 def _mask_email(value: str | None) -> str:
@@ -3662,20 +3675,29 @@ async def upload_knowledge(
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
+    _ensure_request_size_within_limit(request, max_bytes=MAX_KNOWLEDGE_REQUEST_BYTES)
     uploaded_file: UploadFile | None = None
     raw_text: str | None = None
     raw_source_url: str | None = None
-    content_type = (request.headers.get("content-type") or "").lower()
+    content_type = (request.headers.get("content-type") or "").strip().lower()
+    content_length_header = (request.headers.get("content-length") or "").strip()
+    body_size_untrusted = not content_length_header.isdigit()
 
-    if "application/json" in content_type:
+    if content_type.startswith("application/json"):
+        raw_body = await request.body()
+        if body_size_untrusted:
+            _ensure_request_size_within_limit(request, max_bytes=MAX_KNOWLEDGE_REQUEST_BYTES, raw_body=raw_body)
         try:
-            payload = await request.json()
+            payload = json.loads(raw_body.decode("utf-8", errors="ignore")) if raw_body.strip() else {}
         except Exception:
             payload = {}
         if isinstance(payload, dict):
             raw_text = payload.get("text") if isinstance(payload.get("text"), str) else None
             raw_source_url = payload.get("source_url") if isinstance(payload.get("source_url"), str) else None
-    else:
+    elif content_type.startswith("multipart/form-data"):
+        if body_size_untrusted:
+            raw_body = await request.body()
+            _ensure_request_size_within_limit(request, max_bytes=MAX_KNOWLEDGE_REQUEST_BYTES, raw_body=raw_body)
         try:
             form = await request.form()
         except Exception:
@@ -3688,12 +3710,40 @@ async def upload_knowledge(
             form_source_url = form.get("source_url")
             raw_text = form_text if isinstance(form_text, str) else None
             raw_source_url = form_source_url if isinstance(form_source_url, str) else None
+    else:
+        raw_body = await request.body()
+        _ensure_request_size_within_limit(request, max_bytes=MAX_KNOWLEDGE_REQUEST_BYTES, raw_body=raw_body)
+        body_preview = raw_body.lstrip()
+        if body_preview.startswith((b"{", b"[")):
+            try:
+                payload = json.loads(raw_body.decode("utf-8", errors="ignore")) if raw_body.strip() else {}
+            except Exception:
+                payload = {}
+            if isinstance(payload, dict):
+                raw_text = payload.get("text") if isinstance(payload.get("text"), str) else None
+                raw_source_url = payload.get("source_url") if isinstance(payload.get("source_url"), str) else None
+        else:
+            try:
+                form = await request.form()
+            except Exception:
+                form = None
+            if form is not None:
+                form_file = form.get("file")
+                if isinstance(form_file, UploadFile):
+                    uploaded_file = form_file
+                form_text = form.get("text")
+                form_source_url = form.get("source_url")
+                raw_text = form_text if isinstance(form_text, str) else None
+                raw_source_url = form_source_url if isinstance(form_source_url, str) else None
 
     asset_url = _validate_admin_text(raw_source_url, field_name="Source URL", max_length=1000) or ""
     extracted_text = (_sanitize_manual_knowledge_text(raw_text, field_name="Knowledge text", max_length=20000) if raw_text is not None else "")
     source_type = "manual"
     source_label = asset_url or "manual-entry"
     uploaded_filename: str | None = None
+
+    if not (raw_text or "").strip() and uploaded_file is None:
+        raise HTTPException(status_code=400, detail="Incomplete Knowledge Data")
 
     if uploaded_file is not None:
         file_bytes = await uploaded_file.read()
@@ -3715,6 +3765,12 @@ async def upload_knowledge(
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Knowledge payload empty. Provide text, a source URL, or a file.")
     await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
+    logger.debug(
+        "Knowledge upload accepted content_type=%s client_id=%s source_type=%s",
+        content_type or "missing",
+        current_client["client_id"],
+        source_type,
+    )
 
     try:
         queued = enqueue_knowledge_embed_job(
