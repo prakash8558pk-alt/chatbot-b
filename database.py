@@ -602,6 +602,18 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_client_created_at
+        ON knowledge_chunks (client_id, created_at DESC)
+        """
+    )
+    await execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_client_source_created_at
+        ON knowledge_chunks (client_id, source_url, created_at DESC)
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS knowledge_crawl_jobs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -2209,6 +2221,48 @@ async def update_knowledge_chunk(
 
 async def delete_knowledge_chunk(chunk_id: str) -> None:
     await execute("DELETE FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def list_internal_sop_chunks(client_id: str, page: int = 1, per_page: int = 10) -> dict[str, Any]:
+    safe_page = max(page, 1)
+    safe_per_page = min(max(per_page, 1), 50)
+    offset = (safe_page - 1) * safe_per_page
+    rows = await fetch_all(
+        """
+        SELECT *
+        FROM knowledge_chunks
+        WHERE client_id = ? AND source_url LIKE 'internal-sop://%'
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (client_id, safe_per_page, offset),
+    )
+    total_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ? AND source_url LIKE 'internal-sop://%'
+        """,
+        (client_id,),
+    )
+    total = int(total_row["total"]) if total_row and total_row.get("total") is not None else 0
+    return {
+        "items": rows,
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total": total,
+    }
+
+
+async def get_internal_sop_chunk(client_id: str, chunk_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        """
+        SELECT *
+        FROM knowledge_chunks
+        WHERE id = ? AND client_id = ? AND source_url LIKE 'internal-sop://%'
+        """,
+        (chunk_id, client_id),
+    )
 
 
 async def delete_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> None:

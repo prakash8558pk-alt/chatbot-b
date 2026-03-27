@@ -34,6 +34,11 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
+try:
+    import bleach
+except ImportError:  # pragma: no cover - production dependency fallback
+    bleach = None
+
 from ai_engine import generate_ai_reply, generate_persona_preview, generate_tts_audio_bytes
 from auth import (
     CheckAccountPayload,
@@ -128,6 +133,7 @@ from database import (
     get_client_by_id,
     get_business_profile_asset,
     get_widget_preferences,
+    get_internal_sop_chunk,
     get_knowledge_chunk,
     get_order_by_id,
     get_super_admin_by_id,
@@ -137,6 +143,7 @@ from database import (
     list_all_client_accounts,
     list_business_profile_assets,
     list_due_scheduled_tasks,
+    list_internal_sop_chunks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
     list_knowledge_crawl_jobs,
@@ -1531,6 +1538,11 @@ class KnowledgeChunkPayload(BaseModel):
     chunk_text: str
 
 
+class InternalSopPayload(BaseModel):
+    title: str
+    details: str
+
+
 class DashboardOverviewPayload(BaseModel):
     total_leads: int
     active_sessions: int
@@ -1621,6 +1633,10 @@ def _cache_key_knowledge_chunks(client_id: str, page: int, per_page: int) -> str
     return f"client:{client_id}:knowledge-chunks:{page}:{per_page}"
 
 
+def _cache_key_internal_sops(client_id: str, page: int, per_page: int) -> str:
+    return f"client:{client_id}:internal-sops:{page}:{per_page}"
+
+
 def _cache_key_knowledge_jobs(client_id: str) -> str:
     return f"client:{client_id}:knowledge-jobs"
 
@@ -1650,12 +1666,28 @@ async def _invalidate_client_read_caches(
         _cache_key_knowledge_jobs(client_id),
     ]
     for page in range(1, 11):
-        for per_page in (25, 50, 100):
+        for per_page in (10, 25, 50, 100):
             keys.append(_cache_key_knowledge_chunks(client_id, page, per_page))
+            keys.append(_cache_key_internal_sops(client_id, page, per_page))
     if include_widget:
         keys.append(_cache_key_widget_config(client_id))
     await delete_cache_values(keys)
     await invalidate_client_auth_cache(client_id, phone_number)
+
+
+def _sanitize_internal_sop_text(value: str | None, *, field_name: str, max_length: int) -> str:
+    raw = str(value or "")
+    cleaned = bleach.clean(raw, tags=[], attributes={}, protocols=[], strip=True) if bleach else re.sub(r"<[^>]+>", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    normalized = _validate_admin_text(cleaned, field_name=field_name, max_length=max_length) or ""
+    if not normalized:
+        raise HTTPException(status_code=400, detail=f"{field_name} is required.")
+    return normalized
+
+
+def _build_internal_sop_source(title: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    return f"internal-sop://{slug or 'standard'}"
 
 
 def _require_internal_whatsapp_key(request: Request) -> None:
@@ -1873,6 +1905,10 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
 
 async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> dict[str, Any]:
     return await list_knowledge_chunks(client_id, page=page, per_page=per_page)
+
+
+async def _load_internal_sops(client_id: str, page: int, per_page: int) -> dict[str, Any]:
+    return await list_internal_sop_chunks(client_id, page=page, per_page=per_page)
 
 
 async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
@@ -3497,6 +3533,54 @@ async def get_knowledge_jobs(current_client: dict = Depends(get_current_client))
     )
 
 
+@app.get("/api/client/knowledge/internal-sops", dependencies=[Depends(rate_limit_request)])
+async def get_internal_sops(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=10, ge=1, le=50),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    return await _get_or_set_json_cache(
+        _cache_key_internal_sops(current_client["client_id"], page, per_page),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_internal_sops(current_client["client_id"], page, per_page),
+    )
+
+
+@app.post("/api/client/knowledge/internal-sops", dependencies=[Depends(rate_limit_request)])
+async def save_internal_sop(
+    payload: InternalSopPayload,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    safe_title = _sanitize_internal_sop_text(payload.title, field_name="SOP title", max_length=180)
+    safe_details = _sanitize_internal_sop_text(payload.details, field_name="SOP details", max_length=12000)
+    combined_text = f"SOP Title: {safe_title}\n\n{safe_details}"
+    await _enforce_knowledge_quota(current_client["client_id"], combined_text)
+
+    try:
+        queued = enqueue_knowledge_embed_job(
+            client_id=current_client["client_id"],
+            phone_number=current_client.get("phone_number"),
+            text=combined_text,
+            source=_build_internal_sop_source(safe_title),
+            source_type="internal_sop",
+        )
+        await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+        return {
+            "status": "queued" if queued else "processing",
+            "source_label": safe_title,
+            "source_type": "internal_sop",
+            "indexed_chunks": 0,
+            "warning": "Internal SOP queued for AI sync in the background.",
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Internal SOP save failed for client %s.", current_client["client_id"])
+        raise HTTPException(status_code=500, detail="Internal SOP save failed before background sync could start.") from exc
+
+
 @app.get("/api/client/knowledge/chunks", dependencies=[Depends(rate_limit_request)])
 async def get_knowledge_chunks(
     page: int = Query(default=1, ge=1),
@@ -3534,6 +3618,18 @@ async def save_knowledge_chunk(
     vector_synced = await update_knowledge_record(updated_chunk)
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"item": updated_chunk, "vector_synced": vector_synced}
+
+
+@app.delete("/api/client/knowledge/internal-sops/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def remove_internal_sop(chunk_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    chunk = await get_internal_sop_chunk(current_client["client_id"], chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Internal SOP not found.")
+    vector_deleted = await delete_knowledge_record(chunk_id)
+    await delete_knowledge_chunk(chunk_id)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"status": "deleted", "vector_deleted": vector_deleted}
 
 
 @app.delete("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
