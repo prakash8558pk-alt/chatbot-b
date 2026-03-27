@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import logging
+import re
 import time
 import uuid
 from io import BytesIO, StringIO
@@ -119,6 +120,7 @@ from database import (
     complete_scheduled_task,
     create_activity_log,
     create_business_profile_asset,
+    create_business_profile_history,
     create_settings_audit_log,
     create_knowledge_crawl_job,
     create_order,
@@ -177,6 +179,7 @@ from security import (
     ensure_safe_outbound_webhook_url,
     ensure_safe_text_input,
     ensure_websocket_message_size,
+    rate_limit_business_profile_image_upload,
     rate_limit_persona_generation_request,
     rate_limit_session,
     rate_limit_request,
@@ -278,6 +281,7 @@ def _safe_widget_color(value: str | None) -> str:
 
 ALLOWED_IMAGE_MIME_TYPES = {"image/jpeg", "image/png", "image/webp"}
 MAX_UPLOAD_BYTES = 5 * 1024 * 1024
+MAX_BUSINESS_PROFILE_IMAGE_UPLOAD_BYTES = 2 * 1024 * 1024
 WIDGET_ALLOWED_FILENAME_EXTENSIONS = {
     "image/jpeg": {".jpg", ".jpeg"},
     "image/png": {".png"},
@@ -290,6 +294,32 @@ def _validate_admin_text(value: str | None, *, field_name: str, max_length: int)
     if value is None:
         return None
     return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
+
+
+def _business_profile_owner_user_id(current_client: dict[str, Any]) -> str:
+    return sanitize_text(current_client.get("client_id"), max_length=100) or ""
+
+
+def _sanitize_business_profile_text(value: str | None, *, field_name: str, max_length: int) -> str | None:
+    if value is None:
+        return None
+    raw = str(value or "")
+    cleaned = bleach.clean(raw, tags=[], attributes={}, protocols=[], strip=True) if bleach else re.sub(r"<[^>]+>", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return _validate_admin_text(cleaned, field_name=field_name, max_length=max_length)
+
+
+async def _trigger_business_profile_refresh(current_client: dict[str, Any], *, reason: str) -> bool:
+    client_id = sanitize_text(current_client.get("client_id"), max_length=100) or ""
+    if not client_id:
+        return False
+    await delete_cache_value(f"system_prompt_{client_id}")
+    await set_json_cache(
+        f"business-profile-refresh:{client_id}",
+        {"reason": sanitize_text(reason, max_length=120) or "updated", "triggered_at": datetime.now(timezone.utc).isoformat()},
+        60 * 10,
+    )
+    return enqueue_business_profile_sync(client_id)
 
 
 def _mask_secret(value: str | None, *, keep_last: int = 4, min_visible: int = 0) -> str:
@@ -357,15 +387,16 @@ async def _build_business_profile_response(
     profile: dict[str, Any] | None,
     client_id: str,
     *,
+    owner_user_id: str | None = None,
     page: int = 1,
     per_page: int = 20,
 ) -> dict[str, Any]:
     base = _build_masked_business_profile(profile, client_id)
     safe_page = max(1, int(page or 1))
     safe_per_page = max(1, min(int(per_page or 20), 100))
-    total = await count_business_profile_assets(client_id)
+    total = await count_business_profile_assets(client_id, owner_user_id)
     offset = (safe_page - 1) * safe_per_page
-    assets = await list_business_profile_assets(client_id, limit=safe_per_page, offset=offset)
+    assets = await list_business_profile_assets(client_id, owner_user_id, limit=safe_per_page, offset=offset)
     base["media_assets"] = [_serialize_business_profile_asset(item) for item in assets]
     base["media_total"] = total
     base["media_page"] = safe_page
@@ -727,13 +758,18 @@ async def _upload_secure_image(file: UploadFile, client_id: str, folder_name: st
     file_bytes = await file.read()
     if not file_bytes:
         raise HTTPException(status_code=400, detail="Upload file is empty.")
-    if len(file_bytes) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail="File size must be 5MB or smaller.")
+    if len(file_bytes) > MAX_BUSINESS_PROFILE_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="Image size must be 2MB or smaller.")
 
     provided_type = (file.content_type or "").lower().strip()
     detected_type = _detected_image_mime_type(file_bytes)
     if provided_type not in ALLOWED_IMAGE_MIME_TYPES or detected_type not in ALLOWED_IMAGE_MIME_TYPES or provided_type != detected_type:
         raise HTTPException(status_code=400, detail="Only JPEG, PNG, or WEBP images are allowed.")
+    extension = Path((file.filename or "").strip()).suffix.lower()
+    allowed_extensions = WIDGET_ALLOWED_FILENAME_EXTENSIONS.get(detected_type, set())
+    ensure_safe_filename(file.filename, field_name="Image filename", allowed_extensions=allowed_extensions)
+    if not extension or extension not in allowed_extensions:
+        raise HTTPException(status_code=400, detail="Only .jpg, .jpeg, .png, or .webp images are allowed.")
 
     secure_public_id = uuid.uuid4().hex
     upload_result = await asyncio.to_thread(
@@ -793,6 +829,8 @@ async def _upload_business_profile_asset(file: UploadFile, client_id: str) -> tu
     allowed_types = ALLOWED_IMAGE_MIME_TYPES | {"application/pdf"}
     if provided_type not in allowed_types or detected_type not in allowed_types or provided_type != detected_type:
         raise HTTPException(status_code=400, detail="Only JPEG, PNG, WEBP, or PDF files are allowed.")
+    if detected_type in ALLOWED_IMAGE_MIME_TYPES and len(file_bytes) > MAX_BUSINESS_PROFILE_IMAGE_UPLOAD_BYTES:
+        raise HTTPException(status_code=400, detail="Image size must be 2MB or smaller.")
 
     extension = Path((file.filename or "").strip()).suffix.lower()
     allowed_extensions = WIDGET_ALLOWED_FILENAME_EXTENSIONS.get(detected_type, set())
@@ -1148,8 +1186,8 @@ def enqueue_knowledge_embed_job(
         return False
 
 
-async def _enforce_business_profile_asset_quota(client_id: str) -> None:
-    asset_count = await count_business_profile_assets(client_id)
+async def _enforce_business_profile_asset_quota(client_id: str, owner_user_id: str | None = None) -> None:
+    asset_count = await count_business_profile_assets(client_id, owner_user_id)
     if asset_count >= MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT:
         raise HTTPException(
             status_code=400,
@@ -2884,8 +2922,10 @@ async def read_business_profile(
     per_page: int = Query(default=20, ge=1, le=100),
     current_client: dict = Depends(get_current_client),
 ) -> dict:
-    profile = await get_business_profile(current_client["client_id"])
-    return {"item": await _build_business_profile_response(profile, current_client["client_id"], page=page, per_page=per_page)}
+    await _ensure_client_access(current_client)
+    owner_user_id = _business_profile_owner_user_id(current_client)
+    profile = await get_business_profile(current_client["client_id"], owner_user_id)
+    return {"item": await _build_business_profile_response(profile, current_client["client_id"], page=page, per_page=per_page, owner_user_id=owner_user_id)}
 
 
 @app.get("/api/client/business-profile/assets", dependencies=[Depends(rate_limit_request)])
@@ -2895,11 +2935,13 @@ async def get_business_profile_assets(
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
+    owner_user_id = _business_profile_owner_user_id(current_client)
     safe_page = max(1, int(page or 1))
     safe_per_page = max(1, min(int(per_page or 20), 100))
-    total = await count_business_profile_assets(current_client["client_id"])
+    total = await count_business_profile_assets(current_client["client_id"], owner_user_id)
     items = await list_business_profile_assets(
         current_client["client_id"],
+        owner_user_id,
         limit=safe_per_page,
         offset=(safe_page - 1) * safe_per_page,
     )
@@ -2914,6 +2956,7 @@ async def get_business_profile_assets(
 
 @app.put("/api/client/business-profile", dependencies=[Depends(rate_limit_request)])
 async def save_business_profile(
+    request: Request,
     current_client: dict = Depends(get_current_client),
     admin_name: str | None = Form(default=None),
     whatsapp_number: str | None = Form(default=None),
@@ -2926,10 +2969,21 @@ async def save_business_profile(
     qr_code_image: UploadFile | None = File(default=None),
     business_logo: UploadFile | None = File(default=None),
 ) -> dict:
-    existing_profile = await get_business_profile(current_client["client_id"]) or {}
+    await _ensure_client_access(current_client)
+    owner_user_id = _business_profile_owner_user_id(current_client)
+    existing_profile = await get_business_profile(current_client["client_id"], owner_user_id) or {}
     qr_image_url = existing_profile.get("qr_image_url")
     logo_image_url = existing_profile.get("logo_image_url")
     updated_fields: list[str] = []
+    image_upload_count = int(qr_code_image is not None) + int(business_logo is not None)
+
+    if image_upload_count:
+        await rate_limit_business_profile_image_upload(
+            request,
+            client_id=current_client["client_id"],
+            owner_user_id=owner_user_id,
+            count=image_upload_count,
+        )
 
     if qr_code_image is not None:
         qr_image_url = await _upload_secure_image(qr_code_image, current_client["client_id"], "payment")
@@ -2938,14 +2992,14 @@ async def save_business_profile(
         logo_image_url = await _upload_secure_image(business_logo, current_client["client_id"], "branding")
         updated_fields.append("business_logo")
 
-    sanitized_admin_name = _validate_admin_text(admin_name, field_name="Admin name", max_length=120)
-    sanitized_whatsapp_number = _validate_admin_text(whatsapp_number, field_name="WhatsApp number", max_length=40)
-    sanitized_office_address = _validate_admin_text(office_address, field_name="Office address", max_length=500)
-    sanitized_support_email = _validate_admin_text(support_email, field_name="Support email", max_length=255)
-    sanitized_bank_account_number = _validate_admin_text(bank_account_number, field_name="Bank account number", max_length=80)
-    sanitized_ifsc_code = _validate_admin_text(ifsc_code, field_name="IFSC code", max_length=30)
-    sanitized_bank_name = _validate_admin_text(bank_name, field_name="Bank name", max_length=120)
-    sanitized_upi_id = _validate_admin_text(upi_id, field_name="UPI ID", max_length=120)
+    sanitized_admin_name = _sanitize_business_profile_text(admin_name, field_name="Admin name", max_length=120)
+    sanitized_whatsapp_number = _sanitize_business_profile_text(whatsapp_number, field_name="WhatsApp number", max_length=40)
+    sanitized_office_address = _sanitize_business_profile_text(office_address, field_name="Office address", max_length=500)
+    sanitized_support_email = _sanitize_business_profile_text(support_email, field_name="Support email", max_length=255)
+    sanitized_bank_account_number = _sanitize_business_profile_text(bank_account_number, field_name="Bank account number", max_length=80)
+    sanitized_ifsc_code = _sanitize_business_profile_text(ifsc_code, field_name="IFSC code", max_length=30)
+    sanitized_bank_name = _sanitize_business_profile_text(bank_name, field_name="Bank name", max_length=120)
+    sanitized_upi_id = _sanitize_business_profile_text(upi_id, field_name="UPI ID", max_length=120)
 
     for field_name, value in (
         ("admin_name", sanitized_admin_name),
@@ -2960,8 +3014,18 @@ async def save_business_profile(
         if value is not None:
             updated_fields.append(field_name)
 
+    if existing_profile:
+        await create_business_profile_history(
+            current_client["client_id"],
+            owner_user_id,
+            existing_profile,
+            changed_by_user_id=owner_user_id,
+            change_reason="profile_update",
+        )
+
     profile = await upsert_business_profile(
         current_client["client_id"],
+        owner_user_id,
         admin_name=sanitized_admin_name,
         whatsapp_number=sanitized_whatsapp_number,
         office_address=sanitized_office_address,
@@ -2977,14 +3041,14 @@ async def save_business_profile(
         raise HTTPException(status_code=500, detail="Unable to save business profile.")
 
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    queued = enqueue_business_profile_sync(current_client["client_id"])
+    queued = await _trigger_business_profile_refresh(current_client, reason="profile_update")
     await _create_settings_audit_entry(
         current_client,
         "settings.business_profile.updated",
         f"Updated business profile fields: {', '.join(dict.fromkeys(updated_fields)) or 'no fields'}",
     )
     return {
-        "item": await _build_business_profile_response(profile, current_client["client_id"]),
+        "item": await _build_business_profile_response(profile, current_client["client_id"], owner_user_id=owner_user_id),
         "status": "queued" if queued else "processing",
         "synced_chunks": 0,
         "warning": "Business profile AI sync queued in the background.",
@@ -2993,13 +3057,22 @@ async def save_business_profile(
 
 @app.post("/api/client/business-profile/assets", dependencies=[Depends(rate_limit_request)])
 async def upload_business_profile_asset(
+    request: Request,
     current_client: dict = Depends(get_current_client),
     file: UploadFile = File(...),
     description: str | None = Form(default=None),
 ) -> dict:
     await _ensure_client_access(current_client)
-    await _enforce_business_profile_asset_quota(current_client["client_id"])
-    safe_description = _validate_admin_text(description, field_name="Reference description", max_length=2000)
+    owner_user_id = _business_profile_owner_user_id(current_client)
+    await _enforce_business_profile_asset_quota(current_client["client_id"], owner_user_id)
+    safe_description = _sanitize_business_profile_text(description, field_name="Reference description", max_length=2000)
+    if (file.content_type or "").lower().strip() in ALLOWED_IMAGE_MIME_TYPES:
+        await rate_limit_business_profile_image_upload(
+            request,
+            client_id=current_client["client_id"],
+            owner_user_id=owner_user_id,
+            count=1,
+        )
     asset_url, content_type, safe_filename, file_bytes = await _upload_business_profile_asset(
         file,
         current_client["client_id"],
@@ -3015,6 +3088,7 @@ async def upload_business_profile_asset(
 
     created_asset = await create_business_profile_asset(
         current_client["client_id"],
+        owner_user_id,
         asset_url=asset_url,
         asset_type=asset_type,
         content_type=content_type,
@@ -3023,7 +3097,7 @@ async def upload_business_profile_asset(
         extracted_text=extracted_text,
     )
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    queued = enqueue_business_profile_sync(current_client["client_id"])
+    queued = await _trigger_business_profile_refresh(current_client, reason="asset_upload")
     await _create_settings_audit_entry(
         current_client,
         "settings.business_profile.asset_uploaded",
@@ -3031,7 +3105,7 @@ async def upload_business_profile_asset(
     )
     return {
         "asset": _serialize_business_profile_asset(created_asset or {}),
-        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], limit=20)],
+        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], owner_user_id, limit=20)],
         "status": "queued" if queued else "processing",
         "synced_chunks": 0,
         "warning": "Reference file queued for AI sync in the background.",
@@ -3041,7 +3115,8 @@ async def upload_business_profile_asset(
 @app.delete("/api/client/business-profile/assets/{asset_id}", dependencies=[Depends(rate_limit_request)])
 async def remove_business_profile_asset(asset_id: str, current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
-    existing_asset = await get_business_profile_asset(current_client["client_id"], asset_id)
+    owner_user_id = _business_profile_owner_user_id(current_client)
+    existing_asset = await get_business_profile_asset(current_client["client_id"], owner_user_id, asset_id)
     if existing_asset is None:
         raise HTTPException(status_code=404, detail="Reference file not found.")
     deleted_from_cloudinary = await _delete_cloudinary_asset(
@@ -3050,11 +3125,11 @@ async def remove_business_profile_asset(asset_id: str, current_client: dict = De
     )
     if not deleted_from_cloudinary:
         raise HTTPException(status_code=502, detail="Remote asset cleanup failed.")
-    deleted_asset = await delete_business_profile_asset(current_client["client_id"], asset_id)
+    deleted_asset = await delete_business_profile_asset(current_client["client_id"], owner_user_id, asset_id)
     if deleted_asset is None:
         raise HTTPException(status_code=500, detail="Reference file was cleaned remotely but could not be removed from the database.")
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
-    queued = enqueue_business_profile_sync(current_client["client_id"])
+    queued = await _trigger_business_profile_refresh(current_client, reason="asset_delete")
     await _create_settings_audit_entry(
         current_client,
         "settings.business_profile.asset_deleted",
@@ -3063,7 +3138,7 @@ async def remove_business_profile_asset(asset_id: str, current_client: dict = De
     return {
         "status": "deleted",
         "asset_id": asset_id,
-        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], limit=20)],
+        "media_assets": [_serialize_business_profile_asset(item) for item in await list_business_profile_assets(current_client["client_id"], owner_user_id, limit=20)],
         "sync_status": "queued" if queued else "processing",
         "synced_chunks": 0,
         "warning": "AI sync queued in the background after delete.",

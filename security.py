@@ -62,6 +62,8 @@ BLOCKED_OUTBOUND_SUFFIXES = (".localhost", ".local", ".internal")
 PERSONA_GENERATION_DAILY_LIMIT = 2
 PERSONA_GENERATION_HOURLY_LIMIT = 1
 PERSONA_GENERATION_LIMIT_MESSAGE = "Daily limit reached or Please wait an hour. Upgrade to Pro for unlimited scans."
+BUSINESS_PROFILE_IMAGE_UPLOAD_HOURLY_LIMIT = 5
+BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE = "Image upload limit reached. You can upload up to 5 images per hour."
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -133,6 +135,18 @@ async def rate_limit_persona_generation_request(request: Request) -> None:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=PERSONA_GENERATION_LIMIT_MESSAGE)
     await _consume_window_rate_limit(hour_identifier, window_seconds=60 * 60)
     await _consume_window_rate_limit(day_identifier, window_seconds=60 * 60 * 24)
+
+
+async def rate_limit_business_profile_image_upload(request: Request, *, client_id: str, owner_user_id: str, count: int = 1) -> None:
+    client_host = request.client.host if request.client else "unknown"
+    safe_client_id = sanitize_text(client_id, max_length=100) or "unknown-client"
+    safe_owner_user_id = sanitize_text(owner_user_id, max_length=100) or safe_client_id
+    identifier = f"business-profile-image-upload:{safe_client_id}:{safe_owner_user_id}:{client_host}"
+    existing = await _get_window_rate_limit_count(identifier, window_seconds=60 * 60)
+    if existing + max(1, count) > BUSINESS_PROFILE_IMAGE_UPLOAD_HOURLY_LIMIT:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE)
+    for _ in range(max(1, count)):
+        await _consume_window_rate_limit(identifier, window_seconds=60 * 60)
 
 
 async def rate_limit_request(request: Request) -> None:

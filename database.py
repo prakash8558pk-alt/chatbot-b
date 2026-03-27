@@ -103,6 +103,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_crawl_jobs",
         "business_profile",
         "business_profile_assets",
+        "profile_history",
         "widget_preferences",
         "widget_uploads",
         "whatsapp_accounts",
@@ -323,6 +324,10 @@ def _normalize_name(value: str | None) -> str:
 def _normalize_text(value: str | None, *, max_length: int) -> str | None:
     normalized = sanitize_text(value, max_length=max_length)
     return normalized or None
+
+
+def _normalize_owner_user_id(value: str | None, *, fallback_client_id: str | None = None) -> str:
+    return sanitize_text(value or fallback_client_id, max_length=100) or sanitize_text(fallback_client_id, max_length=100) or ""
 
 
 def _normalize_tone(value: str | None) -> str:
@@ -640,6 +645,7 @@ async def init_db() -> None:
         """
         CREATE TABLE IF NOT EXISTS business_profile (
             client_id TEXT PRIMARY KEY,
+            owner_user_id TEXT,
             admin_name TEXT,
             whatsapp_number TEXT,
             office_address TEXT,
@@ -660,12 +666,27 @@ async def init_db() -> None:
         CREATE TABLE IF NOT EXISTS business_profile_assets (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
+            owner_user_id TEXT,
             asset_url TEXT NOT NULL,
             asset_type TEXT NOT NULL,
             content_type TEXT NOT NULL,
             original_name TEXT,
             description TEXT,
             extracted_text TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS profile_history (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            owner_user_id TEXT,
+            changed_by_user_id TEXT,
+            change_reason TEXT,
+            snapshot_json TEXT NOT NULL,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -730,6 +751,14 @@ async def init_db() -> None:
     await _ensure_column("whatsapp_accounts", "last_qr_at")
     await _ensure_column("whatsapp_accounts", "last_error")
     await _ensure_column("whatsapp_accounts", "updated_at")
+    await _ensure_column("business_profile", "owner_user_id")
+    await _ensure_column("business_profile_assets", "owner_user_id")
+    await _ensure_column("profile_history", "owner_user_id")
+    await _ensure_column("profile_history", "changed_by_user_id")
+    await _ensure_column("profile_history", "change_reason")
+    await _ensure_column("profile_history", "snapshot_json")
+    await execute("UPDATE business_profile SET owner_user_id = client_id WHERE owner_user_id IS NULL OR owner_user_id = ''")
+    await execute("UPDATE business_profile_assets SET owner_user_id = client_id WHERE owner_user_id IS NULL OR owner_user_id = ''")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS client_billing (
@@ -1474,6 +1503,14 @@ async def ensure_auth_security_indexes() -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_persona_generation_cache_updated_at
         ON persona_generation_cache(updated_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_business_profile_assets_client_owner_created_at
+        ON business_profile_assets(client_id, owner_user_id, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_profile_history_client_owner_created_at
+        ON profile_history(client_id, owner_user_id, created_at DESC)
         """,
     ]
     for statement in statements:
@@ -2405,29 +2442,46 @@ async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dic
     )
 
 
-async def get_business_profile(client_id: str) -> dict[str, Any] | None:
-    return await fetch_one("SELECT * FROM business_profile WHERE client_id = ?", (client_id,))
+async def get_business_profile(client_id: str, owner_user_id: str | None = None) -> dict[str, Any] | None:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_owner_user_id = _normalize_owner_user_id(owner_user_id, fallback_client_id=safe_client_id)
+    return await fetch_one(
+        """
+        SELECT *
+        FROM business_profile
+        WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '')
+        """,
+        (safe_client_id, safe_owner_user_id),
+    )
 
 
-async def count_business_profile_assets(client_id: str) -> int:
+async def count_business_profile_assets(client_id: str, owner_user_id: str | None = None) -> int:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_owner_user_id = _normalize_owner_user_id(owner_user_id, fallback_client_id=safe_client_id)
     row = await fetch_one(
-        "SELECT COUNT(*) AS count FROM business_profile_assets WHERE client_id = ?",
-        (client_id,),
+        """
+        SELECT COUNT(*) AS count
+        FROM business_profile_assets
+        WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '')
+        """,
+        (safe_client_id, safe_owner_user_id),
     )
     return int((row or {}).get("count") or 0)
 
 
-async def list_business_profile_assets(client_id: str, limit: int | None = 20, offset: int = 0) -> list[dict[str, Any]]:
+async def list_business_profile_assets(client_id: str, owner_user_id: str | None = None, limit: int | None = 20, offset: int = 0) -> list[dict[str, Any]]:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_owner_user_id = _normalize_owner_user_id(owner_user_id, fallback_client_id=safe_client_id)
     safe_offset = max(0, int(offset or 0))
     if limit is None:
         return await fetch_all(
             """
             SELECT *
             FROM business_profile_assets
-            WHERE client_id = ?
+            WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '')
             ORDER BY datetime(created_at) DESC, id DESC
             """,
-            (client_id,),
+            (safe_client_id, safe_owner_user_id),
         )
 
     safe_limit = max(1, min(int(limit or 20), 100))
@@ -2435,16 +2489,17 @@ async def list_business_profile_assets(client_id: str, limit: int | None = 20, o
         """
         SELECT *
         FROM business_profile_assets
-        WHERE client_id = ?
+        WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '')
         ORDER BY datetime(created_at) DESC, id DESC
         LIMIT ? OFFSET ?
         """,
-        (client_id, safe_limit, safe_offset),
+        (safe_client_id, safe_owner_user_id, safe_limit, safe_offset),
     )
 
 
 async def create_business_profile_asset(
     client_id: str,
+    owner_user_id: str | None = None,
     *,
     asset_url: str,
     asset_type: str,
@@ -2459,6 +2514,7 @@ async def create_business_profile_asset(
         INSERT INTO business_profile_assets (
             id,
             client_id,
+            owner_user_id,
             asset_url,
             asset_type,
             content_type,
@@ -2466,11 +2522,12 @@ async def create_business_profile_asset(
             description,
             extracted_text
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             asset_id,
-            client_id,
+            _normalize_text(client_id, max_length=100) or "",
+            _normalize_owner_user_id(owner_user_id, fallback_client_id=client_id),
             _normalize_text(asset_url, max_length=1000) or "",
             _normalize_text(asset_type, max_length=40) or "file",
             _normalize_text(content_type, max_length=100) or "application/octet-stream",
@@ -2482,26 +2539,74 @@ async def create_business_profile_asset(
     return await fetch_one("SELECT * FROM business_profile_assets WHERE id = ?", (asset_id,))
 
 
-async def get_business_profile_asset(client_id: str, asset_id: str) -> dict[str, Any] | None:
+async def get_business_profile_asset(client_id: str, owner_user_id: str | None, asset_id: str) -> dict[str, Any] | None:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_owner_user_id = _normalize_owner_user_id(owner_user_id, fallback_client_id=safe_client_id)
     return await fetch_one(
-        "SELECT * FROM business_profile_assets WHERE client_id = ? AND id = ?",
-        (client_id, asset_id),
+        """
+        SELECT *
+        FROM business_profile_assets
+        WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '') AND id = ?
+        """,
+        (safe_client_id, safe_owner_user_id, asset_id),
     )
 
 
-async def delete_business_profile_asset(client_id: str, asset_id: str) -> dict[str, Any] | None:
-    existing = await get_business_profile_asset(client_id, asset_id)
+async def delete_business_profile_asset(client_id: str, owner_user_id: str | None, asset_id: str) -> dict[str, Any] | None:
+    existing = await get_business_profile_asset(client_id, owner_user_id, asset_id)
     if existing is None:
         return None
     await execute(
-        "DELETE FROM business_profile_assets WHERE client_id = ? AND id = ?",
-        (client_id, asset_id),
+        """
+        DELETE FROM business_profile_assets
+        WHERE client_id = ? AND (owner_user_id = ? OR owner_user_id IS NULL OR owner_user_id = '') AND id = ?
+        """,
+        (_normalize_text(client_id, max_length=100) or "", _normalize_owner_user_id(owner_user_id, fallback_client_id=client_id), asset_id),
     )
     return existing
 
 
+async def create_business_profile_history(
+    client_id: str,
+    owner_user_id: str | None,
+    snapshot: dict[str, Any],
+    *,
+    changed_by_user_id: str | None = None,
+    change_reason: str | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(snapshot, dict) or not snapshot:
+        return None
+    history_id = str(uuid.uuid4())
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_owner_user_id = _normalize_owner_user_id(owner_user_id, fallback_client_id=safe_client_id)
+    snapshot_json = json.dumps(snapshot, ensure_ascii=True, default=str)
+    await execute(
+        """
+        INSERT INTO profile_history (
+            id,
+            client_id,
+            owner_user_id,
+            changed_by_user_id,
+            change_reason,
+            snapshot_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            history_id,
+            safe_client_id,
+            safe_owner_user_id,
+            _normalize_owner_user_id(changed_by_user_id, fallback_client_id=safe_owner_user_id),
+            _normalize_text(change_reason, max_length=200),
+            snapshot_json,
+        ),
+    )
+    return await fetch_one("SELECT * FROM profile_history WHERE id = ?", (history_id,))
+
+
 async def upsert_business_profile(
     client_id: str,
+    owner_user_id: str | None = None,
     *,
     admin_name: str | None,
     whatsapp_number: str | None,
@@ -2518,6 +2623,7 @@ async def upsert_business_profile(
         """
         INSERT INTO business_profile (
             client_id,
+            owner_user_id,
             admin_name,
             whatsapp_number,
             office_address,
@@ -2530,8 +2636,9 @@ async def upsert_business_profile(
             logo_image_url,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(client_id) DO UPDATE SET
+            owner_user_id = excluded.owner_user_id,
             admin_name = excluded.admin_name,
             whatsapp_number = excluded.whatsapp_number,
             office_address = excluded.office_address,
@@ -2545,7 +2652,8 @@ async def upsert_business_profile(
             updated_at = CURRENT_TIMESTAMP
         """,
         (
-            client_id,
+            _normalize_text(client_id, max_length=100) or "",
+            _normalize_owner_user_id(owner_user_id, fallback_client_id=client_id),
             _normalize_text(admin_name, max_length=120),
             _normalize_text(whatsapp_number, max_length=40),
             _normalize_text(office_address, max_length=500),
@@ -2558,7 +2666,7 @@ async def upsert_business_profile(
             _normalize_text(logo_image_url, max_length=1000),
         ),
     )
-    return await get_business_profile(client_id)
+    return await get_business_profile(client_id, owner_user_id)
 
 
 async def create_user_record(client_id: str, role: str, name: str, email: str | None = None) -> dict[str, Any] | None:
