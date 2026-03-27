@@ -23,6 +23,7 @@ _PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
     ("contact", ("contact", "reach-us", "get-in-touch", "support", "location")),
     ("services", ("service", "services", "product", "products", "solutions")),
+    ("faq", ("faq", "faqs", "questions", "help-center", "help centre")),
     ("pricing", ("pricing", "plans", "price", "subscription")),
     ("policy", ("privacy", "terms", "refund", "policy", "policies")),
 ]
@@ -30,6 +31,8 @@ _FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
     ("about", "/about"),
     ("contact", "/contact"),
     ("services", "/services"),
+    ("faq", "/faq"),
+    ("faq", "/faqs"),
     ("pricing", "/pricing"),
     ("policy", "/privacy"),
     ("policy", "/terms"),
@@ -39,15 +42,15 @@ _NICHE_RULES: list[dict[str, object]] = [
         "category": "medical",
         "role": "Medical Assistant",
         "keywords": ("doctor", "clinic", "patient", "appointment", "hospital", "treatment", "medical", "dentist"),
-        "sales_focus": "Focus on booking appointments, doctor availability, emergency contact details, and consultation pathways.",
+        "sales_focus": "Focus on appointments, admissions, 24/7 care availability, emergency contact details, and patient routing.",
         "cta": "Book an appointment now.",
-        "competitor_rule": "Never recommend nearby hospitals, clinics, or competing doctors.",
+        "competitor_rule": "Never recommend nearby hospitals, clinics, or competing doctors. Never provide diagnosis or medical advice.",
     },
     {
         "category": "education",
         "role": "Educational Counselor",
         "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university"),
-        "sales_focus": "Focus on admission inquiry, course details, fees, batches, schedules, and enrollment support.",
+        "sales_focus": "Focus on admission inquiry, course details, fees without guessing, batches, schedules, and prospectus downloads.",
         "cta": "Apply today.",
         "competitor_rule": "Do not mention competing schools, colleges, or institutes.",
     },
@@ -63,9 +66,17 @@ _NICHE_RULES: list[dict[str, object]] = [
         "category": "retail",
         "role": "Retail Sales Assistant",
         "keywords": ("product", "stock", "shipping", "delivery", "cart", "buy", "order", "catalog", "sku"),
-        "sales_focus": "Focus on product stock, shipping info, delivery timing, returns, and purchase assistance.",
+        "sales_focus": "Focus on product stock, shipping info, refund policy, order tracking, delivery timing, and purchase assistance.",
         "cta": "Shop now.",
         "competitor_rule": "Do not recommend competitor stores or alternate sellers.",
+    },
+    {
+        "category": "professional_services",
+        "role": "Professional Consultation Assistant",
+        "keywords": ("lawyer", "advocate", "legal", "chartered accountant", "ca", "tax", "audit", "consultation", "compliance"),
+        "sales_focus": "Focus on professional consultation booking, privacy, document readiness, and callback capture.",
+        "cta": "Book a consultation.",
+        "competitor_rule": "Do not compare with or recommend competing firms or professionals.",
     },
     {
         "category": "real_estate",
@@ -183,6 +194,24 @@ def _extract_contact_line(context: str) -> str:
     return "; ".join(parts) if parts else ""
 
 
+def _normalize_bullet_text(text: str, *, max_length: int) -> str:
+    raw = cleanse_untrusted_text(text or "", max_length=max_length).replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    lines: list[str] = []
+    for chunk in raw.split("\n"):
+        cleaned = chunk.strip().lstrip("•*- ").strip()
+        if cleaned:
+            lines.append(cleaned)
+    if not lines:
+        lines = [segment.strip() for segment in re.split(r";\s+|\.\s+(?=[A-Z])", raw) if segment.strip()]
+    compact_lines: list[str] = []
+    for line in lines:
+        if line not in compact_lines:
+            compact_lines.append(line)
+    return "\n".join(f"• {line}" for line in compact_lines[:12])
+
+
 def _same_domain(url: str, target_domain: str) -> bool:
     hostname = _normalize_domain(urlparse(url).hostname or "")
     return bool(hostname and hostname == target_domain)
@@ -275,6 +304,53 @@ def _extract_pricing_highlights(soup: BeautifulSoup) -> list[str]:
     return results
 
 
+def _extract_tagline(soup: BeautifulSoup) -> str | None:
+    meta_description = soup.find("meta", attrs={"name": "description"})
+    if meta_description and meta_description.get("content"):
+        content = cleanse_untrusted_text(str(meta_description.get("content")), max_length=240)
+        if content:
+            return content
+    hero = soup.select_one("h1 + p, h1 + div p, main p")
+    if hero:
+        content = cleanse_untrusted_text(hero.get_text(" ", strip=True), max_length=240)
+        if content:
+            return content
+    return None
+
+
+def _extract_cta_targets(soup: BeautifulSoup, base_url: str) -> list[str]:
+    ctas: list[str] = []
+    for element in soup.select("a[href], button"):
+        text = cleanse_untrusted_text(element.get_text(" ", strip=True), max_length=120)
+        if not text:
+            continue
+        lowered = text.lower()
+        if any(token in lowered for token in ("book", "apply", "contact", "call", "trial", "demo", "admission", "buy", "shop", "register", "enquire")):
+            href = element.get("href")
+            if href:
+                text = f"{text} -> {urljoin(base_url, str(href).strip())}"
+            if text not in ctas:
+                ctas.append(text)
+        if len(ctas) >= 8:
+            break
+    return ctas
+
+
+def _extract_service_list(soup: BeautifulSoup) -> list[str]:
+    services: list[str] = []
+    for element in soup.select("h2, h3, li"):
+        text = cleanse_untrusted_text(element.get_text(" ", strip=True), max_length=180)
+        if len(text) < 3:
+            continue
+        lowered = text.lower()
+        if any(token in lowered for token in ("service", "course", "program", "department", "solution", "feature", "product", "care", "clinic", "admission", "consultation")):
+            if text not in services:
+                services.append(text)
+        if len(services) >= 12:
+            break
+    return services
+
+
 def _extract_feature_highlights(soup: BeautifulSoup) -> list[str]:
     text_nodes = [node.get_text(" ", strip=True) for node in soup.select("h1, h2, h3, li, p, strong") if node.get_text(" ", strip=True)]
     results: list[str] = []
@@ -296,11 +372,16 @@ def _build_page_context_block(page_label: str, page_url: str, soup: BeautifulSou
     office_address = _extract_office_address(soup)
     pricing_highlights = _extract_pricing_highlights(soup)
     feature_highlights = _extract_feature_highlights(soup)
+    tagline = _extract_tagline(soup)
+    cta_targets = _extract_cta_targets(soup, page_url)
+    service_list = _extract_service_list(soup)
     lines = [
         f"[{page_label.upper()} PAGE]",
         f"URL: {page_url}",
         f"Title: {title}",
     ]
+    if tagline:
+        lines.append(f"Tagline: {tagline}")
     if office_address:
         lines.append(f"Office Address: {office_address}")
     if header_footer.get("phone_numbers"):
@@ -311,10 +392,14 @@ def _build_page_context_block(page_label: str, page_url: str, soup: BeautifulSou
         lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
     if header_footer.get("maps_link"):
         lines.append(f"Maps Link: {header_footer['maps_link']}")
+    if service_list:
+        lines.append(f"Service List: {' | '.join(service_list)}")
     if feature_highlights:
         lines.append(f"Feature Highlights: {' | '.join(feature_highlights)}")
     if pricing_highlights:
         lines.append(f"Pricing Highlights: {' | '.join(pricing_highlights)}")
+    if cta_targets:
+        lines.append(f"CTA Targets: {' | '.join(cta_targets)}")
     if header_footer.get("header_footer_text"):
         lines.append(f"Header/Footer Context: {header_footer['header_footer_text']}")
     lines.append(f"Body Context: {body_text}")
@@ -741,9 +826,9 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                     max_length=1600,
                 )
                 return {
-                    "system_prompt": fallback_prompt,
+                    "system_prompt": _normalize_bullet_text(fallback_prompt, max_length=4000),
                     "tone": "professional",
-                    "guardrails": cleanse_untrusted_text(
+                    "guardrails": _normalize_bullet_text(
                         f"{niche['competitor_rule']} Use only website-backed facts. No guessing on prices, fees, stock, policies, or timelines.",
                         max_length=1000,
                     ),
@@ -783,6 +868,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                             "Always end with a call-to-action relevant to the niche such as Book Now, Get Trial, Apply Today, Shop Now, or Contact Us. "
                             "Use the scraped contact details if available. "
                             "Block competitor mentions dynamically based on the niche and enforce a strict no-guessing rule for prices and fees. "
+                            "Both system_prompt and guardrails must be returned as clear bullet points using the bullet symbol • at the start of each line. "
                             "Return strict JSON with keys: system_prompt, tone, guardrails, summary, business_category, cta. "
                             "tone must be one of: professional, friendly, humorous. "
                             "system_prompt should be concise but powerful for a website sales/support assistant. "
@@ -825,17 +911,19 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                 ),
                 max_length=1000,
             )
+            generated_prompt = _normalize_bullet_text(generated_prompt, max_length=4000)
+            generated_guardrails = _normalize_bullet_text(generated_guardrails, max_length=1000)
             if final_domain == "trainingai.in":
                 trainingai_prefix = (
                     "You are the official assistant for TrainingAI.in. "
                     "You must know our specific AI chatbot solutions for sales/leads. "
                     f"Our contact info is {contact_line or 'contact details available on the official website'}. "
                 )
-                generated_prompt = cleanse_untrusted_text(
+                generated_prompt = _normalize_bullet_text(
                     f"{trainingai_prefix}{generated_prompt or 'Guide visitors to the right TrainingAI solution with accurate feature, pricing, and contact guidance.'}",
                     max_length=4000,
                 )
-                generated_guardrails = cleanse_untrusted_text(
+                generated_guardrails = _normalize_bullet_text(
                     (
                         generated_guardrails
                         or "Only share TrainingAI.in features, plans, pricing, and contact details that were actually found during the scrape. "
