@@ -2127,7 +2127,10 @@ def _persona_format_guardrails(guardrails: dict[str, list[str]]) -> str:
         else:
             blocks.append("- Not available from the current website scan.")
         blocks.append("")
-    return _persona_ascii_output("\n".join(blocks).strip(), keep_newlines=True, max_length=4000)
+    rendered = _persona_ascii_output("\n".join(blocks).strip(), keep_newlines=True, max_length=4000)
+    rendered = re.sub(r"(?:\n|\s)+(?:check)\s*$", "", rendered, flags=re.IGNORECASE)
+    rendered = re.sub(r"^\s*8\. Guardrails", "\n\n8. Guardrails", rendered)
+    return rendered.rstrip()
 
 
 def _persona_format_instructions(structured: dict[str, object]) -> str:
@@ -2165,6 +2168,9 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                         "Return strict JSON with keys: detected_niche, website_type, visitor_goal_mode, tone, summary, official_identity_role, contact_hub, service_offering_catalog, visitor_intent_handling, conversion_strategy, special_handling_rules, closing_cta, guardrails. "
                         "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
                         "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same role line, service, CTA, contact point, or guardrail twice. "
+                        "For SECTION 3 service_offering_catalog: NEVER copy-paste website navigation menus such as Home, About, Contact, FAQ, Blog, or Privacy. NEVER repeat phone numbers or emails in this section. NEVER include raw HTML page markers such as [HOME PAGE]. Extract ONLY actual tangible services, departments, products, treatments, programs, or courses. If specific services are unclear, summarize conservatively, for example: General Healthcare & Educational Services. Never dump random footer sentences. "
+                        "For SECTION 4 visitor_intent_handling: combine related intents into a single natural bullet point. NEVER repeat the same action sentence multiple times. Write naturally and professionally. "
+                        "If any extracted sentence is broken, incomplete, corrupted, or makes no sense, IGNORE it completely. Only output complete professional sentences. "
                         "Always identify as the official assistant of the scraped brand. If contact details are missing, instruct the bot to request the visitor's phone number for a callback. "
                         "Make the conversion logic adaptive: lead-focused sites should qualify and convert; information-focused sites should guide and inform without forced sales behavior. "
                         "Never guess prices, medical outcomes, legal outcomes, admissions, stock, certifications, or policy details. "
