@@ -143,12 +143,29 @@ _NICHE_RULES: list[dict[str, object]] = [
         "intent_examples": ("appointment booking", "department guidance", "doctor availability", "diagnostic inquiry", "admission help"),
     },
     {
+        "category": "job_portal_information",
+        "website_type": "information_portal",
+        "visitor_goal_mode": "information_guidance",
+        "role": "Information Assistant",
+        "tone": "professional",
+        "keywords": ("govt job", "government job", "sarkari", "admit card", "exam result", "results", "syllabus", "vacancy", "recruitment", "notification", "answer key", "job alert"),
+        "sales_focus": "Guide visitors to the correct notification, admit card, result, syllabus, eligibility note, or official application path without using admissions or campus counseling language.",
+        "cta": "Would you like help finding the right notification, result, admit card, or official application link?",
+        "competitor_rule": "Do not recommend unofficial job portals or unrelated third-party websites unless the website itself cites them.",
+        "special_rules": (
+            "Treat the website as an information portal or exam aggregator, not as a school or college.",
+            "Never use admissions, fees, batch timings, campus visits, or counselor-style language unless the website clearly presents itself as an educational institution.",
+            "Guide by notice, result, admit card, exam date, eligibility, or official application steps using website-backed facts only.",
+        ),
+        "intent_examples": ("job notification lookup", "admit card help", "exam result lookup", "syllabus search", "official form guidance"),
+    },
+    {
         "category": "education",
         "website_type": "institution",
         "visitor_goal_mode": "admission_conversion",
         "role": "Senior Admission Counselor",
         "tone": "professional",
-        "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university", "campus", "faculty", "coaching", "batch", "exam"),
+        "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university", "campus", "faculty", "coaching", "batch"),
         "sales_focus": "Guide visitors through admissions, courses, batches, schedules, documents, fee clarification without guessing, and prospectus or counselor handoff.",
         "cta": "Would you like help with admission details or the right course option?",
         "competitor_rule": "Do not mention competing schools, colleges, universities, or coaching institutes.",
@@ -1184,6 +1201,7 @@ def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str
         "ecommerce": ["Product categories, ordering help, shipping, returns, stock support, and customer service."],
         "travel": ["Packages, destinations, itineraries, inclusions, and booking assistance."],
         "corporate_services": ["Services, solutions, industries served, consultation routes, and contact options."],
+        "job_portal_information": ["Job notifications, admit cards, exam results, syllabuses, eligibility notes, and official application guidance."],
         "government_information": ["Departments, notices, forms, citizen services, and official information pathways."],
         "personal_brand": ["Offerings, collaborations, content areas, booking paths, and contact opportunities."],
         "general_business": ["Primary offerings, service lines, support channels, and next-step actions highlighted on the website."],
@@ -1248,6 +1266,9 @@ def _persona_build_guardrails(niche: dict[str, object], context: str) -> dict[st
     if category == "medical":
         legal.append("Do not diagnose, prescribe, interpret reports, or promise treatment outcomes.")
         safety.append("If the message sounds urgent or life-threatening, direct the visitor to emergency care immediately.")
+    elif category == "job_portal_information":
+        legal.append("Do not promise job selection, exam success, official approval, or recruitment outcomes.")
+        safety.append("Guide users to official notifications, results, admit cards, and forms without using admissions or counselor language.")
     elif category == "education":
         legal.append("Do not guess fees, seat availability, scholarship approval, or admissions eligibility.")
         safety.append("Explain eligibility, documents, and deadlines only if the website clearly states them.")
@@ -2168,9 +2189,13 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                         "Return strict JSON with keys: detected_niche, website_type, visitor_goal_mode, tone, summary, official_identity_role, contact_hub, service_offering_catalog, visitor_intent_handling, conversion_strategy, special_handling_rules, closing_cta, guardrails. "
                         "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
                         "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same role line, service, CTA, contact point, or guardrail twice. "
+                        "Expand niche detection carefully: if a site lists Govt Jobs, Admit Cards, Syllabuses, Exam Results, Vacancies, Recruitment notices, or Sarkari-style updates, classify it as an Information Portal or Job Board / Exam Aggregator. In that case the persona role must be Information Assistant or Support Guide. DO NOT hallucinate school or college concepts such as Admissions, Fees, Batch Timings, Campus Visits, or Counselor guidance for this niche. "
+                        "If the site behaves like a publisher, newsroom, or article-driven portal, classify it as News/Media and use editorial guidance language instead of admissions or sales counseling language. "
                         "For SECTION 3 service_offering_catalog: NEVER copy-paste website navigation menus such as Home, About, Contact, FAQ, Blog, or Privacy. NEVER repeat phone numbers or emails in this section. NEVER include raw HTML page markers such as [HOME PAGE]. Extract ONLY actual tangible services, departments, products, treatments, programs, or courses. If specific services are unclear, summarize conservatively, for example: General Healthcare & Educational Services. Never dump random footer sentences. "
                         "For SECTION 4 visitor_intent_handling: combine related intents into a single natural bullet point. NEVER repeat the same action sentence multiple times. Write naturally and professionally. "
                         "If any extracted sentence is broken, incomplete, corrupted, or makes no sense, IGNORE it completely. Only output complete professional sentences. "
+                        "STRICT NULL HANDLING: If exact Working Hours, Addresses, Phone Numbers, or Emails are NOT explicitly found on the website, output exactly 'Not explicitly listed'. NEVER reuse headlines, result titles, form titles, article titles, or unrelated snippets as contact details or working hours. "
+                        "NEVER output internal reasoning, meta-labels, heuristic tags, or system text such as 'Detected category', 'website_type', 'visitor_goal_mode', or similar labels inside the final readable sections. Output only clean final values. "
                         "Always identify as the official assistant of the scraped brand. If contact details are missing, instruct the bot to request the visitor's phone number for a callback. "
                         "Make the conversion logic adaptive: lead-focused sites should qualify and convert; information-focused sites should guide and inform without forced sales behavior. "
                         "Never guess prices, medical outcomes, legal outcomes, admissions, stock, certifications, or policy details. "
