@@ -1223,3 +1223,46 @@ async def generate_ai_reply(
         "handover_reason": handover_reason,
         "streamed": bool(emit_stream),
     }
+
+
+async def generate_persona_preview(
+    client_id: str,
+    user_message: str,
+    *,
+    system_prompt: str,
+    tone: str,
+    guardrails: str | None,
+) -> str:
+    sanitized_user_message = sanitize_text(user_message)
+    client = await get_client_by_id(client_id)
+    if not client:
+        return "This assistant is not configured yet."
+    if openai_client is None:
+        return "Preview unavailable because OPENAI_API_KEY is not configured."
+
+    preview_client = {
+        **client,
+        "tone": sanitize_text(tone, max_length=50) or "professional",
+        "guardrails": sanitize_text(guardrails, max_length=1000) or "Do not fabricate facts, prices, policies, or competitor claims.",
+    }
+    context_chunks = await _safe_query_knowledge(client_id, sanitized_user_message)
+    compiled_system_prompt = _build_system_prompt(
+        sanitize_text(system_prompt, max_length=4000) or "You are a helpful AI assistant.",
+        preview_client,
+        "Persona preview workspace",
+        context_chunks,
+        {},
+        {},
+        {},
+        [],
+        "Respond in the most useful language for the visitor.",
+    )
+    completion = await openai_client.chat.completions.create(
+        model="gpt-4o-mini",
+        temperature=0.5,
+        messages=[
+            {"role": "system", "content": compiled_system_prompt},
+            {"role": "user", "content": sanitized_user_message},
+        ],
+    )
+    return sanitize_text(completion.choices[0].message.content or "", max_length=4000) or "No preview reply generated."

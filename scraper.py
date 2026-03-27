@@ -404,3 +404,110 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
         raise HTTPException(status_code=400, detail="Unable to fetch the website for scraping.") from exc
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail="Unable to process scraped website.") from exc
+
+
+async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
+    target_url = (url or "").strip()
+    if not target_url.startswith(("http://", "https://")):
+        raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
+    target_domain = _normalize_domain(urlparse(target_url).hostname or "")
+    if not target_domain:
+        raise HTTPException(status_code=400, detail="Provide a valid website domain.")
+
+    try:
+        async with httpx.AsyncClient(
+            timeout=25.0,
+            follow_redirects=True,
+            headers={
+                "User-Agent": "TrainingAI-PersonaBuilder/1.0 (+https://trainingai.in)",
+                "Accept-Language": "en-IN,en;q=0.9",
+            },
+        ) as http_client:
+            response = await http_client.get(target_url)
+            response.raise_for_status()
+            final_url = str(response.url)
+            final_domain = _normalize_domain(urlparse(final_url).hostname or "")
+            if final_domain != target_domain:
+                raise HTTPException(status_code=400, detail="Generator can only process the exact domain you entered.")
+
+        soup = BeautifulSoup(response.text, "html.parser")
+        for tag in soup(["script", "style", "noscript", "iframe", "object"]):
+            tag.decompose()
+
+        title = soup.title.string.strip() if soup.title and soup.title.string else target_url
+        body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
+        if not body_text:
+            raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
+
+        schema_items = _extract_json_ld(soup)
+        og_type = _extract_meta_og_type(soup)
+        category = _detect_category(soup, schema_items, og_type, body_text)
+        header_footer = _collect_header_footer_context(soup, final_url)
+        structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, header_footer)
+        site_snapshot = cleanse_untrusted_text(
+            "\n\n".join(
+                [
+                    f"Website title: {title}",
+                    f"Website url: {final_url}",
+                    f"Detected category: {category}",
+                    structured_text,
+                ]
+            ),
+            max_length=22000,
+        )
+        if openai_client is None:
+            fallback_prompt = cleanse_untrusted_text(
+                f"You are the AI sales assistant for {title}. Help visitors clearly, answer based on the website facts, qualify serious buyers, and collect only useful lead details.",
+                max_length=1200,
+            )
+            return {
+                "system_prompt": fallback_prompt,
+                "tone": "professional",
+                "guardrails": "Use only website-backed facts. Do not invent prices, inventory, policies, or timelines. If unsure, ask the visitor to connect with the business team.",
+                "summary": cleanse_untrusted_text(site_snapshot, max_length=500),
+                "source_url": final_url,
+            }
+
+        completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert AI persona architect. Read the website snapshot and return strict JSON with keys: "
+                        "system_prompt, tone, guardrails, summary. "
+                        "tone must be one of: professional, friendly, humorous. "
+                        "system_prompt should be concise but powerful for a website sales/support assistant. "
+                        "guardrails must be compact operational safety rules. "
+                        "summary should be one short business summary."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": site_snapshot,
+                },
+            ],
+        )
+        raw_payload = completion.choices[0].message.content or "{}"
+        try:
+            parsed = json.loads(raw_payload)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=502, detail="Persona generator returned invalid data.") from exc
+
+        return {
+            "system_prompt": cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
+            or cleanse_untrusted_text(f"You are the AI assistant for {title}. Help visitors with accurate business guidance.", max_length=4000),
+            "tone": str(parsed.get("tone") or "professional").strip().lower() if str(parsed.get("tone") or "").strip().lower() in {"professional", "friendly", "humorous"} else "professional",
+            "guardrails": cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
+            or "Use only website-backed facts. Never invent pricing, policies, delivery dates, or guarantees.",
+            "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
+            "source_url": final_url,
+        }
+    except HTTPException:
+        raise
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=400, detail="Unable to fetch the website for persona generation.") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="Unable to generate persona from website.") from exc

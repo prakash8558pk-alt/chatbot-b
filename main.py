@@ -34,7 +34,7 @@ from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
 from reportlab.pdfgen import canvas
 
-from ai_engine import generate_ai_reply, generate_tts_audio_bytes
+from ai_engine import generate_ai_reply, generate_persona_preview, generate_tts_audio_bytes
 from auth import (
     CheckAccountPayload,
     CheckPhonePayload,
@@ -162,7 +162,7 @@ from env_loader import load_backend_env
 from knowledge_ingest import extract_knowledge_file
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
-from scraper import scrape_website_to_knowledge
+from scraper import generate_persona_blueprint_from_website, scrape_website_to_knowledge
 from security import (
     cleanse_untrusted_text,
     ensure_safe_filename,
@@ -1484,6 +1484,17 @@ class PersonaPayload(BaseModel):
     guardrails: str | None = None
 
 
+class PersonaGeneratePayload(BaseModel):
+    url: str
+
+
+class PersonaPreviewPayload(BaseModel):
+    message: str
+    system_prompt: str
+    tone: str = "professional"
+    guardrails: str | None = None
+
+
 class IntegrationPayload(BaseModel):
     crm_webhook_url: str | None = None
     google_sheets_webhook_url: str | None = None
@@ -2577,6 +2588,26 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
         await delete_cache_value(cache_key)
     await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"))
     return await _serialize_client(updated_client)
+
+
+@app.post("/api/client/persona/generate", dependencies=[Depends(rate_limit_request)])
+async def generate_persona(payload: PersonaGeneratePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    blueprint = await generate_persona_blueprint_from_website(
+        _validate_admin_text(payload.url, field_name="Website URL", max_length=1000) or ""
+    )
+    return blueprint
+
+
+@app.post("/api/client/persona/preview", dependencies=[Depends(rate_limit_request)])
+async def preview_persona(payload: PersonaPreviewPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    reply = await generate_persona_preview(
+        current_client["client_id"],
+        _validate_admin_text(payload.message, field_name="Preview message", max_length=1000) or "",
+        system_prompt=_validate_admin_text(payload.system_prompt, field_name="System prompt", max_length=4000) or "You are a helpful AI assistant.",
+        tone=_validate_admin_text(payload.tone, field_name="Tone", max_length=50) or "professional",
+        guardrails=_validate_admin_text(payload.guardrails, field_name="Guardrails", max_length=1000),
+    )
+    return {"reply": reply}
 
 
 @app.put("/api/client/integrations", dependencies=[Depends(rate_limit_request)])
