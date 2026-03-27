@@ -70,6 +70,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
     ("clients", "updated_at"): "ALTER TABLE clients ADD COLUMN updated_at TEXT",
+    ("leads", "visitor_journey"): "ALTER TABLE leads ADD COLUMN visitor_journey TEXT",
     ("whatsapp_accounts", "connection_status"): "ALTER TABLE whatsapp_accounts ADD COLUMN connection_status TEXT NOT NULL DEFAULT 'disconnected'",
     ("whatsapp_accounts", "connected_phone"): "ALTER TABLE whatsapp_accounts ADD COLUMN connected_phone TEXT",
     ("whatsapp_accounts", "qr_available"): "ALTER TABLE whatsapp_accounts ADD COLUMN qr_available INTEGER NOT NULL DEFAULT 0",
@@ -495,6 +496,7 @@ async def init_db() -> None:
             user_phone TEXT,
             intent_summary TEXT,
             chat_history_dump TEXT NOT NULL,
+            visitor_journey TEXT,
             is_active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -503,6 +505,7 @@ async def init_db() -> None:
         )
         """
     )
+    await _ensure_column("leads", "visitor_journey")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -2572,10 +2575,13 @@ async def save_lead(
     user_phone: str | None,
     intent_summary: str | None,
     chat_history_dump: list[dict[str, Any]],
+    visitor_journey: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any] | None:
     lead_id = str(uuid.uuid4())
     has_intent_summary = await _table_has_column("leads", "intent_summary")
     has_updated_at = await _table_has_column("leads", "updated_at")
+    has_visitor_journey = await _table_has_column("leads", "visitor_journey")
+    visitor_journey_payload = json.dumps(visitor_journey or [], ensure_ascii=True, separators=(",", ":"))
     if has_intent_summary:
         update_clause = """
             user_name = excluded.user_name,
@@ -2583,24 +2589,33 @@ async def save_lead(
             intent_summary = excluded.intent_summary,
             chat_history_dump = excluded.chat_history_dump
         """
+        if has_visitor_journey:
+            update_clause += ", visitor_journey = excluded.visitor_journey"
         if has_updated_at:
             update_clause += ", updated_at = CURRENT_TIMESTAMP"
+        insert_columns = "id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump"
+        insert_placeholders = "?, ?, ?, ?, ?, ?, ?"
+        insert_values: tuple[Any, ...] = (
+            lead_id,
+            client_id,
+            session_id,
+            (user_name or "").strip() or None,
+            (user_phone or "").strip() or None,
+            (intent_summary or "").strip() or None,
+            json.dumps(chat_history_dump, ensure_ascii=True),
+        )
+        if has_visitor_journey:
+            insert_columns += ", visitor_journey"
+            insert_placeholders += ", ?"
+            insert_values += (visitor_journey_payload,)
         await execute(
             f"""
-            INSERT INTO leads (id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO leads ({insert_columns})
+            VALUES ({insert_placeholders})
             ON CONFLICT(client_id, session_id) DO UPDATE SET
             {update_clause}
             """,
-            (
-                lead_id,
-                client_id,
-                session_id,
-                (user_name or "").strip() or None,
-                (user_phone or "").strip() or None,
-                (intent_summary or "").strip() or None,
-                json.dumps(chat_history_dump, ensure_ascii=True),
-            ),
+            insert_values,
         )
     else:
         update_clause = """
@@ -2608,23 +2623,32 @@ async def save_lead(
             user_phone = excluded.user_phone,
             chat_history_dump = excluded.chat_history_dump
         """
+        if has_visitor_journey:
+            update_clause += ", visitor_journey = excluded.visitor_journey"
         if has_updated_at:
             update_clause += ", updated_at = CURRENT_TIMESTAMP"
+        insert_columns = "id, client_id, session_id, user_name, user_phone, chat_history_dump"
+        insert_placeholders = "?, ?, ?, ?, ?, ?"
+        insert_values = (
+            lead_id,
+            client_id,
+            session_id,
+            (user_name or "").strip() or None,
+            (user_phone or "").strip() or None,
+            json.dumps(chat_history_dump, ensure_ascii=True),
+        )
+        if has_visitor_journey:
+            insert_columns += ", visitor_journey"
+            insert_placeholders += ", ?"
+            insert_values += (visitor_journey_payload,)
         await execute(
             f"""
-            INSERT INTO leads (id, client_id, session_id, user_name, user_phone, chat_history_dump)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO leads ({insert_columns})
+            VALUES ({insert_placeholders})
             ON CONFLICT(client_id, session_id) DO UPDATE SET
             {update_clause}
             """,
-            (
-                lead_id,
-                client_id,
-                session_id,
-                (user_name or "").strip() or None,
-                (user_phone or "").strip() or None,
-                json.dumps(chat_history_dump, ensure_ascii=True),
-            ),
+            insert_values,
         )
     return await get_lead_by_session(client_id, session_id)
 

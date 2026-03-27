@@ -93,6 +93,7 @@ from chat_memory import (
     set_ai_pause,
     set_cache_value,
     set_current_page,
+    set_visitor_journey,
     set_handover_request,
     set_json_cache,
     set_human_mode,
@@ -538,6 +539,58 @@ def _sanitize_page_url(value: str | None) -> str:
     if query:
         sanitized = f"{sanitized}?{query}"
     return sanitize_text(sanitized, max_length=255) or ""
+
+
+def _sanitize_visitor_journey_entries(
+    entries: Any,
+    *,
+    fallback_page_url: str = "",
+    fallback_timestamp: str | None = None,
+) -> list[dict[str, str]]:
+    raw_entries = entries if isinstance(entries, list) else []
+    if not raw_entries and fallback_page_url:
+        raw_entries = [{"url": fallback_page_url, "at": fallback_timestamp or datetime.now(timezone.utc).isoformat()}]
+
+    normalized_entries: list[dict[str, str]] = []
+    for raw_entry in raw_entries[-30:]:
+        if not isinstance(raw_entry, dict):
+            continue
+        safe_url = _sanitize_page_url(raw_entry.get("url") or raw_entry.get("pageUrl") or "")
+        if not safe_url:
+            continue
+        raw_timestamp = (
+            sanitize_text(
+                raw_entry.get("at") or raw_entry.get("timestamp") or raw_entry.get("occurredAt"),
+                max_length=80,
+            )
+            or ""
+        )
+        parsed_timestamp: datetime | None = None
+        if raw_timestamp:
+            try:
+                parsed_timestamp = datetime.fromisoformat(raw_timestamp.replace("Z", "+00:00"))
+            except ValueError:
+                parsed_timestamp = None
+        if parsed_timestamp is not None and parsed_timestamp.tzinfo is None:
+            parsed_timestamp = parsed_timestamp.replace(tzinfo=timezone.utc)
+        safe_timestamp = parsed_timestamp.astimezone(timezone.utc).isoformat() if parsed_timestamp else datetime.now(timezone.utc).isoformat()
+        if normalized_entries and normalized_entries[-1]["url"] == safe_url:
+            normalized_entries[-1]["at"] = safe_timestamp
+            continue
+        normalized_entries.append({"url": safe_url, "at": safe_timestamp})
+    return normalized_entries[-30:]
+
+
+def _deserialize_visitor_journey(value: Any) -> list[dict[str, str]]:
+    if isinstance(value, list):
+        return _sanitize_visitor_journey_entries(value)
+    if not isinstance(value, str) or not value:
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return _sanitize_visitor_journey_entries(parsed)
 
 
 def _parse_browser_os(user_agent: str | None) -> tuple[str, str]:
@@ -1606,7 +1659,13 @@ def _require_internal_whatsapp_key(request: Request) -> None:
 
 
 async def _load_client_leads(client_id: str) -> dict[str, Any]:
-    return {"items": await list_client_leads(client_id)}
+    items = await list_client_leads(client_id)
+    normalized_items: list[dict[str, Any]] = []
+    for item in items:
+        normalized_item = dict(item)
+        normalized_item["visitor_journey"] = _deserialize_visitor_journey(normalized_item.get("visitor_journey"))
+        normalized_items.append(normalized_item)
+    return {"items": normalized_items}
 
 
 QUESTION_PREFIXES = (
@@ -3491,6 +3550,11 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         widget_token = sanitize_text(auth_payload.get("token") or auth_payload.get("sessionToken") or token, max_length=2048) or ""
         safe_session_id = _require_widget_session(client_id, session_id, widget_token)
         initial_page_url = _sanitize_page_url(auth_payload.get("pageUrl", ""))
+        initial_visitor_journey = _sanitize_visitor_journey_entries(
+            auth_payload.get("visitorJourney"),
+            fallback_page_url=initial_page_url,
+            fallback_timestamp=sanitize_text(auth_payload.get("occurredAt"), max_length=80) or None,
+        )
     except (asyncio.TimeoutError, json.JSONDecodeError, HTTPException):
         await _safe_send(websocket, {"type": "auth_error", "content": "Widget authentication failed."})
         await websocket.close(code=1008)
@@ -3527,7 +3591,9 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
             os_name=os_name,
             geo_location=geo_location,
         )
-        if initial_page_url:
+        if initial_visitor_journey:
+            await set_visitor_journey(safe_session_id, initial_visitor_journey)
+        elif initial_page_url:
             await set_current_page(safe_session_id, initial_page_url)
         await delete_cache_values([_cache_key_client_dashboard(client_id)])
         await _broadcast_session_delta(client_id, safe_session_id)
@@ -3583,7 +3649,15 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
                 if message_type == "page_view":
                     try:
                         sanitized_page_url = _sanitize_page_url(payload.get("pageUrl", ""))
-                        await set_current_page(safe_session_id, sanitized_page_url)
+                        sanitized_journey = _sanitize_visitor_journey_entries(
+                            payload.get("visitorJourney"),
+                            fallback_page_url=sanitized_page_url,
+                            fallback_timestamp=sanitize_text(payload.get("occurredAt"), max_length=80) or None,
+                        )
+                        if sanitized_journey:
+                            await set_visitor_journey(safe_session_id, sanitized_journey)
+                        elif sanitized_page_url:
+                            await set_current_page(safe_session_id, sanitized_page_url)
                         await _broadcast_session_delta(client_id, safe_session_id)
                     except Exception:  # noqa: BLE001
                         logger.exception("Page view sync failed for client %s session %s.", client_id, safe_session_id)

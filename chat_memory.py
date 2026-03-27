@@ -17,6 +17,7 @@ if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN")
     )
 
 MAX_MESSAGES = 120
+MAX_VISITOR_JOURNEY_ENTRIES = 30
 SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
@@ -134,6 +135,51 @@ def _is_future_iso_datetime(value: Any) -> bool:
     if parsed is None:
         return False
     return parsed > datetime.now(timezone.utc)
+
+
+def _sanitize_journey_value(value: Any, *, max_length: int) -> str:
+    normalized = _normalize_value(value)
+    if normalized is None:
+        return ""
+    text = str(normalized).replace("\x00", "").strip()
+    return text[:max_length]
+
+
+def _normalize_visitor_journey(entries: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    normalized_entries: list[dict[str, str]] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        url = _sanitize_journey_value(entry.get("url"), max_length=600)
+        occurred_at = _sanitize_journey_value(entry.get("at"), max_length=80)
+        if not url:
+            continue
+        parsed_time = _parse_iso_datetime(occurred_at)
+        if parsed_time is not None and parsed_time.tzinfo is None:
+            parsed_time = parsed_time.replace(tzinfo=timezone.utc)
+        safe_time = parsed_time.astimezone(timezone.utc).isoformat() if parsed_time else datetime.now(timezone.utc).isoformat()
+        if normalized_entries and normalized_entries[-1]["url"] == url:
+            normalized_entries[-1]["at"] = safe_time
+            continue
+        normalized_entries.append({"url": url, "at": safe_time})
+    return normalized_entries[-MAX_VISITOR_JOURNEY_ENTRIES:]
+
+
+def _parse_visitor_journey(raw_value: Any) -> list[dict[str, str]]:
+    normalized = _normalize_value(raw_value)
+    if not normalized:
+        return []
+    if isinstance(normalized, list):
+        return _normalize_visitor_journey(normalized)
+    if not isinstance(normalized, str):
+        return []
+    try:
+        parsed = json.loads(normalized)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(parsed, list):
+        return []
+    return _normalize_visitor_journey(parsed)
 
 
 async def _hset_many(key: str, values: dict[str, Any]) -> None:
@@ -283,14 +329,41 @@ async def get_ip_memory(client_id: str, client_ip: str | None) -> dict[str, Any]
 async def set_current_page(session_id: str, page_url: str) -> None:
     if redis is None or not page_url:
         return
+    now_iso = datetime.now(timezone.utc).isoformat()
+    existing_journey = await get_visitor_journey(session_id)
+    next_journey = _normalize_visitor_journey([*existing_journey, {"url": page_url, "at": now_iso}])
     await _hset_many(
         _meta_key(session_id),
         {
             "current_page": page_url,
-            "last_seen": datetime.now(timezone.utc).isoformat(),
+            "visitor_journey": json.dumps(next_journey, ensure_ascii=True, separators=(",", ":")),
+            "last_seen": now_iso,
         },
     )
     await _touch_session_ttl(session_id)
+
+
+async def set_visitor_journey(session_id: str, entries: list[dict[str, Any]] | None) -> list[dict[str, str]]:
+    if redis is None:
+        return []
+    normalized_entries = _normalize_visitor_journey(entries)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    payload: dict[str, Any] = {
+        "visitor_journey": json.dumps(normalized_entries, ensure_ascii=True, separators=(",", ":")),
+        "last_seen": now_iso,
+    }
+    if normalized_entries:
+        payload["current_page"] = normalized_entries[-1]["url"]
+    await _hset_many(_meta_key(session_id), payload)
+    await _touch_session_ttl(session_id)
+    return normalized_entries
+
+
+async def get_visitor_journey(session_id: str) -> list[dict[str, str]]:
+    if redis is None:
+        return []
+    value = await redis.hget(_meta_key(session_id), "visitor_journey")
+    return _parse_visitor_journey(value)
 
 
 async def get_current_page(session_id: str) -> str | None:
@@ -320,6 +393,7 @@ async def _build_session_summary(client_id: str, session_id: str) -> dict[str, A
                     normalized[key] = memory.get(key)
 
     normalized["session_id"] = session_id
+    normalized["visitor_journey"] = _parse_visitor_journey(normalized.get("visitor_journey"))
     ai_pause_active = _is_future_iso_datetime(normalized.get("ai_paused_until"))
     normalized["human_mode"] = _truthy_flag(normalized.get("human_mode")) or ai_pause_active
     started_at_dt = _parse_iso_datetime(normalized.get("started_at"))
