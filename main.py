@@ -367,6 +367,16 @@ def _ensure_request_size_within_limit(request: Request, *, max_bytes: int, raw_b
         raise HTTPException(status_code=413, detail="Payload too large. Maximum 15MB allowed.")
 
 
+def _coerce_uploaded_file(value: Any) -> UploadFile | None:
+    if value is None:
+        return None
+    if isinstance(value, UploadFile):
+        return value
+    if hasattr(value, "filename") and hasattr(value, "read"):
+        return value  # type: ignore[return-value]
+    return None
+
+
 def _mask_email(value: str | None) -> str:
     raw = sanitize_text(value, max_length=255)
     if not raw or "@" not in raw:
@@ -3703,9 +3713,7 @@ async def upload_knowledge(
         except Exception:
             form = None
         if form is not None:
-            form_file = form.get("file")
-            if isinstance(form_file, UploadFile):
-                uploaded_file = form_file
+            uploaded_file = _coerce_uploaded_file(form.get("file"))
             form_text = form.get("text")
             form_source_url = form.get("source_url")
             raw_text = form_text if isinstance(form_text, str) else None
@@ -3728,9 +3736,7 @@ async def upload_knowledge(
             except Exception:
                 form = None
             if form is not None:
-                form_file = form.get("file")
-                if isinstance(form_file, UploadFile):
-                    uploaded_file = form_file
+                uploaded_file = _coerce_uploaded_file(form.get("file"))
                 form_text = form.get("text")
                 form_source_url = form.get("source_url")
                 raw_text = form_text if isinstance(form_text, str) else None
@@ -3743,6 +3749,13 @@ async def upload_knowledge(
     uploaded_filename: str | None = None
 
     if not (raw_text or "").strip() and uploaded_file is None:
+        logger.warning(
+            "Knowledge upload rejected as incomplete. content_type=%s client_id=%s has_text=%s has_source_url=%s",
+            content_type or "missing",
+            current_client["client_id"],
+            bool((raw_text or "").strip()),
+            bool(asset_url),
+        )
         raise HTTPException(status_code=400, detail="Incomplete Knowledge Data")
 
     if uploaded_file is not None:
