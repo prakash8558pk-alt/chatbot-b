@@ -30,6 +30,7 @@ DEEP_SCAN_AI_MIN_BUDGET_SECONDS = 3.0
 PERSONA_PAGE_CHAR_LIMIT = 1500
 PERSONA_TOTAL_CONTEXT_LIMIT = 6500
 PERSONA_CACHE_TTL_SECONDS = 60 * 60 * 24
+KNOWLEDGE_SCAN_PAGE_LIMIT = 7
 _PERSONA_LOCAL_CACHE: dict[str, tuple[float, dict[str, object]]] = {}
 _PERSONA_IN_FLIGHT: dict[str, asyncio.Task[dict[str, object]]] = {}
 
@@ -179,6 +180,47 @@ _FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
     ("contact", "/contact"),
     ("services", "/services"),
 ]
+_KNOWLEDGE_FORCED_PATHS: list[tuple[str, tuple[str, ...]]] = [
+    ("home", ("/",)),
+    ("courses", ("/courses", "/course", "/programs", "/program", "/academics/courses")),
+    ("admission", ("/admission", "/admissions", "/apply", "/apply-now")),
+    ("academic", ("/academic", "/academics", "/curriculum", "/syllabus")),
+    ("faq", ("/faq", "/faqs", "/help")),
+    ("department", ("/department", "/departments", "/faculty")),
+    ("services", ("/services", "/service", "/products", "/solutions")),
+]
+_KNOWLEDGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("home", ("home",)),
+    ("courses", ("course", "courses", "program", "programs", "curriculum", "syllabus", "class", "classes")),
+    ("admission", ("admission", "admissions", "apply", "application", "eligibility", "prospectus")),
+    ("academic", ("academic", "academics", "faculty", "school", "college", "learning", "training")),
+    ("faq", ("faq", "faqs", "help", "question", "questions")),
+    ("department", ("department", "departments", "speciality", "specialties", "specialities")),
+    ("services", ("service", "services", "product", "products", "solutions")),
+]
+_KNOWLEDGE_UI_NOISE = (
+    "click here",
+    "read more",
+    "learn more",
+    "follow us",
+    "share this",
+    "share on",
+    "like us",
+    "view more",
+    "load more",
+    "subscribe",
+    "cookie",
+    "privacy policy",
+    "terms and conditions",
+)
+_KNOWLEDGE_CATEGORY_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "Courses & Programs": ("course", "courses", "program", "programs", "curriculum", "syllabus", "subject", "subjects", "class", "classes"),
+    "Admission / Process": ("admission", "apply", "application", "eligibility", "documents", "entrance", "procedure", "process", "selection", "enrollment"),
+    "Academic / Department": ("academic", "academics", "department", "departments", "faculty", "speciality", "specialties", "specialities"),
+    "FAQ / Knowledge Points": ("faq", "faqs", "question", "questions", "answer", "answers", "guideline", "guidelines"),
+    "Exam / Notification": ("exam", "notification", "result", "results", "notice", "notices", "admit card", "schedule"),
+    "Services / Offerings": ("service", "services", "product", "products", "solutions", "consultation", "treatment", "treatments"),
+}
 _NICHE_RULES: list[dict[str, object]] = [
     {
         "category": "medical",
@@ -967,6 +1009,248 @@ def _format_header_footer_block(header_footer: dict[str, object]) -> str:
     return "\n".join(lines)
 
 
+def _knowledge_anchor_signature(anchor: BeautifulSoup) -> str:
+    href = str(anchor.get("href") or "").strip().lower()
+    text = anchor.get_text(" ", strip=True).lower()
+    return f"{text} {href}"
+
+
+def _discover_knowledge_priority_pages(soup: BeautifulSoup, base_url: str, target_domain: str) -> list[tuple[str, str]]:
+    discovered: list[tuple[str, str]] = [("home", base_url)]
+    seen_urls = {base_url.rstrip("/")}
+
+    for label, paths in _KNOWLEDGE_FORCED_PATHS:
+        for path in paths:
+            candidate = urljoin(base_url, path)
+            if not _same_domain(candidate, target_domain):
+                continue
+            normalized = candidate.rstrip("/")
+            if normalized in seen_urls:
+                continue
+            discovered.append((label, candidate))
+            seen_urls.add(normalized)
+            break
+
+    for label, keywords in _KNOWLEDGE_DISCOVERY_RULES:
+        if any(existing_label == label for existing_label, _ in discovered):
+            continue
+        match_url: str | None = None
+        for anchor in soup.find_all("a", href=True):
+            raw_href = str(anchor.get("href") or "").strip()
+            if not raw_href or raw_href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+            resolved = urljoin(base_url, raw_href)
+            if not _same_domain(resolved, target_domain):
+                continue
+            signature = _knowledge_anchor_signature(anchor)
+            if any(keyword in signature for keyword in keywords):
+                match_url = resolved
+                break
+        if match_url and match_url.rstrip("/") not in seen_urls:
+            discovered.append((label, match_url))
+            seen_urls.add(match_url.rstrip("/"))
+
+    return discovered[:KNOWLEDGE_SCAN_PAGE_LIMIT]
+
+
+def _knowledge_clean_line(text: str, *, max_length: int = 260) -> str:
+    cleaned = _clean_scraped_text(text, max_length=max_length, keep_newlines=False)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" -:|")
+    return cleaned
+
+
+def _knowledge_is_noise_line(text: str) -> bool:
+    lowered = text.lower()
+    if not lowered or len(lowered) < 3:
+        return True
+    if any(token in lowered for token in _KNOWLEDGE_UI_NOISE):
+        return True
+    if lowered.startswith(("home", "about", "contact", "faq", "blog")) and len(lowered.split()) <= 2:
+        return True
+    if re.fullmatch(r"[\W\d_]+", lowered):
+        return True
+    return False
+
+
+def _knowledge_collect_visible_lines(soup: BeautifulSoup, *, limit: int = 90) -> list[str]:
+    lines: list[str] = []
+    for node in soup.select("h1, h2, h3, h4, p, li, td, th, dd, dt, address"):
+        text = _knowledge_clean_line(node.get_text(" ", strip=True), max_length=260)
+        if _knowledge_is_noise_line(text):
+            continue
+        if text not in lines:
+            lines.append(text)
+        if len(lines) >= limit:
+            break
+    return lines
+
+
+def _knowledge_collect_page_contacts(soup: BeautifulSoup, base_url: str) -> dict[str, list[str]]:
+    body_text = soup.get_text(" ", strip=True)
+    header_footer = _collect_header_footer_context(soup, base_url)
+    addresses = _persona_extract_addresses(body_text)
+    support_links: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if not href:
+            continue
+        resolved = urljoin(base_url, href)
+        signature = _knowledge_anchor_signature(anchor)
+        if any(token in signature for token in ("contact", "support", "help", "admission", "apply", "department", "faq")):
+            if resolved not in support_links:
+                support_links.append(resolved)
+        if len(support_links) >= 8:
+            break
+    return {
+        "phones": _persona_dedupe([*header_footer.get("phone_numbers", []), *_collect_phones(body_text)], limit=8),
+        "emails": _persona_dedupe([*header_footer.get("support_emails", []), *_collect_emails(body_text)], limit=8),
+        "addresses": _persona_dedupe(addresses, limit=6),
+        "support_links": support_links,
+    }
+
+
+def _knowledge_collect_category_items(page_label: str, lines: list[str]) -> dict[str, list[str]]:
+    buckets: dict[str, list[str]] = {key: [] for key in _KNOWLEDGE_CATEGORY_KEYWORDS}
+    label_hint = page_label.lower()
+    for line in lines:
+        lowered = line.lower()
+        matched = False
+        for bucket, keywords in _KNOWLEDGE_CATEGORY_KEYWORDS.items():
+            if any(keyword in lowered for keyword in keywords):
+                buckets[bucket].append(line)
+                matched = True
+        if not matched:
+            if label_hint in {"courses", "academic"}:
+                buckets["Courses & Programs"].append(line)
+            elif label_hint in {"admission"}:
+                buckets["Admission / Process"].append(line)
+            elif label_hint in {"faq"}:
+                buckets["FAQ / Knowledge Points"].append(line)
+            elif label_hint in {"department"}:
+                buckets["Academic / Department"].append(line)
+            elif label_hint in {"services"}:
+                buckets["Services / Offerings"].append(line)
+    return {key: _persona_dedupe(values, limit=14) for key, values in buckets.items() if values}
+
+
+def _knowledge_collect_structured_facts(lines: list[str]) -> dict[str, list[str]]:
+    joined = "\n".join(lines)
+    facts = {
+        "Eligibility Criteria": [],
+        "Duration": [],
+        "Fees": [],
+        "Syllabus Highlights": [],
+        "Admission Procedures": [],
+    }
+    patterns = {
+        "Eligibility Criteria": ("eligibility", "eligible", "qualification", "criteria", "minimum marks"),
+        "Duration": ("duration", "year", "years", "month", "months", "semester"),
+        "Fees": ("fee", "fees", "tuition", "charges", "inr", "rs"),
+        "Syllabus Highlights": ("syllabus", "curriculum", "module", "topics", "learning outcome"),
+        "Admission Procedures": ("admission", "apply", "application", "documents", "entrance", "process", "procedure"),
+    }
+    for line in lines:
+        lowered = line.lower()
+        for bucket, keywords in patterns.items():
+            if any(keyword in lowered for keyword in keywords):
+                facts[bucket].append(line)
+    return {key: _persona_dedupe(values, limit=10) for key, values in facts.items() if values}
+
+
+def _knowledge_format_section(title: str, items: Iterable[str]) -> str:
+    cleaned_items = [item for item in (_knowledge_clean_line(str(value), max_length=320) for value in items) if item and not _knowledge_is_noise_line(item)]
+    if not cleaned_items:
+        return ""
+    unique_items = _persona_dedupe(cleaned_items, limit=14)
+    lines = [f"[{title}]"]
+    lines.extend(f"- {item}" for item in unique_items)
+    return "\n".join(lines)
+
+
+async def _knowledge_generate_fact_sheet(context: str) -> str:
+    cleaned_context = _clean_scraped_text(context, max_length=16000, keep_newlines=True)
+    if not cleaned_context:
+        return ""
+    if openai_client is None:
+        return cleaned_context
+    try:
+        completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.1,
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a factual website-to-knowledge organizer. "
+                        "Turn the extracted website facts into a categorized fact sheet for an AI knowledge base. "
+                        "Focus on courses, admissions, academics, FAQ knowledge, departments, services, exam notifications, and verified support paths when available. "
+                        "Ignore buttons, UI labels, blog noise, social feed chatter, and decorative filler. "
+                        "Use only facts from the provided text. "
+                        "Format the output using compact sections such as [Category Name], [Admission/Process], [Contact/Support]. "
+                        "Keep the writing factual, concise, and useful for chatbot training. "
+                        "Use double line breaks between sections."
+                    ),
+                },
+                {"role": "user", "content": cleaned_context[:16000]},
+            ],
+        )
+        return _clean_scraped_text(completion.choices[0].message.content or "", max_length=16000, keep_newlines=True)
+    except Exception:  # noqa: BLE001
+        return cleaned_context
+
+
+def _knowledge_compose_fact_sheet(
+    *,
+    title: str,
+    page_summaries: list[dict[str, object]],
+    contacts: dict[str, list[str]],
+    category_facts: dict[str, list[str]],
+    structured_facts: dict[str, list[str]],
+) -> str:
+    sections: list[str] = []
+    overview_lines = [
+        _knowledge_clean_line(title, max_length=180),
+        *[
+            _knowledge_clean_line(str(item.get("summary") or ""), max_length=280)
+            for item in page_summaries[:4]
+            if item.get("summary")
+        ],
+    ]
+    overview = _knowledge_format_section("Knowledge Overview", overview_lines)
+    if overview:
+        sections.append(overview)
+
+    for bucket in (
+        "Courses & Programs",
+        "Admission / Process",
+        "Academic / Department",
+        "FAQ / Knowledge Points",
+        "Exam / Notification",
+        "Services / Offerings",
+    ):
+        section = _knowledge_format_section(bucket, category_facts.get(bucket, []))
+        if section:
+            sections.append(section)
+
+    for bucket in ("Eligibility Criteria", "Duration", "Fees", "Syllabus Highlights", "Admission Procedures"):
+        section = _knowledge_format_section(bucket, structured_facts.get(bucket, []))
+        if section:
+            sections.append(section)
+
+    contact_items = [
+        *(f"Phone: {value}" for value in contacts.get("phones", [])),
+        *(f"Email: {value}" for value in contacts.get("emails", [])),
+        *(f"Address: {value}" for value in contacts.get("addresses", [])),
+        *(f"Support Link: {value}" for value in contacts.get("support_links", [])),
+    ]
+    contact_section = _knowledge_format_section("Contact / Support", contact_items)
+    if contact_section:
+        sections.append(contact_section)
+
+    return "\n\n".join(section for section in sections if section).strip()
+
+
 async def _build_structured_knowledge(
     category: str,
     soup: BeautifulSoup,
@@ -1046,7 +1330,6 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
     target_url, target_domain = await _ensure_public_scrape_url((url or "").strip())
 
     try:
-        await asyncio.sleep(2)
         async with httpx.AsyncClient(
             timeout=25.0,
             follow_redirects=True,
@@ -1061,32 +1344,88 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
             final_domain = _normalize_domain(urlparse(final_url).hostname or "")
             if final_domain != target_domain:
                 raise HTTPException(status_code=400, detail="Crawler can only process the exact domain you entered.")
+            soup = BeautifulSoup(response.text, "html.parser")
+            _clean_page_for_text(soup)
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        for tag in soup(["script", "style", "noscript", "iframe", "object"]):
-            tag.decompose()
+            title = soup.title.string.strip() if soup.title and soup.title.string else target_url
+            body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
+            if not body_text:
+                raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
 
-        title = soup.title.string.strip() if soup.title and soup.title.string else target_url
-        body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
-        if not body_text:
-            raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
+            schema_items = _extract_json_ld(soup)
+            og_type = _extract_meta_og_type(soup)
+            category = _detect_category(soup, schema_items, og_type, body_text)
 
-        schema_items = _extract_json_ld(soup)
-        og_type = _extract_meta_og_type(soup)
-        category = _detect_category(soup, schema_items, og_type, body_text)
-        header_footer = _collect_header_footer_context(soup, final_url)
-        structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, header_footer)
-        if not structured_text.strip():
-            raise HTTPException(status_code=400, detail="No high-signal business knowledge was found on that page.")
+            page_targets = _discover_knowledge_priority_pages(soup, final_url, target_domain)
+            page_summaries: list[dict[str, object]] = []
+            category_facts: dict[str, list[str]] = {}
+            structured_facts: dict[str, list[str]] = {}
+            contacts: dict[str, list[str]] = {"phones": [], "emails": [], "addresses": [], "support_links": []}
 
-        result = await embed_knowledge(client_id=client_id, text=structured_text, source=final_url, source_type="scrape")
-        return {
-            "title": title,
-            "indexed_chunks": result.get("indexed_chunks", 0),
-            "source": final_url,
-            "detected_category": category,
-            "warning": result.get("warning"),
-        }
+            for page_label, page_url in page_targets:
+                try:
+                    page_response = await http_client.get(page_url)
+                    page_response.raise_for_status()
+                except httpx.HTTPError:
+                    continue
+                candidate_url = str(page_response.url)
+                if not _same_domain(candidate_url, target_domain):
+                    continue
+                page_soup = BeautifulSoup(page_response.text, "html.parser")
+                _clean_page_for_text(page_soup)
+                visible_lines = _knowledge_collect_visible_lines(page_soup, limit=80)
+                if not visible_lines:
+                    continue
+
+                page_summary = {
+                    "label": page_label,
+                    "url": candidate_url,
+                    "summary": visible_lines[0],
+                }
+                page_summaries.append(page_summary)
+
+                for bucket, values in _knowledge_collect_category_items(page_label, visible_lines).items():
+                    category_facts.setdefault(bucket, []).extend(values)
+
+                for bucket, values in _knowledge_collect_structured_facts(visible_lines).items():
+                    structured_facts.setdefault(bucket, []).extend(values)
+
+                page_contacts = _knowledge_collect_page_contacts(page_soup, candidate_url)
+                for bucket in contacts:
+                    contacts[bucket].extend(page_contacts.get(bucket, []))
+
+            for bucket, values in list(category_facts.items()):
+                category_facts[bucket] = _persona_dedupe(values, limit=18)
+            for bucket, values in list(structured_facts.items()):
+                structured_facts[bucket] = _persona_dedupe(values, limit=12)
+            for bucket, values in list(contacts.items()):
+                contacts[bucket] = _persona_dedupe(values, limit=8)
+
+            if not page_summaries and not any(category_facts.values()) and not any(structured_facts.values()):
+                raise HTTPException(status_code=400, detail="No high-signal training data was found on that website.")
+
+            base_fact_sheet = _knowledge_compose_fact_sheet(
+                title=title,
+                page_summaries=page_summaries,
+                contacts=contacts,
+                category_facts=category_facts,
+                structured_facts=structured_facts,
+            )
+            ai_fact_sheet = await _knowledge_generate_fact_sheet(base_fact_sheet)
+            structured_text = ai_fact_sheet or base_fact_sheet
+            if not structured_text.strip():
+                raise HTTPException(status_code=400, detail="No high-signal business knowledge was found on that page.")
+
+            result = await embed_knowledge(client_id=client_id, text=structured_text, source=final_url, source_type="scrape")
+            preview_lines = [line.strip() for line in structured_text.splitlines() if line.strip()][:3]
+            return {
+                "title": title,
+                "indexed_chunks": result.get("indexed_chunks", 0),
+                "source": final_url,
+                "detected_category": category,
+                "warning": result.get("warning"),
+                "capture_preview": " | ".join(preview_lines)[:280],
+            }
     except HTTPException:
         raise
     except httpx.HTTPError as exc:

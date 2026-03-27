@@ -1897,10 +1897,14 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
         )
         if result.get("indexed_chunks", 0):
             await record_knowledge_source(client_id, "scrape", safe_url or "")
+            preview = sanitize_text(result.get("capture_preview"), max_length=260)
+            summary = f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s)."
+            if preview:
+                summary = f"{summary} {preview}"
             await update_knowledge_crawl_job(
                 job_id,
                 status="success",
-                summary=f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s).",
+                summary=summary,
             )
             await _invalidate_client_read_caches(client_id, phone_number=phone_number)
         else:
