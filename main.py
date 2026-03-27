@@ -109,6 +109,7 @@ from chat_memory import (
 from crm_integration import close_crm_delivery_workers, get_crm_delivery_stats, send_crm_lead, start_crm_delivery_workers
 from database import (
     activate_paid_plan,
+    archive_expired_internal_sops,
     block_client_access,
     count_business_profile_assets,
     count_client_leads,
@@ -1037,6 +1038,7 @@ async def _process_knowledge_sync_job(job: dict[str, Any]) -> None:
             text=sanitize_text(job.get("text"), max_length=140000) or "",
             source=sanitize_text(job.get("source"), max_length=1000) or "manual-entry",
             source_type=sanitize_text(job.get("source_type"), max_length=40) or "text",
+            extra_metadata=job.get("extra_metadata") if isinstance(job.get("extra_metadata"), dict) else None,
         )
         if sync_result.get("indexed_chunks", 0):
             await record_knowledge_source(
@@ -1122,6 +1124,7 @@ def enqueue_knowledge_embed_job(
     text: str,
     source: str,
     source_type: str,
+    extra_metadata: dict[str, Any] | None = None,
 ) -> bool:
     queue = _knowledge_sync_queue
     job = {
@@ -1131,6 +1134,7 @@ def enqueue_knowledge_embed_job(
         "text": text,
         "source": source,
         "source_type": source_type,
+        "extra_metadata": extra_metadata or {},
     }
     if queue is None:
         asyncio.create_task(_process_knowledge_sync_job(job))
@@ -1380,6 +1384,7 @@ async def lifespan(_: FastAPI):
             await start_knowledge_sync_workers()
             if not SCHEDULER.running:
                 SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
+                SCHEDULER.add_job(_archive_expired_internal_sops_job, "interval", minutes=30, id="archive-expired-internal-sops", replace_existing=True)
                 SCHEDULER.start()
             STARTUP_READY.set()
             STARTUP_ERROR = None
@@ -1541,6 +1546,9 @@ class KnowledgeChunkPayload(BaseModel):
 class InternalSopPayload(BaseModel):
     title: str
     details: str
+    priority: str | None = "medium"
+    category: str | None = None
+    expiry_date: str | None = None
 
 
 class DashboardOverviewPayload(BaseModel):
@@ -1688,6 +1696,27 @@ def _sanitize_internal_sop_text(value: str | None, *, field_name: str, max_lengt
 def _build_internal_sop_source(title: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     return f"internal-sop://{slug or 'standard'}"
+
+
+def _normalize_internal_sop_priority(value: str | None) -> str:
+    normalized = sanitize_text(value, max_length=20) or "medium"
+    normalized = normalized.strip().lower()
+    if normalized not in {"high", "medium", "low"}:
+        return "medium"
+    return normalized
+
+
+def _normalize_internal_sop_expiry(value: str | None) -> str | None:
+    raw = sanitize_text(value, max_length=80)
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Expiry date must be a valid ISO date.") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).isoformat()
 
 
 def _require_internal_whatsapp_key(request: Request) -> None:
@@ -1909,6 +1938,17 @@ async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> di
 
 async def _load_internal_sops(client_id: str, page: int, per_page: int) -> dict[str, Any]:
     return await list_internal_sop_chunks(client_id, page=page, per_page=per_page)
+
+
+async def _archive_expired_internal_sops_job() -> None:
+    archived_ids = await archive_expired_internal_sops()
+    if not archived_ids:
+        return
+    for chunk_id in archived_ids:
+        try:
+            await delete_knowledge_record(chunk_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Failed to remove expired internal SOP vector %s.", chunk_id)
 
 
 async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
@@ -3537,13 +3577,14 @@ async def get_knowledge_jobs(current_client: dict = Depends(get_current_client))
 async def get_internal_sops(
     page: int = Query(default=1, ge=1),
     per_page: int = Query(default=10, ge=1, le=50),
+    search: str | None = Query(default=None),
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
     return await _get_or_set_json_cache(
-        _cache_key_internal_sops(current_client["client_id"], page, per_page),
+        f"{_cache_key_internal_sops(current_client['client_id'], page, per_page)}:{sanitize_text(search, max_length=120) or ''}",
         READ_CACHE_SHORT_TTL_SECONDS,
-        lambda: _load_internal_sops(current_client["client_id"], page, per_page),
+        lambda: list_internal_sop_chunks(current_client["client_id"], page=page, per_page=per_page, search=search),
     )
 
 
@@ -3555,6 +3596,9 @@ async def save_internal_sop(
     await _ensure_client_access(current_client)
     safe_title = _sanitize_internal_sop_text(payload.title, field_name="SOP title", max_length=180)
     safe_details = _sanitize_internal_sop_text(payload.details, field_name="SOP details", max_length=12000)
+    safe_category = _sanitize_internal_sop_text(payload.category or "General", field_name="SOP category", max_length=120)
+    safe_priority = _normalize_internal_sop_priority(payload.priority)
+    safe_expiry = _normalize_internal_sop_expiry(payload.expiry_date)
     combined_text = f"SOP Title: {safe_title}\n\n{safe_details}"
     await _enforce_knowledge_quota(current_client["client_id"], combined_text)
 
@@ -3565,6 +3609,12 @@ async def save_internal_sop(
             text=combined_text,
             source=_build_internal_sop_source(safe_title),
             source_type="internal_sop",
+            extra_metadata={
+                "sop_title": safe_title,
+                "sop_category": safe_category,
+                "sop_priority": safe_priority,
+                "sop_expires_at": safe_expiry,
+            },
         )
         await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
         return {
@@ -3572,6 +3622,9 @@ async def save_internal_sop(
             "source_label": safe_title,
             "source_type": "internal_sop",
             "indexed_chunks": 0,
+            "priority": safe_priority,
+            "category": safe_category,
+            "expiry_date": safe_expiry,
             "warning": "Internal SOP queued for AI sync in the background.",
         }
     except HTTPException:

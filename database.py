@@ -85,6 +85,11 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("whatsapp_accounts", "last_qr_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_qr_at TEXT",
     ("whatsapp_accounts", "last_error"): "ALTER TABLE whatsapp_accounts ADD COLUMN last_error TEXT",
     ("whatsapp_accounts", "updated_at"): "ALTER TABLE whatsapp_accounts ADD COLUMN updated_at TEXT",
+    ("knowledge_chunks", "sop_title"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_title TEXT",
+    ("knowledge_chunks", "sop_category"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_category TEXT",
+    ("knowledge_chunks", "sop_priority"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_priority TEXT NOT NULL DEFAULT 'medium'",
+    ("knowledge_chunks", "sop_expires_at"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_expires_at TEXT",
+    ("knowledge_chunks", "archived_at"): "ALTER TABLE knowledge_chunks ADD COLUMN archived_at TEXT",
 }
 
 
@@ -574,6 +579,11 @@ async def init_db() -> None:
     await _ensure_column("leads", "os_name")
     await _ensure_column("leads", "geo_location")
     await _ensure_column("leads", "time_on_site_seconds")
+    await _ensure_column("knowledge_chunks", "sop_title")
+    await _ensure_column("knowledge_chunks", "sop_category")
+    await _ensure_column("knowledge_chunks", "sop_priority")
+    await _ensure_column("knowledge_chunks", "sop_expires_at")
+    await _ensure_column("knowledge_chunks", "archived_at")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -2128,9 +2138,17 @@ async def create_knowledge_chunks(
     source_url: str | None,
     source_type: str,
     chunk_texts: list[str],
+    extra_metadata: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     normalized_source_url = _normalize_text(source_url, max_length=1000)
     normalized_source_type = sanitize_text(source_type, max_length=50) or "manual"
+    extra_metadata = extra_metadata or {}
+    normalized_sop_title = _normalize_text(extra_metadata.get("sop_title"), max_length=180)
+    normalized_sop_category = _normalize_text(extra_metadata.get("sop_category"), max_length=120)
+    normalized_sop_priority = sanitize_text(extra_metadata.get("sop_priority"), max_length=20) or "medium"
+    if normalized_sop_priority not in {"high", "medium", "low"}:
+        normalized_sop_priority = "medium"
+    normalized_sop_expires_at = _normalize_text(extra_metadata.get("sop_expires_at"), max_length=80)
     created_chunks: list[dict[str, Any]] = []
     for chunk_text in chunk_texts:
         normalized_chunk_text = sanitize_text(chunk_text, max_length=6000)
@@ -2139,10 +2157,31 @@ async def create_knowledge_chunks(
         chunk_id = str(uuid.uuid4())
         await execute(
             """
-            INSERT INTO knowledge_chunks (id, client_id, source_url, source_type, chunk_text)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO knowledge_chunks (
+                id,
+                client_id,
+                source_url,
+                source_type,
+                chunk_text,
+                sop_title,
+                sop_category,
+                sop_priority,
+                sop_expires_at,
+                archived_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             """,
-            (chunk_id, client_id, normalized_source_url, normalized_source_type, normalized_chunk_text),
+            (
+                chunk_id,
+                client_id,
+                normalized_source_url,
+                normalized_source_type,
+                normalized_chunk_text,
+                normalized_sop_title,
+                normalized_sop_category,
+                normalized_sop_priority,
+                normalized_sop_expires_at,
+            ),
         )
         created_chunks.append(
             {
@@ -2151,6 +2190,11 @@ async def create_knowledge_chunks(
                 "source_url": normalized_source_url,
                 "source_type": normalized_source_type,
                 "chunk_text": normalized_chunk_text,
+                "sop_title": normalized_sop_title,
+                "sop_category": normalized_sop_category,
+                "sop_priority": normalized_sop_priority,
+                "sop_expires_at": normalized_sop_expires_at,
+                "archived_at": None,
             }
         )
     return created_chunks
@@ -2223,27 +2267,38 @@ async def delete_knowledge_chunk(chunk_id: str) -> None:
     await execute("DELETE FROM knowledge_chunks WHERE id = ?", (chunk_id,))
 
 
-async def list_internal_sop_chunks(client_id: str, page: int = 1, per_page: int = 10) -> dict[str, Any]:
+async def list_internal_sop_chunks(client_id: str, page: int = 1, per_page: int = 10, search: str | None = None) -> dict[str, Any]:
     safe_page = max(page, 1)
     safe_per_page = min(max(per_page, 1), 50)
     offset = (safe_page - 1) * safe_per_page
+    normalized_search = _normalize_text(search, max_length=120)
+    search_clause = ""
+    params: list[Any] = [client_id]
+    count_params: list[Any] = [client_id]
+    if normalized_search:
+        search_clause = " AND (lower(coalesce(sop_title, '')) LIKE ? OR lower(coalesce(sop_category, '')) LIKE ?)"
+        wildcard = f"%{normalized_search.lower()}%"
+        params.extend([wildcard, wildcard])
+        count_params.extend([wildcard, wildcard])
     rows = await fetch_all(
-        """
+        f"""
         SELECT *
         FROM knowledge_chunks
-        WHERE client_id = ? AND source_url LIKE 'internal-sop://%'
+        WHERE client_id = ? AND source_url LIKE 'internal-sop://%' AND archived_at IS NULL
+          AND (sop_expires_at IS NULL OR datetime(sop_expires_at) > CURRENT_TIMESTAMP){search_clause}
         ORDER BY datetime(created_at) DESC, created_at DESC
         LIMIT ? OFFSET ?
         """,
-        (client_id, safe_per_page, offset),
+        (*params, safe_per_page, offset),
     )
     total_row = await fetch_one(
-        """
+        f"""
         SELECT COUNT(*) AS total
         FROM knowledge_chunks
-        WHERE client_id = ? AND source_url LIKE 'internal-sop://%'
+        WHERE client_id = ? AND source_url LIKE 'internal-sop://%' AND archived_at IS NULL
+          AND (sop_expires_at IS NULL OR datetime(sop_expires_at) > CURRENT_TIMESTAMP){search_clause}
         """,
-        (client_id,),
+        tuple(count_params),
     )
     total = int(total_row["total"]) if total_row and total_row.get("total") is not None else 0
     return {
@@ -2259,10 +2314,34 @@ async def get_internal_sop_chunk(client_id: str, chunk_id: str) -> dict[str, Any
         """
         SELECT *
         FROM knowledge_chunks
-        WHERE id = ? AND client_id = ? AND source_url LIKE 'internal-sop://%'
+        WHERE id = ? AND client_id = ? AND source_url LIKE 'internal-sop://%' AND archived_at IS NULL
         """,
         (chunk_id, client_id),
     )
+
+
+async def archive_expired_internal_sops() -> list[str]:
+    rows = await fetch_all(
+        """
+        SELECT id
+        FROM knowledge_chunks
+        WHERE source_url LIKE 'internal-sop://%' AND archived_at IS NULL
+          AND sop_expires_at IS NOT NULL AND datetime(sop_expires_at) <= CURRENT_TIMESTAMP
+        """
+    )
+    chunk_ids = [str(row.get("id")) for row in rows if row.get("id")]
+    if not chunk_ids:
+        return []
+    for chunk_id in chunk_ids:
+        await execute(
+            """
+            UPDATE knowledge_chunks
+            SET archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (chunk_id,),
+        )
+    return chunk_ids
 
 
 async def delete_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> None:

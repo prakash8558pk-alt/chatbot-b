@@ -1,5 +1,6 @@
 import os
 import logging
+from datetime import datetime, timezone
 from typing import Any
 
 from openai import AsyncOpenAI
@@ -65,6 +66,26 @@ def _normalize_results(raw_result: Any) -> list[Any]:
     return []
 
 
+def _build_vector_metadata(chunk: dict[str, Any], chunk_text: str) -> dict[str, Any]:
+    metadata = {
+        "client_id": chunk["client_id"],
+        "source": chunk.get("source_url"),
+        "source_type": chunk.get("source_type"),
+        "text": chunk_text,
+    }
+    if chunk.get("sop_title"):
+        metadata["sop_title"] = chunk.get("sop_title")
+    if chunk.get("sop_category"):
+        metadata["sop_category"] = chunk.get("sop_category")
+    if chunk.get("sop_priority"):
+        metadata["sop_priority"] = chunk.get("sop_priority")
+    if chunk.get("sop_expires_at"):
+        metadata["sop_expires_at"] = chunk.get("sop_expires_at")
+    if chunk.get("archived_at"):
+        metadata["archived_at"] = chunk.get("archived_at")
+    return metadata
+
+
 async def upsert_knowledge_records(chunks: list[dict[str, Any]]) -> int:
     if not chunks:
         return 0
@@ -81,12 +102,7 @@ async def upsert_knowledge_records(chunks: list[dict[str, Any]]) -> int:
             {
                 "id": chunk["id"],
                 "vector": embedding,
-                "metadata": {
-                    "client_id": chunk["client_id"],
-                    "source": chunk.get("source_url"),
-                    "source_type": chunk.get("source_type"),
-                    "text": chunk_text,
-                },
+                "metadata": _build_vector_metadata(chunk, chunk_text),
             }
         )
 
@@ -105,12 +121,7 @@ async def update_knowledge_record(chunk: dict[str, Any]) -> bool:
     return await vector_index.update(
         id=chunk["id"],
         vector=embedding,
-        metadata={
-            "client_id": chunk["client_id"],
-            "source": chunk.get("source_url"),
-            "source_type": chunk.get("source_type"),
-            "text": chunk_text,
-        },
+        metadata=_build_vector_metadata(chunk, chunk_text),
     )
 
 
@@ -121,12 +132,18 @@ async def delete_knowledge_record(chunk_id: str) -> bool:
     return bool(getattr(result, "deleted", 0))
 
 
-async def embed_knowledge(client_id: str, text: str, source: str, source_type: str = "manual") -> dict[str, Any]:
+async def embed_knowledge(
+    client_id: str,
+    text: str,
+    source: str,
+    source_type: str = "manual",
+    extra_metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     if not text.strip():
         return {"indexed_chunks": 0, "source": source}
 
     chunks = chunk_text(text)
-    created_chunks = await create_knowledge_chunks(client_id, source, source_type, chunks)
+    created_chunks = await create_knowledge_chunks(client_id, source, source_type, chunks, extra_metadata=extra_metadata)
     indexed_chunks = 0
     warning_messages: list[str] = []
 
@@ -147,26 +164,76 @@ async def embed_knowledge(client_id: str, text: str, source: str, source_type: s
     return response
 
 
+def _metadata_from_result(item: Any) -> dict[str, Any] | None:
+    metadata = getattr(item, "metadata", None)
+    if metadata is None and isinstance(item, dict):
+        metadata = item.get("metadata")
+    return metadata if isinstance(metadata, dict) else None
+
+
+def _is_expired_or_archived(metadata: dict[str, Any]) -> bool:
+    if metadata.get("archived_at"):
+        return True
+    expiry = str(metadata.get("sop_expires_at") or "").strip()
+    if not expiry:
+        return False
+    try:
+        expires_at = datetime.fromisoformat(expiry.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= datetime.now(timezone.utc)
+
+
+def _priority_rank(value: str | None) -> int:
+    normalized = str(value or "").strip().lower()
+    if normalized == "high":
+        return 0
+    if normalized == "medium":
+        return 1
+    return 2
+
+
 async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list[str]:
     if vector_index is None or openai_client is None or not question.strip():
         return []
 
     embedding = await create_embedding(question)
-    results = await vector_index.query(
+    sop_results = await vector_index.query(
         vector=embedding,
-        top_k=top_k,
+        top_k=max(top_k, 6),
+        include_metadata=True,
+        filter=f"client_id = '{client_id}' AND source_type = 'internal_sop'",
+    )
+    general_results = await vector_index.query(
+        vector=embedding,
+        top_k=max(top_k * 2, 8),
         include_metadata=True,
         filter=f"client_id = '{client_id}'",
     )
-    matches = _normalize_results(results)
+    sop_matches = _normalize_results(sop_results)
+    matches = _normalize_results(general_results)
     snippets: list[str] = []
+    ordered_sops = []
+    for item in sop_matches:
+        metadata = _metadata_from_result(item)
+        if not metadata or not metadata.get("text") or _is_expired_or_archived(metadata):
+            continue
+        ordered_sops.append((item, metadata))
+    ordered_sops.sort(key=lambda pair: _priority_rank(pair[1].get("sop_priority")))
+    for _, metadata in ordered_sops:
+        snippets.append(str(metadata["text"]))
     for item in matches:
-        metadata = getattr(item, "metadata", None)
-        if metadata is None and isinstance(item, dict):
-            metadata = item.get("metadata")
-        if isinstance(metadata, dict) and metadata.get("text"):
+        metadata = _metadata_from_result(item)
+        if isinstance(metadata, dict) and metadata.get("text") and not _is_expired_or_archived(metadata):
+            text = str(metadata["text"])
+            if text in snippets:
+                continue
             snippets.append(str(metadata["text"]))
-    return snippets
+        if len(snippets) >= top_k + len(ordered_sops):
+            break
+    return snippets[: max(top_k, len(ordered_sops))]
 
 
 async def close_vector_resources() -> None:
