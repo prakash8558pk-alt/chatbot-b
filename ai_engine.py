@@ -13,6 +13,7 @@ from openai import AsyncOpenAI
 from chat_memory import (
     append_message,
     delete_cache_values,
+    get_active_session_summary,
     get_contact_memory,
     get_cache_value,
     get_current_page,
@@ -534,6 +535,7 @@ async def _capture_lead_if_available(
 
     previous_lead = await get_lead_by_session(client["client_id"], session_id)
     visitor_journey = await get_visitor_journey(session_id)
+    session_summary = await get_active_session_summary(client["client_id"], session_id)
     saved_lead = await save_lead(
         client_id=client["client_id"],
         session_id=session_id,
@@ -542,6 +544,7 @@ async def _capture_lead_if_available(
         intent_summary=sanitized_summary,
         chat_history_dump=history,
         visitor_journey=visitor_journey,
+        session_metadata=session_summary,
     )
     if not saved_lead:
         return False

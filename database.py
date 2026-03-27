@@ -71,6 +71,14 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
     ("clients", "updated_at"): "ALTER TABLE clients ADD COLUMN updated_at TEXT",
     ("leads", "visitor_journey"): "ALTER TABLE leads ADD COLUMN visitor_journey TEXT",
+    ("leads", "lead_status"): "ALTER TABLE leads ADD COLUMN lead_status TEXT NOT NULL DEFAULT 'follow_up'",
+    ("leads", "admin_notes"): "ALTER TABLE leads ADD COLUMN admin_notes TEXT",
+    ("leads", "current_page"): "ALTER TABLE leads ADD COLUMN current_page TEXT",
+    ("leads", "client_ip"): "ALTER TABLE leads ADD COLUMN client_ip TEXT",
+    ("leads", "browser_name"): "ALTER TABLE leads ADD COLUMN browser_name TEXT",
+    ("leads", "os_name"): "ALTER TABLE leads ADD COLUMN os_name TEXT",
+    ("leads", "geo_location"): "ALTER TABLE leads ADD COLUMN geo_location TEXT",
+    ("leads", "time_on_site_seconds"): "ALTER TABLE leads ADD COLUMN time_on_site_seconds INTEGER",
     ("whatsapp_accounts", "connection_status"): "ALTER TABLE whatsapp_accounts ADD COLUMN connection_status TEXT NOT NULL DEFAULT 'disconnected'",
     ("whatsapp_accounts", "connected_phone"): "ALTER TABLE whatsapp_accounts ADD COLUMN connected_phone TEXT",
     ("whatsapp_accounts", "qr_available"): "ALTER TABLE whatsapp_accounts ADD COLUMN qr_available INTEGER NOT NULL DEFAULT 0",
@@ -110,6 +118,49 @@ def _safe_table_name(table_name: str) -> str:
     }:
         raise ValueError("Unsupported table name.")
     return table_name
+
+
+def _digits_only(value: str | None) -> str:
+    return "".join(character for character in str(value or "") if character.isdigit())
+
+
+def _normalize_lead_status(value: str | None) -> str:
+    normalized = sanitize_text(value, max_length=40) or "follow_up"
+    normalized = normalized.strip().lower().replace(" ", "_")
+    if normalized in {"followup", "follow-up"}:
+        normalized = "follow_up"
+    if normalized not in {"interested", "not_interested", "follow_up"}:
+        return "follow_up"
+    return normalized
+
+
+def _parse_json_records(value: Any) -> list[dict[str, Any]]:
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if not isinstance(value, str) or not value.strip():
+        return []
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError):
+        return []
+    return [item for item in parsed if isinstance(item, dict)] if isinstance(parsed, list) else []
+
+
+def _merge_record_lists(
+    existing_items: list[dict[str, Any]],
+    incoming_items: list[dict[str, Any]],
+    *,
+    max_items: int,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in [*existing_items, *incoming_items]:
+        payload = json.dumps(item, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+        if payload in seen:
+            continue
+        seen.add(payload)
+        merged.append(item)
+    return merged[-max_items:]
 
 
 async def _ensure_remote_client():
@@ -497,6 +548,14 @@ async def init_db() -> None:
             intent_summary TEXT,
             chat_history_dump TEXT NOT NULL,
             visitor_journey TEXT,
+            lead_status TEXT NOT NULL DEFAULT 'follow_up',
+            admin_notes TEXT,
+            current_page TEXT,
+            client_ip TEXT,
+            browser_name TEXT,
+            os_name TEXT,
+            geo_location TEXT,
+            time_on_site_seconds INTEGER,
             is_active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -506,6 +565,14 @@ async def init_db() -> None:
         """
     )
     await _ensure_column("leads", "visitor_journey")
+    await _ensure_column("leads", "lead_status")
+    await _ensure_column("leads", "admin_notes")
+    await _ensure_column("leads", "current_page")
+    await _ensure_column("leads", "client_ip")
+    await _ensure_column("leads", "browser_name")
+    await _ensure_column("leads", "os_name")
+    await _ensure_column("leads", "geo_location")
+    await _ensure_column("leads", "time_on_site_seconds")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -2568,6 +2635,46 @@ async def get_lead_by_session(client_id: str, session_id: str) -> dict[str, Any]
     )
 
 
+async def get_lead_by_id(client_id: str, lead_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        "SELECT * FROM leads WHERE client_id = ? AND id = ?",
+        (client_id, lead_id),
+    )
+
+
+async def _get_existing_lead_merge_target(client_id: str, session_id: str, user_phone: str | None) -> dict[str, Any] | None:
+    existing_by_session = await get_lead_by_session(client_id, session_id)
+    if existing_by_session:
+        return existing_by_session
+
+    normalized_phone = _digits_only(user_phone)
+    if not normalized_phone:
+        return None
+
+    where_clause = "WHERE client_id = ? AND user_phone IS NOT NULL"
+    if await _table_has_column("leads", "is_active"):
+        where_clause += " AND is_active = 1"
+    rows = await fetch_all(
+        f"""
+        SELECT *
+        FROM leads
+        {where_clause}
+        ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC
+        """,
+        (client_id,),
+    )
+    normalized_last10 = normalized_phone[-10:]
+    for row in rows:
+        existing_digits = _digits_only(row.get("user_phone"))
+        if not existing_digits:
+            continue
+        if existing_digits == normalized_phone:
+            return row
+        if normalized_last10 and existing_digits.endswith(normalized_last10):
+            return row
+    return None
+
+
 async def save_lead(
     client_id: str,
     session_id: str,
@@ -2576,81 +2683,188 @@ async def save_lead(
     intent_summary: str | None,
     chat_history_dump: list[dict[str, Any]],
     visitor_journey: list[dict[str, Any]] | None = None,
+    session_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     lead_id = str(uuid.uuid4())
     has_intent_summary = await _table_has_column("leads", "intent_summary")
     has_updated_at = await _table_has_column("leads", "updated_at")
     has_visitor_journey = await _table_has_column("leads", "visitor_journey")
-    visitor_journey_payload = json.dumps(visitor_journey or [], ensure_ascii=True, separators=(",", ":"))
+    has_lead_status = await _table_has_column("leads", "lead_status")
+    has_admin_notes = await _table_has_column("leads", "admin_notes")
+    has_current_page = await _table_has_column("leads", "current_page")
+    has_client_ip = await _table_has_column("leads", "client_ip")
+    has_browser_name = await _table_has_column("leads", "browser_name")
+    has_os_name = await _table_has_column("leads", "os_name")
+    has_geo_location = await _table_has_column("leads", "geo_location")
+    has_time_on_site_seconds = await _table_has_column("leads", "time_on_site_seconds")
+
+    existing_lead = await _get_existing_lead_merge_target(client_id, session_id, user_phone)
+    if existing_lead:
+        lead_id = str(existing_lead.get("id") or lead_id)
+
+    merged_chat_history = _merge_record_lists(
+        _parse_json_records(existing_lead.get("chat_history_dump")) if existing_lead else [],
+        [item for item in chat_history_dump if isinstance(item, dict)],
+        max_items=400,
+    )
+    merged_visitor_journey = _merge_record_lists(
+        _parse_json_records(existing_lead.get("visitor_journey")) if existing_lead else [],
+        [item for item in (visitor_journey or []) if isinstance(item, dict)],
+        max_items=30,
+    )
+    visitor_journey_payload = json.dumps(merged_visitor_journey, ensure_ascii=True, separators=(",", ":"))
+    safe_session_metadata = session_metadata or {}
+    safe_user_name = (user_name or "").strip() or (existing_lead.get("user_name") if existing_lead else None)
+    safe_user_phone = (user_phone or "").strip() or (existing_lead.get("user_phone") if existing_lead else None)
+    safe_intent_summary = (intent_summary or "").strip() or (existing_lead.get("intent_summary") if existing_lead else None)
+    safe_current_page = sanitize_text(safe_session_metadata.get("current_page"), max_length=1000) or (
+        existing_lead.get("current_page") if existing_lead else None
+    )
+    safe_client_ip = sanitize_text(safe_session_metadata.get("client_ip"), max_length=80) or (
+        existing_lead.get("client_ip") if existing_lead else None
+    )
+    safe_browser_name = sanitize_text(safe_session_metadata.get("browser_name"), max_length=120) or (
+        existing_lead.get("browser_name") if existing_lead else None
+    )
+    safe_os_name = sanitize_text(safe_session_metadata.get("os_name"), max_length=120) or (
+        existing_lead.get("os_name") if existing_lead else None
+    )
+    safe_geo_location = sanitize_text(safe_session_metadata.get("geo_location"), max_length=160) or (
+        existing_lead.get("geo_location") if existing_lead else None
+    )
+    safe_time_on_site_seconds = safe_session_metadata.get("time_on_site_seconds")
+    if safe_time_on_site_seconds is None and existing_lead is not None:
+        safe_time_on_site_seconds = existing_lead.get("time_on_site_seconds")
+    try:
+        safe_time_on_site_seconds = int(safe_time_on_site_seconds) if safe_time_on_site_seconds is not None else None
+    except (TypeError, ValueError):
+        safe_time_on_site_seconds = None
+
+    if existing_lead:
+        assignments = [
+            "session_id = ?",
+            "user_name = ?",
+            "user_phone = ?",
+            "chat_history_dump = ?",
+        ]
+        values: list[Any] = [
+            session_id,
+            safe_user_name,
+            safe_user_phone,
+            json.dumps(merged_chat_history, ensure_ascii=True),
+        ]
+        if has_intent_summary:
+            assignments.append("intent_summary = ?")
+            values.append(safe_intent_summary)
+        if has_visitor_journey:
+            assignments.append("visitor_journey = ?")
+            values.append(visitor_journey_payload)
+        if has_current_page:
+            assignments.append("current_page = ?")
+            values.append(safe_current_page)
+        if has_client_ip:
+            assignments.append("client_ip = ?")
+            values.append(safe_client_ip)
+        if has_browser_name:
+            assignments.append("browser_name = ?")
+            values.append(safe_browser_name)
+        if has_os_name:
+            assignments.append("os_name = ?")
+            values.append(safe_os_name)
+        if has_geo_location:
+            assignments.append("geo_location = ?")
+            values.append(safe_geo_location)
+        if has_time_on_site_seconds:
+            assignments.append("time_on_site_seconds = ?")
+            values.append(safe_time_on_site_seconds)
+        if has_updated_at:
+            assignments.append("updated_at = CURRENT_TIMESTAMP")
+        values.append(lead_id)
+        await execute(
+            f"""
+            UPDATE leads
+            SET {", ".join(assignments)}
+            WHERE id = ?
+            """,
+            tuple(values),
+        )
+        return await get_lead_by_id(client_id, lead_id)
+
+    insert_columns = ["id", "client_id", "session_id", "user_name", "user_phone", "chat_history_dump"]
+    insert_values: list[Any] = [
+        lead_id,
+        client_id,
+        session_id,
+        safe_user_name,
+        safe_user_phone,
+        json.dumps(merged_chat_history, ensure_ascii=True),
+    ]
     if has_intent_summary:
-        update_clause = """
-            user_name = excluded.user_name,
-            user_phone = excluded.user_phone,
-            intent_summary = excluded.intent_summary,
-            chat_history_dump = excluded.chat_history_dump
-        """
-        if has_visitor_journey:
-            update_clause += ", visitor_journey = excluded.visitor_journey"
-        if has_updated_at:
-            update_clause += ", updated_at = CURRENT_TIMESTAMP"
-        insert_columns = "id, client_id, session_id, user_name, user_phone, intent_summary, chat_history_dump"
-        insert_placeholders = "?, ?, ?, ?, ?, ?, ?"
-        insert_values: tuple[Any, ...] = (
-            lead_id,
-            client_id,
-            session_id,
-            (user_name or "").strip() or None,
-            (user_phone or "").strip() or None,
-            (intent_summary or "").strip() or None,
-            json.dumps(chat_history_dump, ensure_ascii=True),
-        )
-        if has_visitor_journey:
-            insert_columns += ", visitor_journey"
-            insert_placeholders += ", ?"
-            insert_values += (visitor_journey_payload,)
-        await execute(
-            f"""
-            INSERT INTO leads ({insert_columns})
-            VALUES ({insert_placeholders})
-            ON CONFLICT(client_id, session_id) DO UPDATE SET
-            {update_clause}
-            """,
-            insert_values,
-        )
-    else:
-        update_clause = """
-            user_name = excluded.user_name,
-            user_phone = excluded.user_phone,
-            chat_history_dump = excluded.chat_history_dump
-        """
-        if has_visitor_journey:
-            update_clause += ", visitor_journey = excluded.visitor_journey"
-        if has_updated_at:
-            update_clause += ", updated_at = CURRENT_TIMESTAMP"
-        insert_columns = "id, client_id, session_id, user_name, user_phone, chat_history_dump"
-        insert_placeholders = "?, ?, ?, ?, ?, ?"
-        insert_values = (
-            lead_id,
-            client_id,
-            session_id,
-            (user_name or "").strip() or None,
-            (user_phone or "").strip() or None,
-            json.dumps(chat_history_dump, ensure_ascii=True),
-        )
-        if has_visitor_journey:
-            insert_columns += ", visitor_journey"
-            insert_placeholders += ", ?"
-            insert_values += (visitor_journey_payload,)
-        await execute(
-            f"""
-            INSERT INTO leads ({insert_columns})
-            VALUES ({insert_placeholders})
-            ON CONFLICT(client_id, session_id) DO UPDATE SET
-            {update_clause}
-            """,
-            insert_values,
-        )
-    return await get_lead_by_session(client_id, session_id)
+        insert_columns.append("intent_summary")
+        insert_values.append(safe_intent_summary)
+    if has_visitor_journey:
+        insert_columns.append("visitor_journey")
+        insert_values.append(visitor_journey_payload)
+    if has_lead_status:
+        insert_columns.append("lead_status")
+        insert_values.append("follow_up")
+    if has_admin_notes:
+        insert_columns.append("admin_notes")
+        insert_values.append(None)
+    if has_current_page:
+        insert_columns.append("current_page")
+        insert_values.append(safe_current_page)
+    if has_client_ip:
+        insert_columns.append("client_ip")
+        insert_values.append(safe_client_ip)
+    if has_browser_name:
+        insert_columns.append("browser_name")
+        insert_values.append(safe_browser_name)
+    if has_os_name:
+        insert_columns.append("os_name")
+        insert_values.append(safe_os_name)
+    if has_geo_location:
+        insert_columns.append("geo_location")
+        insert_values.append(safe_geo_location)
+    if has_time_on_site_seconds:
+        insert_columns.append("time_on_site_seconds")
+        insert_values.append(safe_time_on_site_seconds)
+    placeholders = ", ".join("?" for _ in insert_columns)
+    await execute(
+        f"""
+        INSERT INTO leads ({", ".join(insert_columns)})
+        VALUES ({placeholders})
+        """,
+        tuple(insert_values),
+    )
+    return await get_lead_by_id(client_id, lead_id)
+
+
+async def update_lead_crm_fields(client_id: str, lead_id: str, *, lead_status: str | None, admin_notes: str | None) -> dict[str, Any] | None:
+    if not await _table_has_column("leads", "lead_status") and not await _table_has_column("leads", "admin_notes"):
+        return await get_lead_by_id(client_id, lead_id)
+    assignments: list[str] = []
+    values: list[Any] = []
+    if await _table_has_column("leads", "lead_status") and lead_status is not None:
+        assignments.append("lead_status = ?")
+        values.append(_normalize_lead_status(lead_status))
+    if await _table_has_column("leads", "admin_notes") and admin_notes is not None:
+        assignments.append("admin_notes = ?")
+        values.append(sanitize_text(admin_notes, max_length=4000) or None)
+    if await _table_has_column("leads", "updated_at"):
+        assignments.append("updated_at = CURRENT_TIMESTAMP")
+    if not assignments:
+        return await get_lead_by_id(client_id, lead_id)
+    values.extend([client_id, lead_id])
+    await execute(
+        f"""
+        UPDATE leads
+        SET {", ".join(assignments)}
+        WHERE client_id = ? AND id = ?
+        """,
+        tuple(values),
+    )
+    return await get_lead_by_id(client_id, lead_id)
 
 
 async def close_database_resources() -> None:

@@ -154,6 +154,7 @@ from database import (
     update_knowledge_crawl_job,
     update_client_profile,
     update_integrations,
+    update_lead_crm_fields,
     update_persona_settings,
     update_widget_settings,
 )
@@ -1536,6 +1537,11 @@ class ScheduledTaskPayload(BaseModel):
     lead_id: str
     task_type: str
     scheduled_time: str
+
+
+class LeadCrmUpdatePayload(BaseModel):
+    lead_status: str | None = None
+    admin_notes: str | None = None
 
 
 class BillingCheckoutPayload(BaseModel):
@@ -3035,6 +3041,27 @@ async def get_lead_activity(lead_id: str, current_client: dict = Depends(get_cur
     if not lead:
         raise HTTPException(status_code=404, detail="Lead not found.")
     return {"items": await list_activity_logs(current_client["client_id"], lead_id)}
+
+
+@app.put("/api/client/leads/{lead_id}", dependencies=[Depends(rate_limit_request)])
+async def update_lead_crm(lead_id: str, payload: LeadCrmUpdatePayload, current_client: dict = Depends(get_current_client)) -> dict:
+    leads = await list_client_leads(current_client["client_id"])
+    lead = _find_lead(leads, lead_id)
+    if not lead:
+        raise HTTPException(status_code=404, detail="Lead not found.")
+    item = await update_lead_crm_fields(
+        current_client["client_id"],
+        lead_id,
+        lead_status=_validate_admin_text(payload.lead_status, field_name="Lead status", max_length=40),
+        admin_notes=_validate_admin_text(payload.admin_notes, field_name="Lead notes", max_length=4000),
+    )
+    await _invalidate_client_read_caches(current_client["client_id"])
+    return {
+        "item": {
+            **dict(item or {}),
+            "visitor_journey": _deserialize_visitor_journey((item or {}).get("visitor_journey")),
+        }
+    }
 
 
 @app.post("/api/client/leads/activity", dependencies=[Depends(rate_limit_request)])
