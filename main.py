@@ -3966,12 +3966,7 @@ async def get_file_knowledge(
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
-    normalized_search = sanitize_text(search, max_length=120) or ""
-    return await _get_or_set_json_cache(
-        f"client:{current_client['client_id']}:file-knowledge:{page}:{per_page}:{normalized_search}",
-        READ_CACHE_SHORT_TTL_SECONDS,
-        lambda: list_file_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search),
-    )
+    return await list_file_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search)
 
 
 @app.put("/api/client/knowledge/manual/{chunk_id}", dependencies=[Depends(rate_limit_request)])
