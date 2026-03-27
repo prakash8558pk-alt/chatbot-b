@@ -1274,6 +1274,17 @@ async def _enforce_knowledge_quota(client_id: str, text: str) -> None:
         )
 
 
+def _truncate_knowledge_text_to_chunk_budget(text: str, *, max_chunks: int) -> tuple[str, bool]:
+    normalized = sanitize_text(text, max_length=200000) or ""
+    if not normalized:
+        return "", False
+    chunks = chunk_text(normalized)
+    if len(chunks) <= max_chunks:
+        return normalized, False
+    truncated = " ".join(chunks[:max_chunks]).strip()
+    return truncated, True
+
+
 def _find_lead(leads: list[dict[str, Any]], lead_id: str) -> dict[str, Any] | None:
     for lead in leads:
         if lead.get("id") == lead_id:
@@ -3747,6 +3758,7 @@ async def upload_knowledge(
     source_type = "manual"
     source_label = asset_url or "manual-entry"
     uploaded_filename: str | None = None
+    upload_warnings: list[str] = []
 
     if not (raw_text or "").strip() and uploaded_file is None:
         logger.warning(
@@ -3772,6 +3784,15 @@ async def upload_knowledge(
             f"{extracted_file['text']}\n\n"
             f"{extracted_text}"
         ).strip()
+
+    extracted_text, was_truncated = _truncate_knowledge_text_to_chunk_budget(
+        extracted_text,
+        max_chunks=MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD,
+    )
+    if was_truncated:
+        upload_warnings.append(
+            f"Large knowledge input trimmed to the first {MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD} chunks for faster AI sync."
+        )
 
     if not extracted_text and asset_url:
         extracted_text = f"Knowledge reference from {asset_url}"
@@ -3800,7 +3821,7 @@ async def upload_knowledge(
             "uploaded_filename": uploaded_filename,
             "source_type": source_type,
             "indexed_chunks": 0,
-            "warning": "Knowledge file queued for AI sync in the background.",
+            "warning": " ".join(["Knowledge file queued for AI sync in the background.", *upload_warnings]).strip(),
         }
     except HTTPException:
         raise
