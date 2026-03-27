@@ -16,14 +16,23 @@ from vector_store import embed_knowledge
 load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
-DEEP_SCAN_PAGE_LIMIT = 6
+DEEP_SCAN_PAGE_LIMIT = 7
 DEEP_SCAN_TIMEOUT_SECONDS = 30.0
 _PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("home", ("home",)),
     ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
     ("contact", ("contact", "reach-us", "get-in-touch", "support", "location")),
-    ("services", ("service", "services", "product", "products", "solutions", "pricing", "plans")),
+    ("services", ("service", "services", "product", "products", "solutions")),
+    ("pricing", ("pricing", "plans", "price", "subscription")),
     ("policy", ("privacy", "terms", "refund", "policy", "policies")),
+]
+_FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
+    ("about", "/about"),
+    ("contact", "/contact"),
+    ("services", "/services"),
+    ("pricing", "/pricing"),
+    ("policy", "/privacy"),
+    ("policy", "/terms"),
 ]
 
 
@@ -101,6 +110,12 @@ def _discover_priority_pages(soup: BeautifulSoup, base_url: str, target_domain: 
     discovered: list[tuple[str, str]] = [("home", base_url)]
     seen_urls = {base_url.rstrip("/")}
 
+    for label, path in _FORCED_DEEP_SCAN_PATHS:
+        candidate = urljoin(base_url, path)
+        if _same_domain(candidate, target_domain) and candidate.rstrip("/") not in seen_urls:
+            discovered.append((label, candidate))
+            seen_urls.add(candidate.rstrip("/"))
+
     for label, keywords in _PAGE_DISCOVERY_RULES[1:]:
         best_url: str | None = None
         for anchor in soup.find_all("a", href=True):
@@ -122,6 +137,7 @@ def _discover_priority_pages(soup: BeautifulSoup, base_url: str, target_domain: 
         "about": ("/about", "/about-us"),
         "contact": ("/contact", "/contact-us"),
         "services": ("/services", "/products", "/solutions"),
+        "pricing": ("/pricing", "/plans"),
         "policy": ("/privacy-policy", "/privacy", "/terms", "/terms-of-service"),
     }
     for label, paths in fallback_paths.items():
@@ -151,15 +167,54 @@ def _extract_page_body_text(soup: BeautifulSoup) -> str:
     return cleanse_untrusted_text(body, max_length=5000)
 
 
+def _extract_office_address(soup: BeautifulSoup) -> str | None:
+    address_chunks = [node.get_text(" ", strip=True) for node in soup.select("address, footer address, [class*='address'], [id*='address']")]
+    combined = cleanse_untrusted_text(" ".join(chunk for chunk in address_chunks if chunk), max_length=800)
+    return combined or None
+
+
+def _extract_pricing_highlights(soup: BeautifulSoup) -> list[str]:
+    text_nodes = [node.get_text(" ", strip=True) for node in soup.select("h1, h2, h3, p, li, td, th, span") if node.get_text(" ", strip=True)]
+    results: list[str] = []
+    for node_text in text_nodes:
+        lowered = node_text.lower()
+        if any(token in lowered for token in ("price", "pricing", "plan", "month", "year", "free trial", "₹", "rs", "inr")):
+            sanitized = cleanse_untrusted_text(node_text, max_length=240)
+            if sanitized and sanitized not in results:
+                results.append(sanitized)
+        if len(results) >= 8:
+            break
+    return results
+
+
+def _extract_feature_highlights(soup: BeautifulSoup) -> list[str]:
+    text_nodes = [node.get_text(" ", strip=True) for node in soup.select("h1, h2, h3, li, p, strong") if node.get_text(" ", strip=True)]
+    results: list[str] = []
+    for node_text in text_nodes:
+        lowered = node_text.lower()
+        if any(token in lowered for token in ("ai", "lead", "sales", "chat", "takeover", "billing", "dashboard", "automation", "whatsapp", "support")):
+            sanitized = cleanse_untrusted_text(node_text, max_length=220)
+            if sanitized and sanitized not in results:
+                results.append(sanitized)
+        if len(results) >= 10:
+            break
+    return results
+
+
 def _build_page_context_block(page_label: str, page_url: str, soup: BeautifulSoup) -> str:
     title = soup.title.string.strip() if soup.title and soup.title.string else page_url
     header_footer = _collect_header_footer_context(soup, page_url)
     body_text = _extract_page_body_text(soup)
+    office_address = _extract_office_address(soup)
+    pricing_highlights = _extract_pricing_highlights(soup)
+    feature_highlights = _extract_feature_highlights(soup)
     lines = [
         f"[{page_label.upper()} PAGE]",
         f"URL: {page_url}",
         f"Title: {title}",
     ]
+    if office_address:
+        lines.append(f"Office Address: {office_address}")
     if header_footer.get("phone_numbers"):
         lines.append(f"Phone Numbers: {', '.join(header_footer['phone_numbers'])}")
     if header_footer.get("support_emails"):
@@ -168,6 +223,10 @@ def _build_page_context_block(page_label: str, page_url: str, soup: BeautifulSou
         lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
     if header_footer.get("maps_link"):
         lines.append(f"Maps Link: {header_footer['maps_link']}")
+    if feature_highlights:
+        lines.append(f"Feature Highlights: {' | '.join(feature_highlights)}")
+    if pricing_highlights:
+        lines.append(f"Pricing Highlights: {' | '.join(pricing_highlights)}")
     if header_footer.get("header_footer_text"):
         lines.append(f"Header/Footer Context: {header_footer['header_footer_text']}")
     lines.append(f"Body Context: {body_text}")
@@ -594,6 +653,15 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                     "pages_scanned": str(len(page_contexts)),
                 }
 
+            business_specific_instruction = ""
+            if final_domain == "trainingai.in":
+                business_specific_instruction = (
+                    "This business is TrainingAI.in. The system_prompt must explicitly include this line in natural form: "
+                    "'You are the official assistant for TrainingAI.in.' "
+                    "It must also mention their AI chatbot solutions for sales/leads and include scraped contact details when available. "
+                    "Guardrails must be specific to TrainingAI's business rules, product scope, pricing uncertainty, and contact handoff."
+                )
+
             completion = await openai_client.chat.completions.create(
                 model="gpt-4o-mini",
                 temperature=0.2,
@@ -610,7 +678,8 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                             "tone must be one of: professional, friendly, humorous. "
                             "system_prompt should be concise but powerful for a website sales/support assistant. "
                             "guardrails must be compact operational safety rules. "
-                            "summary should be one short business summary."
+                            "summary should be one short business summary. "
+                            f"{business_specific_instruction}"
                         ),
                     },
                     {
@@ -625,11 +694,40 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
             except json.JSONDecodeError as exc:
                 raise HTTPException(status_code=502, detail="Persona generator returned invalid data.") from exc
 
+            generated_prompt = cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
+            generated_guardrails = cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
+            if final_domain == "trainingai.in":
+                contact_parts: list[str] = []
+                phones = _collect_phones(combined_context)[:3]
+                emails = _collect_emails(combined_context)[:3]
+                if phones:
+                    contact_parts.append(f"phone numbers: {', '.join(phones)}")
+                if emails:
+                    contact_parts.append(f"emails: {', '.join(emails)}")
+                contact_line = "; ".join(contact_parts) if contact_parts else "contact details available on the official website"
+                trainingai_prefix = (
+                    "You are the official assistant for TrainingAI.in. "
+                    "You must know our specific AI chatbot solutions for sales/leads. "
+                    f"Our contact info is {contact_line}. "
+                )
+                generated_prompt = cleanse_untrusted_text(
+                    f"{trainingai_prefix}{generated_prompt or 'Guide visitors to the right TrainingAI solution with accurate feature, pricing, and contact guidance.'}",
+                    max_length=4000,
+                )
+                generated_guardrails = cleanse_untrusted_text(
+                    (
+                        generated_guardrails
+                        or "Only share TrainingAI.in features, plans, pricing, and contact details that were actually found during the scrape. "
+                        "If any pricing, address, or support detail is unclear, say so clearly and route the visitor to the official team."
+                    ),
+                    max_length=1000,
+                )
+
             return {
-                "system_prompt": cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
+                "system_prompt": generated_prompt
                 or cleanse_untrusted_text(f"You are the AI assistant for {title}. Help visitors with accurate business guidance.", max_length=4000),
                 "tone": str(parsed.get("tone") or "professional").strip().lower() if str(parsed.get("tone") or "").strip().lower() in {"professional", "friendly", "humorous"} else "professional",
-                "guardrails": cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
+                "guardrails": generated_guardrails
                 or "Use only website-backed facts. Never invent pricing, policies, delivery dates, or guarantees.",
                 "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
                 "source_url": final_url,
