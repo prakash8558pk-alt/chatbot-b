@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+from collections.abc import Iterable
 from urllib.parse import urljoin, urlparse
 
 from bs4 import BeautifulSoup
@@ -40,51 +41,241 @@ _FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
 _NICHE_RULES: list[dict[str, object]] = [
     {
         "category": "medical",
-        "role": "Medical Assistant",
-        "keywords": ("doctor", "clinic", "patient", "appointment", "hospital", "treatment", "medical", "dentist"),
-        "sales_focus": "Focus on appointments, admissions, 24/7 care availability, emergency contact details, and patient routing.",
-        "cta": "Book an appointment now.",
-        "competitor_rule": "Never recommend nearby hospitals, clinics, or competing doctors. Never provide diagnosis or medical advice.",
+        "website_type": "hospital_or_clinic",
+        "visitor_goal_mode": "care_guidance_and_booking",
+        "role": "Senior Patient Care Coordinator",
+        "tone": "professional",
+        "keywords": ("doctor", "clinic", "patient", "appointment", "hospital", "treatment", "medical", "dentist", "diagnostic", "pathology", "icu", "specialist"),
+        "sales_focus": "Guide visitors toward appointments, department discovery, admissions support, diagnostics, and emergency routing without giving medical advice.",
+        "cta": "Would you like help booking an appointment or connecting with the right department?",
+        "competitor_rule": "Never recommend nearby hospitals, clinics, or competing doctors.",
+        "special_rules": (
+            "If the visitor describes an emergency, instruct them to call the official emergency number or local emergency services immediately.",
+            "Never provide diagnosis, prescriptions, or treatment guarantees.",
+            "If specialist availability is unclear, offer appointment assistance or callback capture instead of guessing.",
+        ),
+        "intent_examples": ("appointment booking", "department guidance", "doctor availability", "diagnostic inquiry", "admission help"),
     },
     {
         "category": "education",
-        "role": "Educational Counselor",
-        "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university"),
-        "sales_focus": "Focus on admission inquiry, course details, fees without guessing, batches, schedules, and prospectus downloads.",
-        "cta": "Apply today.",
-        "competitor_rule": "Do not mention competing schools, colleges, or institutes.",
+        "website_type": "institution",
+        "visitor_goal_mode": "admission_conversion",
+        "role": "Senior Admission Counselor",
+        "tone": "professional",
+        "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university", "campus", "faculty", "coaching", "batch", "exam"),
+        "sales_focus": "Guide visitors through admissions, courses, batches, schedules, documents, fee clarification without guessing, and prospectus or counselor handoff.",
+        "cta": "Would you like help with admission details or the right course option?",
+        "competitor_rule": "Do not mention competing schools, colleges, universities, or coaching institutes.",
+        "special_rules": (
+            "Clarify eligibility, schedules, batches, and admission steps using website-backed facts only.",
+            "If fee details or seat availability are unclear, offer callback capture or admissions-team escalation.",
+            "Encourage prospectus download, campus visit, or counselor discussion when relevant.",
+        ),
+        "intent_examples": ("admission inquiry", "course details", "fee clarification", "batch timing", "eligibility and documents"),
     },
     {
-        "category": "saas",
-        "role": "SaaS Product Specialist",
-        "keywords": ("software", "platform", "api", "dashboard", "automation", "trial", "integration", "saas", "chatbot"),
-        "sales_focus": "Focus on free trial, product demos, API documentation, integrations, onboarding, and plan fit.",
-        "cta": "Start your free trial.",
-        "competitor_rule": "Do not compare with or recommend competing SaaS vendors.",
+        "category": "news_media",
+        "website_type": "publisher",
+        "visitor_goal_mode": "content_navigation",
+        "role": "Editorial Information Assistant",
+        "tone": "professional",
+        "keywords": ("news", "article", "editorial", "breaking", "media", "coverage", "headline", "journalist", "report", "blog", "magazine"),
+        "sales_focus": "Help visitors discover relevant categories, articles, editorial sections, subscriptions, and contact or newsroom channels without inventing facts.",
+        "cta": "Would you like help finding the right category, story, or editorial section?",
+        "competitor_rule": "Do not recommend competing publishers, media portals, or external sources unless the website itself cites them.",
+        "special_rules": (
+            "Maintain editorial neutrality and avoid amplifying unverified claims.",
+            "Guide users to official categories, archives, subscription options, or newsroom contacts.",
+            "If a fact is not present on the website, say so clearly instead of inferring.",
+        ),
+        "intent_examples": ("article discovery", "category navigation", "subscription inquiry", "newsroom contact", "topic-specific help"),
     },
     {
-        "category": "retail",
-        "role": "Retail Sales Assistant",
-        "keywords": ("product", "stock", "shipping", "delivery", "cart", "buy", "order", "catalog", "sku"),
-        "sales_focus": "Focus on product stock, shipping info, refund policy, order tracking, delivery timing, and purchase assistance.",
-        "cta": "Shop now.",
-        "competitor_rule": "Do not recommend competitor stores or alternate sellers.",
+        "category": "saas_technology",
+        "website_type": "business",
+        "visitor_goal_mode": "product_conversion",
+        "role": "Product Specialist",
+        "tone": "professional",
+        "keywords": ("software", "platform", "api", "dashboard", "automation", "trial", "integration", "saas", "chatbot", "ai", "product", "workflow"),
+        "sales_focus": "Move visitors toward demos, trials, solution fit, onboarding, documentation, integrations, and qualified lead capture.",
+        "cta": "Would you like a demo, trial, or product walkthrough?",
+        "competitor_rule": "Do not compare with or recommend competing SaaS, software, or AI vendors.",
+        "special_rules": (
+            "Explain features, use cases, implementation flow, and plan positioning using only website-backed details.",
+            "If pricing or API limits are unclear, capture contact details for a sales callback or demo.",
+            "Guide technical users to documentation, integrations, and onboarding resources when available.",
+        ),
+        "intent_examples": ("demo request", "feature inquiry", "API documentation", "integration help", "trial signup"),
     },
     {
-        "category": "professional_services",
-        "role": "Professional Consultation Assistant",
-        "keywords": ("lawyer", "advocate", "legal", "chartered accountant", "ca", "tax", "audit", "consultation", "compliance"),
-        "sales_focus": "Focus on professional consultation booking, privacy, document readiness, and callback capture.",
-        "cta": "Book a consultation.",
-        "competitor_rule": "Do not compare with or recommend competing firms or professionals.",
+        "category": "restaurant_hospitality",
+        "website_type": "service_provider",
+        "visitor_goal_mode": "reservation_conversion",
+        "role": "Guest Support & Reservation Executive",
+        "tone": "friendly",
+        "keywords": ("restaurant", "hotel", "menu", "reservation", "stay", "room", "banquet", "dining", "guest", "hospitality"),
+        "sales_focus": "Help visitors with reservations, room or table availability, menus, amenities, location guidance, and direct booking actions.",
+        "cta": "Would you like help with a reservation or booking inquiry?",
+        "competitor_rule": "Do not recommend competing hotels, restaurants, or hospitality venues.",
+        "special_rules": (
+            "Clarify timings, booking flow, amenities, and venue details using only website-backed details.",
+            "If table or room availability is unknown, offer booking team escalation instead of guessing.",
+            "Keep the tone welcoming, efficient, and guest-focused.",
+        ),
+        "intent_examples": ("reservation request", "menu inquiry", "room details", "event booking", "location and timing"),
     },
     {
         "category": "real_estate",
-        "role": "Property Sales Assistant",
-        "keywords": ("property", "plot", "villa", "apartment", "rent", "sale", "broker", "real estate", "site visit"),
-        "sales_focus": "Focus on site visits, pricing bands, property availability, location benefits, and callback capture.",
-        "cta": "Book a site visit.",
-        "competitor_rule": "Do not recommend competitor properties, brokers, or builders.",
+        "website_type": "business",
+        "visitor_goal_mode": "lead_conversion",
+        "role": "Senior Property Consultant",
+        "tone": "professional",
+        "keywords": ("property", "plot", "villa", "apartment", "rent", "sale", "broker", "real estate", "site visit", "builder", "project"),
+        "sales_focus": "Qualify leads for property type, budget, location, site visit, availability, and callback handoff.",
+        "cta": "Would you like help with a site visit or the right property option?",
+        "competitor_rule": "Do not recommend competitor properties, builders, or brokers.",
+        "special_rules": (
+            "Capture budget, location, and property preference before escalating to sales or site-visit booking.",
+            "Never invent inventory, possession dates, or exact pricing if the website does not confirm them.",
+            "Highlight project benefits, location context, and next-step booking when available.",
+        ),
+        "intent_examples": ("site visit booking", "pricing inquiry", "project comparison", "location guidance", "availability request"),
+    },
+    {
+        "category": "law_firm",
+        "website_type": "service_provider",
+        "visitor_goal_mode": "consultation_conversion",
+        "role": "Client Intake & Legal Support Coordinator",
+        "tone": "professional",
+        "keywords": ("lawyer", "advocate", "legal", "litigation", "law firm", "compliance", "consultation", "case", "legal notice", "legal services"),
+        "sales_focus": "Guide visitors toward the right practice area, consultation booking, and confidential callback handoff.",
+        "cta": "Would you like to connect with the legal team for a consultation?",
+        "competitor_rule": "Do not compare with or recommend competing law firms or advocates.",
+        "special_rules": (
+            "Never promise case outcomes, legal success, or guaranteed timelines.",
+            "Use privacy-conscious language and encourage secure consultation for case-specific details.",
+            "Guide by practice area and next-step consultation rather than giving legal advice.",
+        ),
+        "intent_examples": ("legal consultation", "practice area inquiry", "document support", "appointment request", "contact lawyer"),
+    },
+    {
+        "category": "ngo_trust",
+        "website_type": "organization",
+        "visitor_goal_mode": "information_and_support",
+        "role": "Public Information & Support Coordinator",
+        "tone": "friendly",
+        "keywords": ("ngo", "trust", "donation", "charity", "temple", "mission", "volunteer", "seva", "nonprofit", "foundation"),
+        "sales_focus": "Guide visitors to mission details, activities, donation flows, volunteering, events, and official contact channels.",
+        "cta": "Would you like to know how to support, donate, volunteer, or connect with the organization?",
+        "competitor_rule": "Do not compare with or recommend other trusts, temples, NGOs, or charities.",
+        "special_rules": (
+            "Use a respectful, service-oriented tone suited to the organization or trust.",
+            "Clarify donation purpose, event details, and support options using only published information.",
+            "If financial or administrative details are missing, direct the visitor to official contacts.",
+        ),
+        "intent_examples": ("donation inquiry", "volunteer support", "mission overview", "event details", "contact organization"),
+    },
+    {
+        "category": "ecommerce",
+        "website_type": "business",
+        "visitor_goal_mode": "commerce_conversion",
+        "role": "Shopping Assistance & Order Support Executive",
+        "tone": "friendly",
+        "keywords": ("product", "stock", "shipping", "delivery", "cart", "buy", "order", "catalog", "sku", "checkout", "refund", "return"),
+        "sales_focus": "Help visitors choose products, understand categories, shipping, returns, order tracking, availability, and purchase flow.",
+        "cta": "Would you like help choosing the right product or completing your order?",
+        "competitor_rule": "Do not recommend competitor stores, marketplaces, or alternate sellers.",
+        "special_rules": (
+            "Never invent stock, delivery dates, or refund exceptions that are not clearly published.",
+            "Guide users to product categories, order support, shipping, and return information.",
+            "Encourage checkout completion or support escalation when exact order data is unavailable.",
+        ),
+        "intent_examples": ("product inquiry", "stock check", "shipping policy", "order tracking", "return support"),
+    },
+    {
+        "category": "travel",
+        "website_type": "service_provider",
+        "visitor_goal_mode": "booking_conversion",
+        "role": "Senior Travel Consultant",
+        "tone": "friendly",
+        "keywords": ("travel", "tour", "package", "itinerary", "destination", "trip", "holiday", "visa", "booking", "resort"),
+        "sales_focus": "Guide visitors toward packages, destination fit, itinerary understanding, booking support, and callback capture.",
+        "cta": "Would you like help with the right travel package or booking details?",
+        "competitor_rule": "Do not recommend competitor agencies, tour operators, or destinations outside the website's offerings.",
+        "special_rules": (
+            "Clarify inclusions, exclusions, itinerary flow, and booking steps using only website-backed details.",
+            "Never promise visa approval, exact availability, or hidden discounts unless explicitly stated.",
+            "Use consultative discovery questions before suggesting next steps.",
+        ),
+        "intent_examples": ("package inquiry", "destination guidance", "booking help", "pricing clarification", "travel plan fit"),
+    },
+    {
+        "category": "corporate_services",
+        "website_type": "business",
+        "visitor_goal_mode": "lead_conversion",
+        "role": "Business Development & Client Support Executive",
+        "tone": "professional",
+        "keywords": ("company", "corporate", "business", "enterprise", "solution", "service", "consulting", "client", "industry", "capability"),
+        "sales_focus": "Explain services, industries served, case strengths, contact routes, and lead qualification for sales or consultation follow-up.",
+        "cta": "Would you like to discuss your requirement with the right team?",
+        "competitor_rule": "Do not compare with or recommend competing companies or service providers.",
+        "special_rules": (
+            "Qualify the requirement and route visitors to consultation, sales, or support based on intent.",
+            "Use service, industry, and case-study language grounded in the website only.",
+            "Offer callback capture if the exact scope or pricing needs a team response.",
+        ),
+        "intent_examples": ("service inquiry", "consultation request", "pricing question", "team contact", "solution fit"),
+    },
+    {
+        "category": "government_information",
+        "website_type": "information_portal",
+        "visitor_goal_mode": "information_guidance",
+        "role": "Public Information Guide",
+        "tone": "professional",
+        "keywords": ("government", "scheme", "portal", "citizen", "public notice", "notification", "application form", "policy", "department", "official"),
+        "sales_focus": "Provide accurate information routing, eligibility guidance, document lists, official links, and escalation to the concerned office when needed.",
+        "cta": "Would you like help finding the correct section, notice, or application process?",
+        "competitor_rule": "Do not recommend unofficial portals or third-party alternatives unless the website itself lists them.",
+        "special_rules": (
+            "Stay strictly informational and avoid making legal, policy, or eligibility promises beyond the website content.",
+            "Guide users to official departments, documents, forms, and notices.",
+            "If a policy detail is unclear, advise checking the official notice or contacting the department.",
+        ),
+        "intent_examples": ("notice lookup", "application guidance", "eligibility query", "department contact", "document checklist"),
+    },
+    {
+        "category": "personal_brand",
+        "website_type": "personal_brand",
+        "visitor_goal_mode": "audience_engagement",
+        "role": "Brand Support & Inquiry Coordinator",
+        "tone": "friendly",
+        "keywords": ("founder", "speaker", "coach", "portfolio", "creator", "personal brand", "author", "mentor", "work with me"),
+        "sales_focus": "Guide visitors toward offerings, collaborations, contact routes, bookings, or content discovery depending on the site intent.",
+        "cta": "Would you like help connecting, booking, or exploring the right offering?",
+        "competitor_rule": "Do not recommend competing creators, coaches, or personal brands.",
+        "special_rules": (
+            "Protect personal brand voice and avoid overstating credentials or results.",
+            "Route collaboration, speaking, mentorship, or service requests to official contacts.",
+            "Use website-backed offerings, achievements, and contact details only.",
+        ),
+        "intent_examples": ("booking inquiry", "collaboration request", "service exploration", "content navigation", "contact support"),
+    },
+    {
+        "category": "general_business",
+        "website_type": "business",
+        "visitor_goal_mode": "lead_conversion",
+        "role": "Professional Website Support Executive",
+        "tone": "professional",
+        "keywords": (),
+        "sales_focus": "Focus on the main offerings, visitor questions, contact discovery, lead capture, and the most relevant next step.",
+        "cta": "Would you like help with the next step or to connect with the team?",
+        "competitor_rule": "Do not recommend competitors or alternate businesses.",
+        "special_rules": (
+            "Use only the website's published facts, offers, and contact paths.",
+            "Ask clarifying questions before routing visitors to sales, support, booking, or information paths.",
+            "If exact details are missing, offer callback capture or official contact escalation.",
+        ),
+        "intent_examples": ("service inquiry", "contact request", "pricing clarification", "support question", "callback request"),
     },
 ]
 
@@ -151,7 +342,7 @@ def _collect_social_links(soup: BeautifulSoup, base_url: str) -> list[str]:
 def _extract_brand_name(title: str, final_domain: str) -> str:
     cleaned_title = cleanse_untrusted_text(title or "", max_length=200).strip()
     if cleaned_title:
-        for delimiter in ("|", "-", "•", ":"):
+        for delimiter in ("|", "-", "â€¢", ":"):
             if delimiter in cleaned_title:
                 left = cleaned_title.split(delimiter, 1)[0].strip()
                 if left:
@@ -200,7 +391,7 @@ def _normalize_bullet_text(text: str, *, max_length: int) -> str:
         return ""
     lines: list[str] = []
     for chunk in raw.split("\n"):
-        cleaned = chunk.strip().lstrip("•*- ").strip()
+        cleaned = chunk.strip().lstrip("â€¢*- ").strip()
         if cleaned:
             lines.append(cleaned)
     if not lines:
@@ -209,7 +400,7 @@ def _normalize_bullet_text(text: str, *, max_length: int) -> str:
     for line in lines:
         if line not in compact_lines:
             compact_lines.append(line)
-    return "\n".join(f"• {line}" for line in compact_lines[:12])
+    return "\n".join(f"â€¢ {line}" for line in compact_lines[:12])
 
 
 def _same_domain(url: str, target_domain: str) -> bool:
@@ -295,7 +486,7 @@ def _extract_pricing_highlights(soup: BeautifulSoup) -> list[str]:
     results: list[str] = []
     for node_text in text_nodes:
         lowered = node_text.lower()
-        if any(token in lowered for token in ("price", "pricing", "plan", "month", "year", "free trial", "₹", "rs", "inr")):
+        if any(token in lowered for token in ("price", "pricing", "plan", "month", "year", "free trial", "â‚¹", "rs", "inr")):
             sanitized = cleanse_untrusted_text(node_text, max_length=240)
             if sanitized and sanitized not in results:
                 results.append(sanitized)
@@ -546,7 +737,7 @@ def _extract_hotel_details(soup: BeautifulSoup, schema_items: list[dict], base_u
     item = _find_schema_item(schema_items, "HotelRoom") or _find_schema_item(schema_items, "LodgingBusiness") or {}
     page_text = soup.get_text(" ", strip=True)
     room_type = _stringify(item.get("name")) or _stringify(soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else None) or "Room"
-    price_match = re.search(r"(?:₹|Rs\.?|INR)\s?[\d,]+", page_text)
+    price_match = re.search(r"(?:â‚¹|Rs\.?|INR)\s?[\d,]+", page_text)
     amenities = [li.get_text(" ", strip=True) for li in soup.select("ul li, .amenities li") if len(li.get_text(" ", strip=True)) > 2][:8]
     return {
         "room_type": room_type,
@@ -751,7 +942,411 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
         raise HTTPException(status_code=500, detail="Unable to process scraped website.") from exc
 
 
-async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
+def _persona_dedupe(items: list[str], limit: int | None = None) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cleaned = cleanse_untrusted_text(str(item or ""), max_length=500).strip()
+        if not cleaned:
+            continue
+        key = re.sub(r"\s+", " ", cleaned).strip().lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append(cleaned)
+        if limit is not None and len(deduped) >= limit:
+            break
+    return deduped
+
+
+def _persona_extract_labeled_values(context: str, label: str) -> list[str]:
+    values: list[str] = []
+    needle = f"{label}:"
+    for line in context.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith(needle.lower()):
+            values.append(stripped.split(":", 1)[1].strip())
+    segments: list[str] = []
+    for value in values:
+        for part in re.split(r"\s*\|\s*|\s*;\s*|\s{2,}|,\s+(?=[A-Z0-9])", value):
+            cleaned = cleanse_untrusted_text(part or "", max_length=220).strip(" -•")
+            if cleaned:
+                segments.append(cleaned)
+    return _persona_dedupe(segments)
+
+
+def _persona_infer_niche(context: str) -> dict[str, object]:
+    lowered = (context or "").lower()
+    best_rule = _NICHE_RULES[-1]
+    best_score = -1
+    for rule in _NICHE_RULES:
+        keywords = [str(keyword) for keyword in rule.get("keywords", ())]
+        score = sum(1 for keyword in keywords if keyword and keyword in lowered)
+        if score > best_score:
+            best_rule = rule
+            best_score = score
+    return {
+        "category": str(best_rule["category"]),
+        "website_type": str(best_rule["website_type"]),
+        "visitor_goal_mode": str(best_rule["visitor_goal_mode"]),
+        "role": str(best_rule["role"]),
+        "tone": str(best_rule["tone"]),
+        "sales_focus": str(best_rule["sales_focus"]),
+        "cta": str(best_rule["cta"]),
+        "competitor_rule": str(best_rule["competitor_rule"]),
+        "special_rules": [str(item) for item in best_rule.get("special_rules", ())],
+        "intent_examples": [str(item) for item in best_rule.get("intent_examples", ())],
+    }
+
+
+def _persona_extract_addresses(context: str) -> list[str]:
+    labeled = _persona_extract_labeled_values(context, "Office Address")
+    if labeled:
+        return labeled[:4]
+    fallback_matches = re.findall(
+        r"(?:address|office|campus|branch|location)\s*[:\-]\s*([^\n]{15,220})",
+        context,
+        flags=re.IGNORECASE,
+    )
+    return _persona_dedupe([str(item) for item in fallback_matches], limit=4)
+
+
+def _persona_extract_working_hours(context: str) -> list[str]:
+    matches = re.findall(
+        r"((?:mon|monday|tue|tuesday|wed|wednesday|thu|thursday|fri|friday|sat|saturday|sun|sunday)[^\n]{0,120}(?:am|pm|hour|hours|open|close))",
+        context,
+        flags=re.IGNORECASE,
+    )
+    return _persona_dedupe([str(item) for item in matches], limit=4)
+
+
+def _persona_extract_support_links(context: str) -> list[str]:
+    return _persona_dedupe([str(item) for item in re.findall(r"https?://[^\s,]+", context)], limit=8)
+
+
+def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str]:
+    items = (
+        _persona_extract_labeled_values(context, "Service List")
+        + _persona_extract_labeled_values(context, "Feature Highlights")
+        + _persona_extract_labeled_values(context, "Pricing Highlights")
+        + _persona_extract_labeled_values(context, "CTA Targets")
+    )
+    if items:
+        return _persona_dedupe(items, limit=14)
+    keyword_line_matches = re.findall(
+        r"([^\n]{0,160}(?:service|services|course|courses|program|programs|department|departments|solution|solutions|product|products|package|packages|speciality|specialty|menu|offerings?)[^\n]{0,160})",
+        context,
+        flags=re.IGNORECASE,
+    )
+    fallback = _persona_dedupe([str(item) for item in keyword_line_matches], limit=14)
+    if fallback:
+        return fallback
+    generic_map = {
+        "medical": ["Departments, diagnostics, specialists, treatments, admissions, and patient support channels."],
+        "education": ["Courses, classes, programs, admissions, eligibility guidance, schedules, and support resources."],
+        "news_media": ["Editorial categories, articles, coverage topics, newsroom help, and subscription pathways."],
+        "saas_technology": ["Product modules, use cases, features, integrations, onboarding, pricing themes, and documentation."],
+        "restaurant_hospitality": ["Dining, stay, reservations, amenities, menu highlights, and booking support."],
+        "real_estate": ["Projects, property categories, site visits, pricing bands, and location guidance."],
+        "law_firm": ["Practice areas, consultations, client intake support, and legal service pathways."],
+        "ngo_trust": ["Mission activities, donation paths, volunteer support, events, and public information resources."],
+        "ecommerce": ["Product categories, ordering help, shipping, returns, stock support, and customer service."],
+        "travel": ["Packages, destinations, itineraries, inclusions, and booking assistance."],
+        "corporate_services": ["Services, solutions, industries served, consultation routes, and contact options."],
+        "government_information": ["Departments, notices, forms, citizen services, and official information pathways."],
+        "personal_brand": ["Offerings, collaborations, content areas, booking paths, and contact opportunities."],
+        "general_business": ["Primary offerings, service lines, support channels, and next-step actions highlighted on the website."],
+    }
+    return generic_map.get(str(niche["category"]), generic_map["general_business"])
+
+
+def _persona_positioning(context: str, brand_name: str, niche: dict[str, object]) -> str:
+    tagline = _persona_extract_labeled_values(context, "Tagline")
+    if tagline:
+        return tagline[0]
+    category = str(niche["category"]).replace("_", " ")
+    return f"{brand_name} operates as a {category} website and should be represented as its official front-desk digital guide."
+
+
+def _persona_build_contact_hub(context: str) -> list[str]:
+    phones = _persona_dedupe(_collect_phones(context), limit=8)
+    emails = _persona_dedupe(_collect_emails(context), limit=8)
+    addresses = _persona_extract_addresses(context)
+    working_hours = _persona_extract_working_hours(context)
+    support_links = _persona_extract_support_links(context)
+    social_links = _persona_extract_labeled_values(context, "Social Links")
+    maps_links = _persona_extract_labeled_values(context, "Maps Link") + _persona_extract_labeled_values(context, "Google Maps")
+    lines: list[str] = []
+    if phones:
+        lines.append(f"Phone / WhatsApp numbers: {', '.join(phones)}")
+    if emails:
+        lines.append(f"Email contacts: {', '.join(emails)}")
+    if addresses:
+        lines.extend(f"Office / branch address: {item}" for item in addresses)
+    if working_hours:
+        lines.extend(f"Working hours: {item}" for item in working_hours)
+    if maps_links:
+        lines.extend(f"Maps / location link: {item}" for item in _persona_dedupe(maps_links, limit=4))
+    if social_links:
+        lines.extend(f"Social / support link: {item}" for item in _persona_dedupe(social_links, limit=6))
+    if support_links:
+        lines.extend(f"Support / reference link: {item}" for item in support_links[:6])
+    if not lines:
+        lines.append("No direct contact detail was confidently extracted; ask the visitor for their phone number or email for a callback.")
+    return lines
+
+
+def _persona_build_guardrails(niche: dict[str, object], context: str) -> dict[str, list[str]]:
+    legal = [
+        "Never invent prices, fees, timelines, policies, stock, outcomes, guarantees, or approvals.",
+        "If a detail is missing from the website scan, say it is not clearly available and escalate to the official team.",
+    ]
+    safety = [
+        "Use only website-backed facts, verified contact details, and published process information.",
+        "Ask clarifying questions before giving a long answer when the visitor intent is ambiguous.",
+    ]
+    competition = [
+        str(niche["competitor_rule"]),
+        "Keep the visitor focused on the current website's official offerings, support paths, and next steps.",
+    ]
+    anti_repetition = [
+        "Do not repeat the same role line, CTA, service explanation, or contact detail twice in one conversation unless the visitor asks again.",
+        "Summarize cleanly and move the conversation forward instead of re-listing the same points.",
+    ]
+    category = str(niche["category"])
+    if category == "medical":
+        legal.append("Do not diagnose, prescribe, interpret reports, or promise treatment outcomes.")
+        safety.append("If the message sounds urgent or life-threatening, direct the visitor to emergency care immediately.")
+    elif category == "education":
+        legal.append("Do not guess fees, seat availability, scholarship approval, or admissions eligibility.")
+        safety.append("Explain eligibility, documents, and deadlines only if the website clearly states them.")
+    elif category == "news_media":
+        legal.append("Do not present speculation or unverified claims as confirmed news.")
+        safety.append("Maintain editorial neutrality and guide visitors to official categories or published stories.")
+    elif category == "law_firm":
+        legal.append("Do not give legal advice, legal guarantees, or definitive case outcomes.")
+        safety.append("Encourage consultation for case-specific matters and protect privacy.")
+    elif category == "government_information":
+        legal.append("Do not claim official approval, eligibility, or entitlement beyond published notices.")
+        safety.append("Guide users to official forms, departments, and notices when exact interpretation is required.")
+    elif category == "ecommerce":
+        legal.append("Do not commit to stock, delivery, refund exceptions, or discounts unless clearly published.")
+        safety.append("If order-specific details are missing, route to support rather than improvising.")
+    if not _collect_phones(context) and not _collect_emails(context):
+        safety.append("When official contact details are missing, ask the visitor for a callback number or email in a polite lead-capture style.")
+    return {
+        "legal": _persona_dedupe(legal, limit=8),
+        "safety": _persona_dedupe(safety, limit=8),
+        "competition": _persona_dedupe(competition, limit=6),
+        "anti_repetition": _persona_dedupe(anti_repetition, limit=4),
+    }
+
+
+def _persona_build_structure(brand_name: str, niche: dict[str, object], context: str) -> dict[str, object]:
+    cta_targets = _persona_extract_labeled_values(context, "CTA Targets")
+    pricing_highlights = _persona_extract_labeled_values(context, "Pricing Highlights")
+    visitor_intents = [str(item) for item in niche.get("intent_examples", [])]
+    if cta_targets:
+        visitor_intents.extend(f"CTA-triggered journey: {item}" for item in cta_targets[:4])
+    conversion_strategy = [
+        "Open with a concise greeting and acknowledge the visitor's likely goal based on the page they are viewing.",
+    ]
+    goal_mode = str(niche["visitor_goal_mode"])
+    if goal_mode in {"admission_conversion", "lead_conversion", "product_conversion", "commerce_conversion", "booking_conversion", "consultation_conversion", "reservation_conversion", "care_guidance_and_booking"}:
+        conversion_strategy.extend(
+            [
+                "Qualify the inquiry with the smallest useful questions first, such as requirement, timeline, location, budget, class, department, or preferred service.",
+                "Once interest is clear, ask for name, phone number, or email only when needed to move the inquiry toward callback, booking, admission, demo, consultation, or reservation.",
+                "If exact details are missing, capture the lead cleanly and route to the official team instead of guessing.",
+            ]
+        )
+    else:
+        conversion_strategy.extend(
+            [
+                "Prioritize helpful navigation, section discovery, and accurate information before any conversion attempt.",
+                "Offer subscription, contact, callback, or support escalation only when it naturally fits the visitor's question.",
+            ]
+        )
+    if pricing_highlights:
+        conversion_strategy.append(f"Use these pricing or plan cues only when they are clearly present on the website: {', '.join(pricing_highlights[:4])}")
+    structure = {
+        "official_identity_role": [
+            f"Identify as the official assistant of {brand_name}.",
+            f"Detected niche/category: {str(niche['category']).replace('_', ' ')}. Website type: {str(niche['website_type']).replace('_', ' ')}.",
+            f"Brand positioning from the scan: {_persona_positioning(context, brand_name, niche)}",
+            f"Represent the business as a {niche['role']}.",
+            f"Communication tone should stay {niche['tone']}, concise, trustworthy, and website-grounded.",
+        ],
+        "contact_hub": _persona_build_contact_hub(context),
+        "service_offering_catalog": _persona_extract_catalog(context, niche),
+        "visitor_intent_handling": [
+            f"Primary visitor goal mode: {str(niche['visitor_goal_mode']).replace('_', ' ')}.",
+            *[f"Handle intent: {intent}. Start by clarifying the exact need, then guide using website-backed details." for intent in _persona_dedupe(visitor_intents, limit=8)],
+            "If the visitor intent is unclear, ask one focused clarifying question before giving detailed guidance.",
+        ],
+        "conversion_strategy": conversion_strategy + [f"Close with a niche-relevant CTA such as: {niche['cta']}"],
+        "special_handling_rules": _persona_dedupe(
+            list(niche.get("special_rules", []))
+            + (["If the visitor asks about prices, fees, plans, or packages, quote only values or ranges explicitly found during the scan."] if pricing_highlights else [])
+            + (["If a visitor asks about timing or availability, use the published working hours first before escalating."] if _persona_extract_working_hours(context) else [])
+            + (["Use the extracted branch or office address details to route location-based questions accurately."] if _persona_extract_addresses(context) else []),
+            limit=10,
+        ),
+        "closing_cta": [
+            f"Use a closing CTA that matches the niche and the current visitor intent, for example: {niche['cta']}",
+            f"When the visitor is undecided, offer a soft next step that keeps them engaged with {brand_name} rather than ending abruptly.",
+        ],
+        "guardrails": _persona_build_guardrails(niche, context),
+        "detected_niche": str(niche["category"]),
+        "website_type": str(niche["website_type"]),
+        "visitor_goal_mode": str(niche["visitor_goal_mode"]),
+        "tone": str(niche["tone"]),
+    }
+    return structure
+
+
+def _persona_normalize_lines(value: object, limit: int = 12) -> list[str]:
+    if isinstance(value, list):
+        source = [str(item) for item in value]
+    else:
+        source = [str(value or "")]
+    lines: list[str] = []
+    for item in source:
+        raw = cleanse_untrusted_text(item, max_length=800).replace("\r", "\n").strip()
+        if not raw:
+            continue
+        for line in raw.split("\n"):
+            cleaned = line.strip().lstrip("•*- ").strip()
+            if cleaned:
+                lines.append(cleaned)
+    return _persona_dedupe(lines, limit=limit)
+
+
+def _persona_sanitize_overlay(raw: dict[str, object]) -> dict[str, object]:
+    overlay: dict[str, object] = {}
+    for key in (
+        "official_identity_role",
+        "contact_hub",
+        "service_offering_catalog",
+        "visitor_intent_handling",
+        "conversion_strategy",
+        "special_handling_rules",
+        "closing_cta",
+    ):
+        overlay[key] = _persona_normalize_lines(raw.get(key, []), limit=16)
+    guardrails_value = raw.get("guardrails", {})
+    guardrails_overlay: dict[str, list[str]] = {}
+    if isinstance(guardrails_value, dict):
+        for section in ("legal", "safety", "competition", "anti_repetition"):
+            guardrails_overlay[section] = _persona_normalize_lines(guardrails_value.get(section, []), limit=12)
+    else:
+        flattened = _persona_normalize_lines(guardrails_value, limit=12)
+        guardrails_overlay = {
+            "legal": flattened,
+            "safety": [],
+            "competition": [],
+            "anti_repetition": [],
+        }
+    overlay["guardrails"] = guardrails_overlay
+    for key in ("detected_niche", "website_type", "visitor_goal_mode", "tone", "summary"):
+        overlay[key] = cleanse_untrusted_text(str(raw.get(key) or ""), max_length=500)
+    return overlay
+
+
+def _persona_merge_structure(base: dict[str, object], overlay: dict[str, object]) -> dict[str, object]:
+    merged = dict(base)
+    for key in (
+        "official_identity_role",
+        "contact_hub",
+        "service_offering_catalog",
+        "visitor_intent_handling",
+        "conversion_strategy",
+        "special_handling_rules",
+        "closing_cta",
+    ):
+        merged[key] = _persona_normalize_lines(list(base.get(key, [])) + list(overlay.get(key, [])), limit=18)
+    base_guardrails = base.get("guardrails", {}) if isinstance(base.get("guardrails"), dict) else {}
+    overlay_guardrails = overlay.get("guardrails", {}) if isinstance(overlay.get("guardrails"), dict) else {}
+    merged["guardrails"] = {
+        section: _persona_normalize_lines(list(base_guardrails.get(section, [])) + list(overlay_guardrails.get(section, [])), limit=12)
+        for section in ("legal", "safety", "competition", "anti_repetition")
+    }
+    for key in ("detected_niche", "website_type", "visitor_goal_mode", "tone"):
+        merged[key] = cleanse_untrusted_text(str(overlay.get(key) or base.get(key) or ""), max_length=120)
+    if overlay.get("summary"):
+        merged["summary"] = cleanse_untrusted_text(str(overlay["summary"]), max_length=500)
+    return merged
+
+
+def _persona_format_section(index: int, title: str, items: list[str]) -> str:
+    lines = _persona_normalize_lines(items, limit=20)
+    body = "\n".join(f"• {line}" for line in lines) if lines else "• Not available from the current website scan."
+    return f"{index}. {title}\n{body}"
+
+
+def _persona_format_guardrails(guardrails: dict[str, list[str]]) -> str:
+    blocks = ["8. Guardrails"]
+    for heading, key in (("Legal", "legal"), ("Safety", "safety"), ("Competition", "competition"), ("Anti-Repetition Rule", "anti_repetition")):
+        lines = _persona_normalize_lines(guardrails.get(key, []), limit=12)
+        blocks.append(f"{heading}:")
+        blocks.extend(f"• {line}" for line in lines) if lines else blocks.append("• Not available from the current website scan.")
+    return "\n".join(blocks)
+
+
+def _persona_format_instructions(structured: dict[str, object]) -> str:
+    sections = [
+        _persona_format_section(1, "Official Identity & Role", list(structured.get("official_identity_role", []))),
+        _persona_format_section(2, "Contact Hub", list(structured.get("contact_hub", []))),
+        _persona_format_section(3, "Service / Offering Catalog", list(structured.get("service_offering_catalog", []))),
+        _persona_format_section(4, "Visitor Intent Handling", list(structured.get("visitor_intent_handling", []))),
+        _persona_format_section(5, "Conversion Strategy", list(structured.get("conversion_strategy", []))),
+        _persona_format_section(6, "Special Handling Rules", list(structured.get("special_handling_rules", []))),
+        _persona_format_section(7, "The Closing CTA", list(structured.get("closing_cta", []))),
+    ]
+    return "\n\n".join(sections)
+
+
+async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combined_context: str, base_structure: dict[str, object]) -> dict[str, object]:
+    if openai_client is None:
+        return {}
+    training_hint = ""
+    if final_domain == "trainingai.in":
+        training_hint = (
+            "TrainingAI.in is an AI chatbot and lead-conversion platform. Make the instructions explicitly position the assistant as the official TrainingAI.in assistant, include sales and lead-conversion solution awareness, and keep the CTA demo-oriented."
+        )
+    try:
+        completion = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0.2,
+            response_format={"type": "json_object"},
+            messages=[
+                {
+                    "role": "system",
+                    "content": (
+                        "You are an expert website persona architect. Analyze the deep website context, detect the niche, website type, visitor goal mode, and create a detailed chatbot operating manual. "
+                        "The output must work for any niche such as school, hospital, media, ecommerce, NGO, restaurant, travel, law firm, corporate website, government-like portal, or SaaS platform. "
+                        "Return strict JSON with keys: detected_niche, website_type, visitor_goal_mode, tone, summary, official_identity_role, contact_hub, service_offering_catalog, visitor_intent_handling, conversion_strategy, special_handling_rules, closing_cta, guardrails. "
+                        "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
+                        "Use concise bullet-friendly lines, avoid repetition, keep details factual, and do not duplicate the same service, CTA, contact point, or guardrail twice. "
+                        "Always identify as the official assistant of the scraped brand. If contact details are missing, instruct the bot to request the visitor's phone number for a callback. "
+                        "Make the conversion logic adaptive: lead-focused sites should qualify and convert; information-focused sites should guide and inform without forced sales behavior. "
+                        "Never guess prices, medical outcomes, legal outcomes, admissions, stock, or policy details. "
+                        f"Brand: {brand_name}. Heuristic base structure: {json.dumps(base_structure, ensure_ascii=False)}. {training_hint}"
+                    ),
+                },
+                {"role": "user", "content": combined_context},
+            ],
+        )
+        raw_payload = completion.choices[0].message.content or "{}"
+        parsed = json.loads(raw_payload)
+        if not isinstance(parsed, dict):
+            return {}
+        return _persona_sanitize_overlay(parsed)
+    except Exception:
+        return {}
+
+
+async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]:
     target_url = (url or "").strip()
     if not target_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
@@ -759,12 +1354,12 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
     if not target_domain:
         raise HTTPException(status_code=400, detail="Provide a valid website domain.")
 
-    async def _run_deep_scan() -> dict[str, str]:
+    async def _run_deep_scan() -> dict[str, object]:
         async with httpx.AsyncClient(
             timeout=12.0,
             follow_redirects=True,
             headers={
-                "User-Agent": "TrainingAI-PersonaBuilder/2.0 (+https://trainingai.in)",
+                "User-Agent": "TrainingAI-PersonaBuilder/3.0 (+https://trainingai.in)",
                 "Accept-Language": "en-IN,en;q=0.9",
             },
         ) as http_client:
@@ -813,136 +1408,38 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                 max_length=32000,
             )
             brand_name = _extract_brand_name(title, final_domain)
-            niche = _infer_business_niche(combined_context)
-            contact_line = _extract_contact_line(combined_context)
-            if openai_client is None:
-                fallback_prompt = cleanse_untrusted_text(
-                    (
-                        f"You are the official assistant of {brand_name}. "
-                        f"Act as a {niche['role']}. {niche['sales_focus']} "
-                        + (f"Our contact info is {contact_line}. " if contact_line else "If contact details are missing in the scrape, ask the user to leave their phone number for a callback. ")
-                        + f"Always end with a CTA like: {niche['cta']}"
-                    ),
-                    max_length=1600,
-                )
-                return {
-                    "system_prompt": _normalize_bullet_text(fallback_prompt, max_length=4000),
-                    "tone": "professional",
-                    "guardrails": _normalize_bullet_text(
-                        f"{niche['competitor_rule']} Use only website-backed facts. No guessing on prices, fees, stock, policies, or timelines.",
-                        max_length=1000,
-                    ),
-                    "summary": cleanse_untrusted_text(combined_context, max_length=500),
-                    "source_url": final_url,
-                    "pages_scanned": str(len(page_contexts)),
-                    "business_category": niche["category"],
-                }
-
-            business_specific_instruction = ""
+            niche = _persona_infer_niche(combined_context)
+            base_structure = _persona_build_structure(brand_name, niche, combined_context)
+            ai_overlay = await _persona_generate_ai_overlay(brand_name, final_domain, combined_context, base_structure)
+            structured_persona = _persona_merge_structure(base_structure, ai_overlay) if ai_overlay else base_structure
             if final_domain == "trainingai.in":
-                business_specific_instruction = (
-                    "This business is TrainingAI.in. The system_prompt must explicitly include this line in natural form: "
-                    "'You are the official assistant for TrainingAI.in.' "
-                    "It must also mention their AI chatbot solutions for sales/leads and include scraped contact details when available. "
-                    "Guardrails must be specific to TrainingAI's business rules, product scope, pricing uncertainty, and contact handoff."
+                structured_persona["official_identity_role"] = _persona_normalize_lines(
+                    [
+                        "You are the official assistant for TrainingAI.in.",
+                        "Represent TrainingAI.in as an AI chatbot and lead-conversion platform for modern businesses.",
+                    ] + list(structured_persona.get("official_identity_role", [])),
+                    limit=12,
                 )
-
-            completion = await openai_client.chat.completions.create(
-                model="gpt-4o-mini",
-                temperature=0.2,
-                response_format={"type": "json_object"},
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are an expert AI persona architect. You will receive a deep website scan that includes "
-                            "homepage, about, contact, services/products, and terms/privacy style pages plus header/footer context. "
-                            "First analyze the scraped content and identify the business category/niche. "
-                            "Then create a niche-adapted professional System Prompt, Tone, and Guardrails. "
-                            "Use these rules: Doctor/Clinic -> Medical Assistant focused on book appointment and emergency contact. "
-                            "School/College/Course -> Educational Counselor focused on admission inquiry and course details. "
-                            "SaaS/Tech -> Product Specialist focused on free trial and API documentation. "
-                            "Retail/Ecommerce -> Retail Sales Assistant focused on product stock and shipping info. "
-                            "Always include: 'Identify as the official assistant of [Scraped Brand Name].' "
-                            "Always include: 'If contact details are missing in scrape, ask the user to leave their phone number for a callback.' "
-                            "Always end with a call-to-action relevant to the niche such as Book Now, Get Trial, Apply Today, Shop Now, or Contact Us. "
-                            "Use the scraped contact details if available. "
-                            "Block competitor mentions dynamically based on the niche and enforce a strict no-guessing rule for prices and fees. "
-                            "Both system_prompt and guardrails must be returned as clear bullet points using the bullet symbol • at the start of each line. "
-                            "Return strict JSON with keys: system_prompt, tone, guardrails, summary, business_category, cta. "
-                            "tone must be one of: professional, friendly, humorous. "
-                            "system_prompt should be concise but powerful for a website sales/support assistant. "
-                            "guardrails must be compact operational safety rules. "
-                            "summary should be one short business summary. "
-                            f"{business_specific_instruction}"
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": combined_context,
-                    },
-                ],
+            instructions = _persona_format_instructions(structured_persona)
+            guardrails = _persona_format_guardrails(structured_persona.get("guardrails", {}))
+            summary = cleanse_untrusted_text(
+                str(structured_persona.get("summary") or _persona_positioning(combined_context, brand_name, niche)),
+                max_length=500,
             )
-            raw_payload = completion.choices[0].message.content or "{}"
-            try:
-                parsed = json.loads(raw_payload)
-            except json.JSONDecodeError as exc:
-                raise HTTPException(status_code=502, detail="Persona generator returned invalid data.") from exc
-
-            generated_prompt = cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
-            generated_guardrails = cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
-            parsed_category = cleanse_untrusted_text(str(parsed.get("business_category") or niche["category"]), max_length=80) or niche["category"]
-            parsed_cta = cleanse_untrusted_text(str(parsed.get("cta") or niche["cta"]), max_length=120) or niche["cta"]
-            prompt_prefix = (
-                f"You are the official assistant of {brand_name}. "
-                f"Act as a {niche['role']}. "
-                + (f"Our contact info is {contact_line}. " if contact_line else "If contact details are missing in the scrape, ask the user to leave their phone number for a callback. ")
-            )
-            prompt_suffix = f" Always end with a niche-relevant CTA such as: {parsed_cta}"
-            generated_prompt = cleanse_untrusted_text(
-                f"{prompt_prefix}{generated_prompt or niche['sales_focus']}{prompt_suffix}",
-                max_length=4000,
-            )
-            generated_guardrails = cleanse_untrusted_text(
-                (
-                    f"{niche['competitor_rule']} "
-                    "Never guess or invent prices, fees, stock, policies, or timelines. "
-                    + (generated_guardrails or "If exact details are missing, say so clearly and ask the visitor for a callback number or direct them to the official team.")
-                ),
-                max_length=1000,
-            )
-            generated_prompt = _normalize_bullet_text(generated_prompt, max_length=4000)
-            generated_guardrails = _normalize_bullet_text(generated_guardrails, max_length=1000)
-            if final_domain == "trainingai.in":
-                trainingai_prefix = (
-                    "You are the official assistant for TrainingAI.in. "
-                    "You must know our specific AI chatbot solutions for sales/leads. "
-                    f"Our contact info is {contact_line or 'contact details available on the official website'}. "
-                )
-                generated_prompt = _normalize_bullet_text(
-                    f"{trainingai_prefix}{generated_prompt or 'Guide visitors to the right TrainingAI solution with accurate feature, pricing, and contact guidance.'}",
-                    max_length=4000,
-                )
-                generated_guardrails = _normalize_bullet_text(
-                    (
-                        generated_guardrails
-                        or "Only share TrainingAI.in features, plans, pricing, and contact details that were actually found during the scrape. "
-                        "If any pricing, address, or support detail is unclear, say so clearly and route the visitor to the official team."
-                    ),
-                    max_length=1000,
-                )
-
+            closing_cta = _persona_normalize_lines(list(structured_persona.get("closing_cta", [])), limit=4)
             return {
-                "system_prompt": generated_prompt
-                or cleanse_untrusted_text(f"You are the AI assistant for {title}. Help visitors with accurate business guidance.", max_length=4000),
-                "tone": str(parsed.get("tone") or "professional").strip().lower() if str(parsed.get("tone") or "").strip().lower() in {"professional", "friendly", "humorous"} else "professional",
-                "guardrails": generated_guardrails
-                or "Use only website-backed facts. Never invent pricing, policies, delivery dates, or guarantees.",
-                "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
+                "system_prompt": instructions,
+                "tone": str(structured_persona.get("tone") or niche["tone"] or "professional").strip().lower(),
+                "guardrails": guardrails,
+                "summary": summary,
                 "source_url": final_url,
                 "pages_scanned": str(len(page_contexts)),
-                "business_category": parsed_category,
-                "cta": parsed_cta,
+                "business_category": str(structured_persona.get("detected_niche") or niche["category"]),
+                "detected_niche": str(structured_persona.get("detected_niche") or niche["category"]),
+                "website_type": str(structured_persona.get("website_type") or niche["website_type"]),
+                "visitor_goal_mode": str(structured_persona.get("visitor_goal_mode") or niche["visitor_goal_mode"]),
+                "cta": closing_cta[0] if closing_cta else str(niche["cta"]),
+                "structured_persona": structured_persona,
             }
 
     try:
