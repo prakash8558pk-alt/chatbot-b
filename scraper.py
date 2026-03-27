@@ -2153,6 +2153,7 @@ def _persona_format_guardrails(guardrails: dict[str, list[str]]) -> str:
     rendered = _persona_ascii_output("\n".join(blocks).strip(), keep_newlines=True, max_length=4000)
     rendered = re.sub(r"(?:\n|\s)+(?:check)\s*$", "", rendered, flags=re.IGNORECASE)
     rendered = re.sub(r"^\s*8\. Guardrails", "\n\n8. Guardrails", rendered)
+    rendered = rendered.replace("8. Guardrails", "\n\n8. Guardrails", 1)
     return rendered.rstrip()
 
 
@@ -2168,6 +2169,7 @@ def _persona_format_instructions(structured: dict[str, object]) -> str:
     ]
     rendered = _persona_ascii_output("\n\n".join(sections), keep_newlines=True, max_length=12000)
     rendered = re.sub(r"(?:\n|\s)+(?:check(?:\s+kijiya)?|kijiya)\s*$", "", rendered, flags=re.IGNORECASE)
+    rendered = rendered.replace("8. Guardrails", "\n\n8. Guardrails")
     return rendered.rstrip()
 
 
@@ -2195,8 +2197,8 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                         "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
                         "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same role line, service, CTA, contact point, or guardrail twice. "
                         "STRICT NULL RULE FOR SECTION 2 contact_hub: If you cannot find exact, logical working hours such as '9 AM - 5 PM' or exact phone numbers, you MUST output exactly 'Not explicitly listed'. NEVER grab random text, headlines, pricing fragments, dummy copy, or unrelated snippets such as 'Price per Night', 'Money Goes', or article titles to fill empty fields. If you guess, you fail. "
-                        "NO MENU RULE FOR SECTION 3 service_offering_catalog: NEVER output single-word navigation items such as Home, FAQ, Pricing, Blog, Contact, About, or broken fragments such as 'Li'. NEVER repeat phone numbers or emails in this section. NEVER include raw HTML page markers such as [HOME PAGE]. Extract ONLY complete, descriptive, tangible offerings, features, products, departments, treatments, programs, or courses. If specific services are unclear, summarize conservatively in one clean sentence and never dump random footer text. "
-                        "NO ROBOT RULE FOR SECTION 4 visitor_intent_handling: NEVER repeat the exact same sentence multiple times in a list. Instead of repeating one action sentence for every bullet, write one single overarching strategy bullet point and then list the visitor intents naturally and professionally. "
+                        "NO MENU RULE FOR SECTION 3 service_offering_catalog: NEVER output single-word navigation items such as Home, FAQ, Pricing, Blog, Contact, About, or broken fragments such as 'Li'. NEVER repeat phone numbers or emails in this section. NEVER include raw HTML page markers such as [HOME PAGE]. Do not use bold markdown tags such as **Pricing:** inside bullet points. Keep the bullets as clean plain text only. Extract ONLY complete, descriptive, tangible offerings, features, products, departments, treatments, programs, or courses. If specific services are unclear, summarize conservatively in one clean sentence and never dump random footer text. Ensure every sentence is complete and do not cut off words at the end of extraction. "
+                        "NO ROBOT RULE FOR SECTION 4 visitor_intent_handling: NEVER repeat the exact same sentence multiple times in a list. Do not list five different intents with the same repetitive explanation. Group related intents into a single natural sentence or bullet point, then list the intents clearly and professionally. "
                         "If any extracted sentence is broken, incomplete, corrupted, or makes no sense, IGNORE it completely. Only output complete professional sentences. "
                         "STRICT NULL HANDLING: If exact Working Hours, Addresses, Phone Numbers, or Emails are NOT explicitly found on the website, output exactly 'Not explicitly listed'. NEVER reuse headlines, result titles, form titles, article titles, or unrelated snippets as contact details or working hours. "
                         "NEVER output internal reasoning, meta-labels, heuristic tags, or system text such as 'Detected category', 'website_type', 'visitor_goal_mode', or similar labels inside the final readable sections. Output only clean final values. "
