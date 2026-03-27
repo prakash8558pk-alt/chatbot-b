@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import os
 import re
@@ -21,6 +22,41 @@ DEEP_SCAN_PAGE_LIMIT = 7
 DEEP_SCAN_TIMEOUT_SECONDS = 45.0
 DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = 8.5
 DEEP_SCAN_AI_MIN_BUDGET_SECONDS = 6.0
+
+
+def _clean_scraped_text(text: str, *, max_length: int, keep_newlines: bool = False) -> str:
+    value = str(text or "")
+    for _ in range(2):
+        value = html.unescape(value)
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    replacements = {
+        "â€¢": "-",
+        "Ã¢â‚¬Â¢": "-",
+        "ÃƒÆ’Ã†â€™Ãƒâ€ Ã¢â‚¬â„¢ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã†â€™ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢": "-",
+        "\u00a0": " ",
+    }
+    for source, target in replacements.items():
+        value = value.replace(source, target)
+    cleaned = cleanse_untrusted_text(value, max_length=max_length)
+    if not cleaned.strip():
+        cleaned = value[:max_length]
+    lines: list[str] = []
+    for raw_line in cleaned.split("\n"):
+        line = re.sub(r"\?{2,}", " ", raw_line)
+        line = re.sub(r"\s+", " ", line).strip()
+        lower = line.lower()
+        if not line:
+            continue
+        if any(token in lower for token in ("lorem ipsum", "dummy text", "sample text", "template content", "your content here")):
+            continue
+        if re.fullmatch(r"(?i)(gender|room|type|class|dept|department|category)\s+[A-Z]", line):
+            continue
+        lines.append(line)
+    separator = "\n" if keep_newlines else " "
+    normalized = separator.join(lines).strip()
+    normalized = re.sub(r"\n{3,}", "\n\n", normalized)
+    normalized = re.sub(r" {2,}", " ", normalized)
+    return normalized[:max_length].strip()
 _PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("home", ("home",)),
     ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
@@ -1058,7 +1094,10 @@ def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str
     ):
         labeled_items.extend(_persona_extract_labeled_values(context, label))
     if labeled_items:
-        return _persona_dedupe(labeled_items, limit=16)
+        return _persona_dedupe(
+            [item for item in labeled_items if not _persona_is_dummy_template_item(item, str(niche["category"]))],
+            limit=16,
+        )
     colon_matches = re.findall(
         r"(?:services?|courses?|programs?|departments?|treatments?|products?|categories?|offerings?|solutions?|features?)\s*:\s*([^\n]{10,260})",
         context,
@@ -1069,7 +1108,7 @@ def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str
         colon_items.extend(re.split(r"\s*\|\s*|,\s*", match))
     colon_clean = _persona_dedupe([str(item) for item in colon_items], limit=16)
     if colon_clean:
-        return colon_clean
+        return [item for item in colon_clean if not _persona_is_dummy_template_item(item, str(niche["category"]))][:16]
     keyword_line_matches = re.findall(
         r"([^\n]{0,200}(?:service|services|course|courses|program|programs|department|departments|solution|solutions|product|products|package|packages|speciality|specialty|menu|offerings?|treatment|treatments|category|categories)[^\n]{0,200})",
         context,
@@ -1084,7 +1123,7 @@ def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str
             line_candidates.append(cleaned_line)
     fallback = _persona_dedupe([str(item) for item in line_candidates], limit=16)
     if fallback:
-        return fallback
+        return [item for item in fallback if not _persona_is_dummy_template_item(item, str(niche["category"]))][:16]
     generic_map = {
         "medical": ["Departments, diagnostics, specialists, treatments, admissions, and patient support channels."],
         "education": ["Courses, classes, programs, admissions, eligibility guidance, schedules, and support resources."],
@@ -1350,6 +1389,192 @@ def _persona_build_debug(title: str, niche: dict[str, object], structured_person
     }
 
 
+def _extract_brand_name(title: str, final_domain: str) -> str:
+    cleaned_title = _clean_scraped_text(title or "", max_length=200).strip()
+    if cleaned_title:
+        for delimiter in ("|", "-", "•", ":"):
+            if delimiter in cleaned_title:
+                left = cleaned_title.split(delimiter, 1)[0].strip()
+                if left:
+                    cleaned_title = left
+                    break
+        if cleaned_title:
+            return cleaned_title
+    fallback = final_domain.replace("www.", "").split(".")[0].strip()
+    return fallback.title() if fallback else "the business"
+
+
+def _normalize_bullet_text(text: str, *, max_length: int) -> str:
+    raw = _clean_scraped_text(text or "", max_length=max_length, keep_newlines=True).replace("\r", "\n").strip()
+    if not raw:
+        return ""
+    lines: list[str] = []
+    for chunk in raw.split("\n"):
+        cleaned = re.sub(r"^[^\w]+", "", chunk.strip().lstrip("•*- ").strip())
+        if cleaned:
+            lines.append(cleaned)
+    if not lines:
+        lines = [segment.strip() for segment in re.split(r";\s+|\.\s+(?=[A-Z])", raw) if segment.strip()]
+    compact_lines: list[str] = []
+    for line in lines:
+        if line not in compact_lines:
+            compact_lines.append(line)
+    return "\n".join(f"- {line}" for line in compact_lines[:12])
+
+
+def _persona_is_dummy_template_item(text: str, niche_category: str | None = None) -> bool:
+    lowered = _clean_scraped_text(text, max_length=260).lower()
+    if not lowered:
+        return True
+    generic_noise = (
+        "lorem ipsum",
+        "dummy text",
+        "sample text",
+        "template content",
+        "your content here",
+        "coming soon",
+    )
+    if any(token in lowered for token in generic_noise):
+        return True
+    if niche_category not in {"restaurant_hospitality", "travel"} and any(
+        token in lowered for token in ("hotel room", "room type", "prices per night", "amenities", "check-in", "check out")
+    ):
+        return True
+    if niche_category not in {"medical"} and any(token in lowered for token in ("patient care", "icu", "diagnostic ward")):
+        return True
+    return False
+
+
+def _persona_collect_texts(soup: BeautifulSoup, selectors: str, *, limit: int, max_length: int) -> list[str]:
+    texts: list[str] = []
+    for node in soup.select(selectors):
+        text = _clean_scraped_text(node.get_text(" ", strip=True), max_length=max_length)
+        if text and len(text) > 2 and not _persona_is_dummy_template_item(text):
+            texts.append(text)
+        if len(texts) >= limit:
+            break
+    return _persona_dedupe(texts, limit=limit)
+
+
+def _persona_extract_meta_description(soup: BeautifulSoup) -> str | None:
+    for attrs in ({"name": "description"}, {"property": "og:description"}):
+        tag = soup.find("meta", attrs=attrs)
+        content = _clean_scraped_text(str(tag.get("content") or ""), max_length=320) if tag else ""
+        if content:
+            return content
+    return None
+
+
+def _persona_normalize_lines(value: object, limit: int = 12) -> list[str]:
+    if isinstance(value, list):
+        source = [str(item) for item in value]
+    else:
+        source = [str(value or "")]
+    lines: list[str] = []
+    for item in source:
+        raw = _clean_scraped_text(item, max_length=800, keep_newlines=True).replace("\r", "\n").strip()
+        if not raw:
+            continue
+        for line in raw.split("\n"):
+            cleaned = line.strip().lstrip("•*- ").strip()
+            if cleaned and not _persona_is_dummy_template_item(cleaned):
+                lines.append(cleaned)
+    return _persona_dedupe(lines, limit=limit)
+
+
+def _persona_format_section(index: int, title: str, items: list[str]) -> str:
+    lines = _persona_normalize_lines(items, limit=20)
+    body = "\n".join(f"- {line}" for line in lines) if lines else "- Not available from the current website scan."
+    return f"{index}. {title}\n{body}"
+
+
+def _persona_format_guardrails(guardrails: dict[str, list[str]]) -> str:
+    blocks = ["", "", "8. Guardrails"]
+    for heading, key in (("Legal", "legal"), ("Safety", "safety"), ("Competition", "competition"), ("Anti-Repetition Rule", "anti_repetition")):
+        lines = _persona_normalize_lines(guardrails.get(key, []), limit=12)
+        blocks.append(f"{heading}:")
+        if lines:
+            blocks.extend(f"- {line}" for line in lines)
+        else:
+            blocks.append("- Not available from the current website scan.")
+        blocks.append("")
+    return "\n".join(blocks).strip()
+
+
+def _persona_build_page_snapshot(page_label: str, page_url: str, soup: BeautifulSoup) -> dict[str, object]:
+    header_footer = _collect_header_footer_context(soup, page_url)
+    tel_mailto = _persona_extract_tel_mailto(soup)
+    title = _clean_scraped_text(soup.title.string.strip() if soup.title and soup.title.string else page_url, max_length=240)
+    meta_description = _persona_extract_meta_description(soup)
+    headings = _persona_collect_texts(soup, "h1, h2, h3", limit=18, max_length=220)
+    nav_items = _persona_collect_texts(soup, "header a, nav a, [role='navigation'] a", limit=24, max_length=120)
+    hero_lines = _persona_collect_texts(soup, "main h1, main h2, section h1, section h2, h1 + p, .hero, [class*='hero']", limit=10, max_length=260)
+    paragraph_snippets = _persona_collect_texts(soup, "main p, article p, section p, .about p, .services p, .contact p, .faq p", limit=18, max_length=260)
+    contact_blocks = _persona_collect_texts(soup, "address, footer, .contact, [class*='contact'], [id*='contact']", limit=10, max_length=260)
+    repeated_blocks = [item for item in _persona_extract_repeated_blocks(soup) if not _persona_is_dummy_template_item(item)]
+    office_address = _clean_scraped_text(_extract_office_address(soup) or "", max_length=800)
+    pricing_highlights = [item for item in _extract_pricing_highlights(soup) if not _persona_is_dummy_template_item(item)]
+    feature_highlights = [item for item in _extract_feature_highlights(soup) if not _persona_is_dummy_template_item(item)]
+    tagline = _clean_scraped_text(_extract_tagline(soup) or "", max_length=240)
+    cta_targets = [item for item in _extract_cta_targets(soup, page_url) if not _persona_is_dummy_template_item(item)]
+    service_list = [item for item in _extract_service_list(soup) if not _persona_is_dummy_template_item(item)]
+    contact_links = _persona_extract_contact_links(soup, page_url)
+    phones = _persona_dedupe(list(header_footer.get("phone_numbers") or []) + tel_mailto["phones"] + _collect_phones(" ".join(contact_blocks)), limit=8)
+    emails = _persona_dedupe(list(header_footer.get("support_emails") or []) + tel_mailto["emails"] + _collect_emails(" ".join(contact_blocks)), limit=8)
+    working_hours = _persona_extract_working_hours("\n".join(contact_blocks + paragraph_snippets + repeated_blocks))
+    lines = [f"[{page_label.upper()} PAGE]", f"URL: {page_url}", f"Title: {title}"]
+    if meta_description:
+        lines.append(f"Meta Description: {meta_description}")
+    if tagline:
+        lines.append(f"Tagline: {tagline}")
+    if headings:
+        lines.append(f"Headings: {' | '.join(headings)}")
+    if nav_items:
+        lines.append(f"Navigation Items: {' | '.join(nav_items)}")
+    if hero_lines:
+        lines.append(f"Hero Section: {' | '.join(hero_lines)}")
+    if service_list:
+        lines.append(f"Service List: {' | '.join(service_list)}")
+    if feature_highlights:
+        lines.append(f"Feature Highlights: {' | '.join(feature_highlights)}")
+    if repeated_blocks:
+        lines.append(f"Repeated Content Blocks: {' | '.join(repeated_blocks)}")
+    if paragraph_snippets:
+        lines.append(f"Paragraph Snippets: {' | '.join(paragraph_snippets)}")
+    if contact_blocks:
+        lines.append(f"Contact Blocks: {' | '.join(contact_blocks)}")
+    if office_address:
+        lines.append(f"Office Address: {office_address}")
+    if phones:
+        lines.append(f"Phone Numbers: {', '.join(phones)}")
+    if emails:
+        lines.append(f"Emails: {', '.join(emails)}")
+    if contact_links:
+        lines.append(f"Contact Links: {' | '.join(contact_links)}")
+    if working_hours:
+        lines.append(f"Working Hours: {' | '.join(working_hours)}")
+    if pricing_highlights:
+        lines.append(f"Pricing Highlights: {' | '.join(pricing_highlights)}")
+    if cta_targets:
+        lines.append(f"CTA Targets: {' | '.join(cta_targets)}")
+    if header_footer.get("social_links"):
+        lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
+    if header_footer.get("maps_link"):
+        lines.append(f"Maps Link: {header_footer['maps_link']}")
+    if header_footer.get("header_footer_text"):
+        lines.append(f"Header/Footer Context: {_clean_scraped_text(str(header_footer['header_footer_text']), max_length=2000)}")
+    return {
+        "label": page_label,
+        "url": page_url,
+        "title": title,
+        "phones": phones,
+        "emails": emails,
+        "contact_links": contact_links,
+        "offerings": _persona_dedupe(service_list + feature_highlights + repeated_blocks, limit=18),
+        "context": _clean_scraped_text("\n".join(lines), max_length=9000, keep_newlines=True),
+    }
+
+
 def _persona_build_structure(brand_name: str, niche: dict[str, object], context: str) -> dict[str, object]:
     cta_targets = _persona_extract_labeled_values(context, "CTA Targets")
     pricing_highlights = _persona_extract_labeled_values(context, "Pricing Highlights")
@@ -1535,10 +1760,12 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                         "The output must work for any niche such as school, hospital, media, ecommerce, NGO, restaurant, travel, law firm, corporate website, government-like portal, or SaaS platform. "
                         "Return strict JSON with keys: detected_niche, website_type, visitor_goal_mode, tone, summary, official_identity_role, contact_hub, service_offering_catalog, visitor_intent_handling, conversion_strategy, special_handling_rules, closing_cta, guardrails. "
                         "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
-                        "Use concise bullet-friendly lines, avoid repetition, keep details factual, and do not duplicate the same service, CTA, contact point, or guardrail twice. "
+                        "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same service, CTA, contact point, or guardrail twice. "
                         "Always identify as the official assistant of the scraped brand. If contact details are missing, instruct the bot to request the visitor's phone number for a callback. "
                         "Make the conversion logic adaptive: lead-focused sites should qualify and convert; information-focused sites should guide and inform without forced sales behavior. "
                         "Never guess prices, medical outcomes, legal outcomes, admissions, stock, or policy details. "
+                        "Websites often contain leftover dummy template data such as hotel rooms, lorem ipsum, prices per night, or unrelated sample cards. Detect the primary niche and ignore completely unrelated dummy or template content. "
+                        "Do not repeat the exact same bullet point twice, especially in Official Identity & Role. "
                         f"Brand: {brand_name}. Heuristic base structure: {json.dumps(base_structure, ensure_ascii=False)}. {training_hint}"
                     ),
                 },
@@ -1585,7 +1812,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             soup = BeautifulSoup(response.text, "html.parser")
             _clean_page_for_text(soup)
             title = soup.title.string.strip() if soup.title and soup.title.string else target_url
-            body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
+            body_text = _clean_scraped_text(soup.get_text(" ", strip=True), max_length=24000)
             if not body_text:
                 raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
 
@@ -1628,7 +1855,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                     if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
                         break
 
-            combined_context = cleanse_untrusted_text(
+            combined_context = _clean_scraped_text(
                 "\n\n".join(
                     [
                         f"Website title: {title}",
@@ -1639,6 +1866,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                     ]
                 ),
                 max_length=36000,
+                keep_newlines=True,
             )
             brand_name = _extract_brand_name(title, final_domain)
             niche = _persona_infer_niche(combined_context)
