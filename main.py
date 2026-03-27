@@ -127,6 +127,7 @@ from database import (
     create_scheduled_task,
     create_widget_upload,
     delete_business_profile_asset,
+    delete_knowledge_chunk_for_client,
     get_plan_leads_limit,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
@@ -138,6 +139,7 @@ from database import (
     get_widget_preferences,
     get_internal_sop_chunk,
     get_knowledge_chunk,
+    get_manual_knowledge_chunk,
     get_order_by_id,
     get_super_admin_by_id,
     get_whatsapp_account,
@@ -147,6 +149,7 @@ from database import (
     list_business_profile_assets,
     list_due_scheduled_tasks,
     list_internal_sop_chunks,
+    list_manual_knowledge_chunks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
     list_knowledge_crawl_jobs,
@@ -161,6 +164,7 @@ from database import (
     update_super_admin_credentials,
     upsert_whatsapp_account,
     update_knowledge_chunk,
+    update_knowledge_chunk_for_client,
     update_knowledge_crawl_job,
     update_client_profile,
     update_integrations,
@@ -1679,6 +1683,10 @@ def _cache_key_knowledge_chunks(client_id: str, page: int, per_page: int) -> str
     return f"client:{client_id}:knowledge-chunks:{page}:{per_page}"
 
 
+def _cache_key_manual_knowledge(client_id: str, page: int, per_page: int) -> str:
+    return f"client:{client_id}:manual-knowledge:{page}:{per_page}"
+
+
 def _cache_key_internal_sops(client_id: str, page: int, per_page: int) -> str:
     return f"client:{client_id}:internal-sops:{page}:{per_page}"
 
@@ -1714,6 +1722,7 @@ async def _invalidate_client_read_caches(
     for page in range(1, 11):
         for per_page in (10, 25, 50, 100):
             keys.append(_cache_key_knowledge_chunks(client_id, page, per_page))
+            keys.append(_cache_key_manual_knowledge(client_id, page, per_page))
             keys.append(_cache_key_internal_sops(client_id, page, per_page))
     if include_widget:
         keys.append(_cache_key_widget_config(client_id))
@@ -1722,6 +1731,16 @@ async def _invalidate_client_read_caches(
 
 
 def _sanitize_internal_sop_text(value: str | None, *, field_name: str, max_length: int) -> str:
+    raw = str(value or "")
+    cleaned = bleach.clean(raw, tags=[], attributes={}, protocols=[], strip=True) if bleach else re.sub(r"<[^>]+>", " ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    normalized = _validate_admin_text(cleaned, field_name=field_name, max_length=max_length) or ""
+    if not normalized:
+        raise HTTPException(status_code=400, detail=f"{field_name} is required.")
+    return normalized
+
+
+def _sanitize_manual_knowledge_text(value: str | None, *, field_name: str, max_length: int) -> str:
     raw = str(value or "")
     cleaned = bleach.clean(raw, tags=[], attributes={}, protocols=[], strip=True) if bleach else re.sub(r"<[^>]+>", " ", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
@@ -3557,8 +3576,8 @@ async def upload_knowledge(
 ) -> dict:
     await _ensure_client_access(current_client)
     asset_url = _validate_admin_text(source_url, field_name="Source URL", max_length=1000) or ""
-    extracted_text = _validate_admin_text(text, field_name="Knowledge text", max_length=20000) or ""
-    source_type = "url" if asset_url else "text"
+    extracted_text = (_sanitize_manual_knowledge_text(text, field_name="Knowledge text", max_length=20000) if text is not None else "")
+    source_type = "manual"
     source_label = asset_url or "manual-entry"
     uploaded_filename: str | None = None
 
@@ -3709,6 +3728,62 @@ async def save_internal_sop(
         raise HTTPException(status_code=500, detail="Internal SOP save failed before background sync could start.") from exc
 
 
+@app.get("/api/client/knowledge/manual", dependencies=[Depends(rate_limit_request)])
+async def get_manual_knowledge(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=10, ge=1, le=50),
+    search: str | None = Query(default=None),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    normalized_search = sanitize_text(search, max_length=120) or ""
+    return await _get_or_set_json_cache(
+        f"{_cache_key_manual_knowledge(current_client['client_id'], page, per_page)}:{normalized_search}",
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: list_manual_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search),
+    )
+
+
+@app.put("/api/client/knowledge/manual/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def save_manual_knowledge_chunk(
+    chunk_id: str,
+    payload: KnowledgeChunkPayload,
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    chunk = await get_manual_knowledge_chunk(current_client["client_id"], chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
+    try:
+        updated_chunk = await update_knowledge_chunk_for_client(
+            current_client["client_id"],
+            chunk_id,
+            source_url=_validate_admin_text(payload.source_url, field_name="Source URL", max_length=1000),
+            chunk_text=_sanitize_manual_knowledge_text(payload.chunk_text, field_name="Chunk text", max_length=6000),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not updated_chunk:
+        raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
+    vector_synced = await update_knowledge_record(updated_chunk)
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"item": updated_chunk, "vector_synced": vector_synced}
+
+
+@app.delete("/api/client/knowledge/manual/{chunk_id}", dependencies=[Depends(rate_limit_request)])
+async def remove_manual_knowledge_chunk(chunk_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    chunk = await get_manual_knowledge_chunk(current_client["client_id"], chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
+    vector_deleted = await delete_knowledge_record(chunk_id)
+    deleted = await delete_knowledge_chunk_for_client(current_client["client_id"], chunk_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
+    await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
+    return {"status": "deleted", "vector_deleted": vector_deleted}
+
+
 @app.get("/api/client/knowledge/chunks", dependencies=[Depends(rate_limit_request)])
 async def get_knowledge_chunks(
     page: int = Query(default=1, ge=1),
@@ -3734,7 +3809,8 @@ async def save_knowledge_chunk(
     if not chunk or chunk.get("client_id") != current_client["client_id"]:
         raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
     try:
-        updated_chunk = await update_knowledge_chunk(
+        updated_chunk = await update_knowledge_chunk_for_client(
+            current_client["client_id"],
             chunk_id,
             source_url=_validate_admin_text(payload.source_url, field_name="Source URL", max_length=1000),
             chunk_text=_validate_admin_text(payload.chunk_text, field_name="Chunk text", max_length=6000) or "",
@@ -3767,7 +3843,7 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
     if not chunk or chunk.get("client_id") != current_client["client_id"]:
         raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
     vector_deleted = await delete_knowledge_record(chunk_id)
-    await delete_knowledge_chunk(chunk_id)
+    await delete_knowledge_chunk_for_client(current_client["client_id"], chunk_id)
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"status": "deleted", "vector_deleted": vector_deleted}
 

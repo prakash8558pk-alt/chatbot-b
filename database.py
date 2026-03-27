@@ -629,6 +629,12 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_client_source_type_created_at
+        ON knowledge_chunks (client_id, source_type, created_at DESC)
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS knowledge_crawl_jobs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -2261,6 +2267,53 @@ async def list_knowledge_chunks(client_id: str, page: int = 1, per_page: int = 2
     }
 
 
+async def list_manual_knowledge_chunks(client_id: str, page: int = 1, per_page: int = 10, search: str | None = None) -> dict[str, Any]:
+    safe_page = max(page, 1)
+    safe_per_page = min(max(per_page, 1), 50)
+    offset = (safe_page - 1) * safe_per_page
+    normalized_search = _normalize_text(search, max_length=120)
+    search_clause = ""
+    params: list[Any] = [client_id]
+    count_params: list[Any] = [client_id]
+    if normalized_search:
+        wildcard = f"%{normalized_search.lower()}%"
+        search_clause = " AND (lower(coalesce(chunk_text, '')) LIKE ? OR lower(coalesce(source_url, '')) LIKE ?)"
+        params.extend([wildcard, wildcard])
+        count_params.extend([wildcard, wildcard])
+
+    rows = await fetch_all(
+        f"""
+        SELECT *
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type IN ('manual', 'text')
+          {search_clause}
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, safe_per_page, offset),
+    )
+    total_row = await fetch_one(
+        f"""
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type IN ('manual', 'text')
+          {search_clause}
+        """,
+        tuple(count_params),
+    )
+    total = int(total_row["total"]) if total_row and total_row.get("total") is not None else 0
+    return {
+        "items": rows,
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total": total,
+    }
+
+
 async def list_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> list[dict[str, Any]]:
     normalized_source_type = sanitize_text(source_type, max_length=50)
     if not normalized_source_type:
@@ -2278,6 +2331,17 @@ async def list_knowledge_chunks_by_source_type(client_id: str, source_type: str)
 
 async def get_knowledge_chunk(chunk_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def get_manual_knowledge_chunk(client_id: str, chunk_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        """
+        SELECT *
+        FROM knowledge_chunks
+        WHERE id = ? AND client_id = ? AND source_url NOT LIKE 'internal-sop://%' AND source_type IN ('manual', 'text')
+        """,
+        (chunk_id, client_id),
+    )
 
 
 async def update_knowledge_chunk(
@@ -2300,8 +2364,37 @@ async def update_knowledge_chunk(
     return await get_knowledge_chunk(chunk_id)
 
 
+async def update_knowledge_chunk_for_client(
+    client_id: str,
+    chunk_id: str,
+    *,
+    source_url: str | None,
+    chunk_text: str,
+) -> dict[str, Any] | None:
+    normalized_chunk_text = sanitize_text(chunk_text, max_length=6000)
+    if not normalized_chunk_text:
+        raise ValueError("Chunk text is required.")
+    await execute(
+        """
+        UPDATE knowledge_chunks
+        SET source_url = ?, chunk_text = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND client_id = ?
+        """,
+        (_normalize_text(source_url, max_length=1000), normalized_chunk_text, chunk_id, client_id),
+    )
+    return await fetch_one("SELECT * FROM knowledge_chunks WHERE id = ? AND client_id = ?", (chunk_id, client_id))
+
+
 async def delete_knowledge_chunk(chunk_id: str) -> None:
     await execute("DELETE FROM knowledge_chunks WHERE id = ?", (chunk_id,))
+
+
+async def delete_knowledge_chunk_for_client(client_id: str, chunk_id: str) -> dict[str, Any] | None:
+    existing = await fetch_one("SELECT * FROM knowledge_chunks WHERE id = ? AND client_id = ?", (chunk_id, client_id))
+    if existing is None:
+        return None
+    await execute("DELETE FROM knowledge_chunks WHERE id = ? AND client_id = ?", (chunk_id, client_id))
+    return existing
 
 
 async def list_internal_sop_chunks(client_id: str, page: int = 1, per_page: int = 10, search: str | None = None) -> dict[str, Any]:
