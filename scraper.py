@@ -342,7 +342,7 @@ def _collect_social_links(soup: BeautifulSoup, base_url: str) -> list[str]:
 def _extract_brand_name(title: str, final_domain: str) -> str:
     cleaned_title = cleanse_untrusted_text(title or "", max_length=200).strip()
     if cleaned_title:
-        for delimiter in ("|", "-", "â€¢", ":"):
+        for delimiter in ("|", "-", "ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢", ":"):
             if delimiter in cleaned_title:
                 left = cleaned_title.split(delimiter, 1)[0].strip()
                 if left:
@@ -391,7 +391,7 @@ def _normalize_bullet_text(text: str, *, max_length: int) -> str:
         return ""
     lines: list[str] = []
     for chunk in raw.split("\n"):
-        cleaned = chunk.strip().lstrip("â€¢*- ").strip()
+        cleaned = chunk.strip().lstrip("ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢*- ").strip()
         if cleaned:
             lines.append(cleaned)
     if not lines:
@@ -400,7 +400,7 @@ def _normalize_bullet_text(text: str, *, max_length: int) -> str:
     for line in lines:
         if line not in compact_lines:
             compact_lines.append(line)
-    return "\n".join(f"â€¢ {line}" for line in compact_lines[:12])
+    return "\n".join(f"ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â€šÂ¬Ã…Â¡Ãƒâ€šÃ‚Â¬ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¢ {line}" for line in compact_lines[:12])
 
 
 def _same_domain(url: str, target_domain: str) -> bool:
@@ -486,7 +486,7 @@ def _extract_pricing_highlights(soup: BeautifulSoup) -> list[str]:
     results: list[str] = []
     for node_text in text_nodes:
         lowered = node_text.lower()
-        if any(token in lowered for token in ("price", "pricing", "plan", "month", "year", "free trial", "â‚¹", "rs", "inr")):
+        if any(token in lowered for token in ("price", "pricing", "plan", "month", "year", "free trial", "ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¹", "rs", "inr")):
             sanitized = cleanse_untrusted_text(node_text, max_length=240)
             if sanitized and sanitized not in results:
                 results.append(sanitized)
@@ -737,7 +737,7 @@ def _extract_hotel_details(soup: BeautifulSoup, schema_items: list[dict], base_u
     item = _find_schema_item(schema_items, "HotelRoom") or _find_schema_item(schema_items, "LodgingBusiness") or {}
     page_text = soup.get_text(" ", strip=True)
     room_type = _stringify(item.get("name")) or _stringify(soup.select_one("h1").get_text(" ", strip=True) if soup.select_one("h1") else None) or "Room"
-    price_match = re.search(r"(?:â‚¹|Rs\.?|INR)\s?[\d,]+", page_text)
+    price_match = re.search(r"(?:ÃƒÆ’Ã†â€™Ãƒâ€šÃ‚Â¢ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€¦Ã‚Â¡ÃƒÆ’Ã¢â‚¬Å¡Ãƒâ€šÃ‚Â¹|Rs\.?|INR)\s?[\d,]+", page_text)
     amenities = [li.get_text(" ", strip=True) for li in soup.select("ul li, .amenities li") if len(li.get_text(" ", strip=True)) > 2][:8]
     return {
         "room_type": room_type,
@@ -969,7 +969,7 @@ def _persona_extract_labeled_values(context: str, label: str) -> list[str]:
     segments: list[str] = []
     for value in values:
         for part in re.split(r"\s*\|\s*|\s*;\s*|\s{2,}|,\s+(?=[A-Z0-9])", value):
-            cleaned = cleanse_untrusted_text(part or "", max_length=220).strip(" -•")
+            cleaned = cleanse_untrusted_text(part or "", max_length=220).strip(" -ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢")
             if cleaned:
                 segments.append(cleaned)
     return _persona_dedupe(segments)
@@ -979,12 +979,22 @@ def _persona_infer_niche(context: str) -> dict[str, object]:
     lowered = (context or "").lower()
     best_rule = _NICHE_RULES[-1]
     best_score = -1
+    best_keywords: list[str] = []
     for rule in _NICHE_RULES:
         keywords = [str(keyword) for keyword in rule.get("keywords", ())]
-        score = sum(1 for keyword in keywords if keyword and keyword in lowered)
+        matched_keywords: list[str] = []
+        score = 0
+        for keyword in keywords:
+            if not keyword:
+                continue
+            occurrences = lowered.count(keyword)
+            if occurrences:
+                matched_keywords.append(keyword)
+                score += min(occurrences, 3)
         if score > best_score:
             best_rule = rule
             best_score = score
+            best_keywords = matched_keywords[:8]
     return {
         "category": str(best_rule["category"]),
         "website_type": str(best_rule["website_type"]),
@@ -996,6 +1006,8 @@ def _persona_infer_niche(context: str) -> dict[str, object]:
         "competitor_rule": str(best_rule["competitor_rule"]),
         "special_rules": [str(item) for item in best_rule.get("special_rules", ())],
         "intent_examples": [str(item) for item in best_rule.get("intent_examples", ())],
+        "matched_keywords": best_keywords,
+        "confidence": "high" if best_score >= 5 else "medium" if best_score >= 2 else "low",
     }
 
 
@@ -1025,20 +1037,50 @@ def _persona_extract_support_links(context: str) -> list[str]:
 
 
 def _persona_extract_catalog(context: str, niche: dict[str, object]) -> list[str]:
-    items = (
-        _persona_extract_labeled_values(context, "Service List")
-        + _persona_extract_labeled_values(context, "Feature Highlights")
-        + _persona_extract_labeled_values(context, "Pricing Highlights")
-        + _persona_extract_labeled_values(context, "CTA Targets")
-    )
-    if items:
-        return _persona_dedupe(items, limit=14)
-    keyword_line_matches = re.findall(
-        r"([^\n]{0,160}(?:service|services|course|courses|program|programs|department|departments|solution|solutions|product|products|package|packages|speciality|specialty|menu|offerings?)[^\n]{0,160})",
+    labeled_items: list[str] = []
+    for label in (
+        "Service List",
+        "Feature Highlights",
+        "Pricing Highlights",
+        "CTA Targets",
+        "Services",
+        "Courses",
+        "Programs",
+        "Departments",
+        "Treatments",
+        "Products",
+        "Categories",
+        "Offerings",
+        "Solutions",
+        "Features",
+    ):
+        labeled_items.extend(_persona_extract_labeled_values(context, label))
+    if labeled_items:
+        return _persona_dedupe(labeled_items, limit=16)
+    colon_matches = re.findall(
+        r"(?:services?|courses?|programs?|departments?|treatments?|products?|categories?|offerings?|solutions?|features?)\s*:\s*([^\n]{10,260})",
         context,
         flags=re.IGNORECASE,
     )
-    fallback = _persona_dedupe([str(item) for item in keyword_line_matches], limit=14)
+    colon_items: list[str] = []
+    for match in colon_matches:
+        colon_items.extend(re.split(r"\s*\|\s*|,\s*", match))
+    colon_clean = _persona_dedupe([str(item) for item in colon_items], limit=16)
+    if colon_clean:
+        return colon_clean
+    keyword_line_matches = re.findall(
+        r"([^\n]{0,200}(?:service|services|course|courses|program|programs|department|departments|solution|solutions|product|products|package|packages|speciality|specialty|menu|offerings?|treatment|treatments|category|categories)[^\n]{0,200})",
+        context,
+        flags=re.IGNORECASE,
+    )
+    line_candidates: list[str] = []
+    for line in keyword_line_matches:
+        cleaned_line = cleanse_untrusted_text(line, max_length=240)
+        if ":" in cleaned_line:
+            line_candidates.extend(re.split(r"\s*\|\s*|,\s*", cleaned_line.split(":", 1)[1]))
+        else:
+            line_candidates.append(cleaned_line)
+    fallback = _persona_dedupe([str(item) for item in line_candidates], limit=16)
     if fallback:
         return fallback
     generic_map = {
@@ -1142,6 +1184,170 @@ def _persona_build_guardrails(niche: dict[str, object], context: str) -> dict[st
     }
 
 
+
+def _persona_extract_meta_description(soup: BeautifulSoup) -> str | None:
+    for attrs in ({"name": "description"}, {"property": "og:description"}):
+        tag = soup.find("meta", attrs=attrs)
+        content = cleanse_untrusted_text(str(tag.get("content") or ""), max_length=320) if tag else ""
+        if content:
+            return content
+    return None
+
+
+def _persona_collect_texts(soup: BeautifulSoup, selectors: str, *, limit: int, max_length: int) -> list[str]:
+    texts: list[str] = []
+    for node in soup.select(selectors):
+        text = cleanse_untrusted_text(node.get_text(" ", strip=True), max_length=max_length)
+        if text and len(text) > 2:
+            texts.append(text)
+        if len(texts) >= limit:
+            break
+    return _persona_dedupe(texts, limit=limit)
+
+
+def _persona_extract_tel_mailto(soup: BeautifulSoup) -> dict[str, list[str]]:
+    phones: list[str] = []
+    emails: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        href = str(anchor.get("href") or "").strip()
+        if href.startswith("tel:"):
+            phones.append(href.replace("tel:", "", 1).strip())
+        elif href.startswith("mailto:"):
+            emails.append(href.replace("mailto:", "", 1).strip())
+    return {
+        "phones": _persona_dedupe(phones, limit=8),
+        "emails": _persona_dedupe(emails, limit=8),
+    }
+
+
+def _persona_extract_contact_links(soup: BeautifulSoup, base_url: str) -> list[str]:
+    links: list[str] = []
+    for anchor in soup.find_all("a", href=True):
+        text = cleanse_untrusted_text(anchor.get_text(" ", strip=True), max_length=120).lower()
+        href = str(anchor.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        if any(token in text for token in ("contact", "support", "help", "appointment", "admission", "apply", "book", "visit", "call", "whatsapp")):
+            links.append(urljoin(base_url, href))
+    return _persona_dedupe(links, limit=8)
+
+
+def _persona_extract_repeated_blocks(soup: BeautifulSoup) -> list[str]:
+    selectors = ".card, .service, .services, .feature, .features, .course, .courses, .program, .department, .dept, .item, .listing, .product, .solution, .faq, li"
+    blocks: list[str] = []
+    for node in soup.select(selectors):
+        text = cleanse_untrusted_text(node.get_text(" ", strip=True), max_length=220)
+        if 12 <= len(text) <= 220:
+            blocks.append(text)
+        if len(blocks) >= 18:
+            break
+    return _persona_dedupe(blocks, limit=12)
+
+
+def _persona_build_page_snapshot(page_label: str, page_url: str, soup: BeautifulSoup) -> dict[str, object]:
+    header_footer = _collect_header_footer_context(soup, page_url)
+    tel_mailto = _persona_extract_tel_mailto(soup)
+    title = soup.title.string.strip() if soup.title and soup.title.string else page_url
+    meta_description = _persona_extract_meta_description(soup)
+    headings = _persona_collect_texts(soup, "h1, h2, h3", limit=18, max_length=220)
+    nav_items = _persona_collect_texts(soup, "header a, nav a, [role='navigation'] a", limit=24, max_length=120)
+    hero_lines = _persona_collect_texts(soup, "main h1, main h2, section h1, section h2, h1 + p, .hero, [class*='hero']", limit=10, max_length=260)
+    paragraph_snippets = _persona_collect_texts(soup, "main p, article p, section p, .about p, .services p, .contact p, .faq p", limit=18, max_length=260)
+    contact_blocks = _persona_collect_texts(soup, "address, footer, .contact, [class*='contact'], [id*='contact']", limit=10, max_length=260)
+    repeated_blocks = _persona_extract_repeated_blocks(soup)
+    office_address = _extract_office_address(soup)
+    pricing_highlights = _extract_pricing_highlights(soup)
+    feature_highlights = _extract_feature_highlights(soup)
+    tagline = _extract_tagline(soup)
+    cta_targets = _extract_cta_targets(soup, page_url)
+    service_list = _extract_service_list(soup)
+    contact_links = _persona_extract_contact_links(soup, page_url)
+    phones = _persona_dedupe(list(header_footer.get("phone_numbers") or []) + tel_mailto["phones"] + _collect_phones(" ".join(contact_blocks)), limit=8)
+    emails = _persona_dedupe(list(header_footer.get("support_emails") or []) + tel_mailto["emails"] + _collect_emails(" ".join(contact_blocks)), limit=8)
+    working_hours = _persona_extract_working_hours("\n".join(contact_blocks + paragraph_snippets + repeated_blocks))
+    lines = [f"[{page_label.upper()} PAGE]", f"URL: {page_url}", f"Title: {title}"]
+    if meta_description:
+        lines.append(f"Meta Description: {meta_description}")
+    if tagline:
+        lines.append(f"Tagline: {tagline}")
+    if headings:
+        lines.append(f"Headings: {' | '.join(headings)}")
+    if nav_items:
+        lines.append(f"Navigation Items: {' | '.join(nav_items)}")
+    if hero_lines:
+        lines.append(f"Hero Section: {' | '.join(hero_lines)}")
+    if service_list:
+        lines.append(f"Service List: {' | '.join(service_list)}")
+    if feature_highlights:
+        lines.append(f"Feature Highlights: {' | '.join(feature_highlights)}")
+    if repeated_blocks:
+        lines.append(f"Repeated Content Blocks: {' | '.join(repeated_blocks)}")
+    if paragraph_snippets:
+        lines.append(f"Paragraph Snippets: {' | '.join(paragraph_snippets)}")
+    if contact_blocks:
+        lines.append(f"Contact Blocks: {' | '.join(contact_blocks)}")
+    if office_address:
+        lines.append(f"Office Address: {office_address}")
+    if phones:
+        lines.append(f"Phone Numbers: {', '.join(phones)}")
+    if emails:
+        lines.append(f"Emails: {', '.join(emails)}")
+    if contact_links:
+        lines.append(f"Contact Links: {' | '.join(contact_links)}")
+    if working_hours:
+        lines.append(f"Working Hours: {' | '.join(working_hours)}")
+    if pricing_highlights:
+        lines.append(f"Pricing Highlights: {' | '.join(pricing_highlights)}")
+    if cta_targets:
+        lines.append(f"CTA Targets: {' | '.join(cta_targets)}")
+    if header_footer.get("social_links"):
+        lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
+    if header_footer.get("maps_link"):
+        lines.append(f"Maps Link: {header_footer['maps_link']}")
+    if header_footer.get("header_footer_text"):
+        lines.append(f"Header/Footer Context: {header_footer['header_footer_text']}")
+    return {
+        "label": page_label,
+        "url": page_url,
+        "title": title,
+        "phones": phones,
+        "emails": emails,
+        "contact_links": contact_links,
+        "offerings": _persona_dedupe(service_list + feature_highlights + repeated_blocks, limit=18),
+        "context": cleanse_untrusted_text("\n".join(lines), max_length=9000),
+    }
+
+
+async def _persona_fetch_page_snapshot(http_client: httpx.AsyncClient, page_label: str, page_url: str, target_domain: str) -> dict[str, object] | None:
+    response = await http_client.get(page_url)
+    response.raise_for_status()
+    final_url = str(response.url)
+    if not _same_domain(final_url, target_domain):
+        return None
+    soup = BeautifulSoup(response.text, "html.parser")
+    _clean_page_for_text(soup)
+    snapshot = _persona_build_page_snapshot(page_label, final_url, soup)
+    snapshot["url"] = final_url
+    return snapshot
+
+
+def _persona_build_debug(title: str, niche: dict[str, object], structured_persona: dict[str, object], page_snapshots: list[dict[str, object]]) -> dict[str, object]:
+    contacts = list(structured_persona.get("contact_hub", []))
+    offerings = list(structured_persona.get("service_offering_catalog", []))
+    return {
+        "detected_title": title,
+        "detected_niche": structured_persona.get("detected_niche") or niche.get("category"),
+        "website_type": structured_persona.get("website_type") or niche.get("website_type"),
+        "visitor_goal_mode": structured_persona.get("visitor_goal_mode") or niche.get("visitor_goal_mode"),
+        "matched_keywords": niche.get("matched_keywords", []),
+        "confidence": niche.get("confidence", "medium"),
+        "extracted_contacts": contacts[:8],
+        "offerings_count": len(offerings),
+        "pages_considered": [f"{item.get('label')}: {item.get('url')}" for item in page_snapshots],
+        "fallback_mode": len(offerings) < 3 or len(contacts) < 2,
+    }
+
+
 def _persona_build_structure(brand_name: str, niche: dict[str, object], context: str) -> dict[str, object]:
     cta_targets = _persona_extract_labeled_values(context, "CTA Targets")
     pricing_highlights = _persona_extract_labeled_values(context, "Pricing Highlights")
@@ -1216,7 +1422,7 @@ def _persona_normalize_lines(value: object, limit: int = 12) -> list[str]:
         if not raw:
             continue
         for line in raw.split("\n"):
-            cleaned = line.strip().lstrip("•*- ").strip()
+            cleaned = line.strip().lstrip("ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢*- ").strip()
             if cleaned:
                 lines.append(cleaned)
     return _persona_dedupe(lines, limit=limit)
@@ -1280,7 +1486,7 @@ def _persona_merge_structure(base: dict[str, object], overlay: dict[str, object]
 
 def _persona_format_section(index: int, title: str, items: list[str]) -> str:
     lines = _persona_normalize_lines(items, limit=20)
-    body = "\n".join(f"• {line}" for line in lines) if lines else "• Not available from the current website scan."
+    body = "\n".join(f"ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ {line}" for line in lines) if lines else "ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ Not available from the current website scan."
     return f"{index}. {title}\n{body}"
 
 
@@ -1289,7 +1495,7 @@ def _persona_format_guardrails(guardrails: dict[str, list[str]]) -> str:
     for heading, key in (("Legal", "legal"), ("Safety", "safety"), ("Competition", "competition"), ("Anti-Repetition Rule", "anti_repetition")):
         lines = _persona_normalize_lines(guardrails.get(key, []), limit=12)
         blocks.append(f"{heading}:")
-        blocks.extend(f"• {line}" for line in lines) if lines else blocks.append("• Not available from the current website scan.")
+        blocks.extend(f"ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ {line}" for line in lines) if lines else blocks.append("ÃƒÆ’Ã‚Â¢ÃƒÂ¢Ã¢â‚¬Å¡Ã‚Â¬Ãƒâ€šÃ‚Â¢ Not available from the current website scan.")
     return "\n".join(blocks)
 
 
@@ -1384,15 +1590,21 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, primary_header_footer)
 
             candidate_pages = _discover_priority_pages(soup, final_url, final_domain)
-            page_contexts: list[dict[str, str]] = []
+            page_snapshots: list[dict[str, object]] = []
+            primary_snapshot = _persona_build_page_snapshot("home", final_url, soup)
+            page_snapshots.append(primary_snapshot)
+            seen_snapshot_urls = {final_url.rstrip("/")}
             for page_label, page_url in candidate_pages:
+                if page_url.rstrip("/") in seen_snapshot_urls:
+                    continue
                 try:
-                    context = await _fetch_page_context(http_client, page_label, page_url, final_domain)
+                    snapshot = await _persona_fetch_page_snapshot(http_client, page_label, page_url, final_domain)
                 except httpx.HTTPError:
                     continue
-                if context:
-                    page_contexts.append(context)
-                if len(page_contexts) >= DEEP_SCAN_PAGE_LIMIT:
+                if snapshot:
+                    page_snapshots.append(snapshot)
+                    seen_snapshot_urls.add(str(snapshot.get("url") or page_url).rstrip("/"))
+                if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
                     break
 
             combined_context = cleanse_untrusted_text(
@@ -1402,10 +1614,10 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                         f"Website url: {final_url}",
                         f"Detected category: {category}",
                         structured_text,
-                        *[context["context"] for context in page_contexts],
+                        *[str(snapshot.get("context") or "") for snapshot in page_snapshots],
                     ]
                 ),
-                max_length=32000,
+                max_length=36000,
             )
             brand_name = _extract_brand_name(title, final_domain)
             niche = _persona_infer_niche(combined_context)
@@ -1427,19 +1639,21 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                 max_length=500,
             )
             closing_cta = _persona_normalize_lines(list(structured_persona.get("closing_cta", [])), limit=4)
+            debug_payload = _persona_build_debug(title, niche, structured_persona, page_snapshots)
             return {
                 "system_prompt": instructions,
                 "tone": str(structured_persona.get("tone") or niche["tone"] or "professional").strip().lower(),
                 "guardrails": guardrails,
                 "summary": summary,
                 "source_url": final_url,
-                "pages_scanned": str(len(page_contexts)),
+                "pages_scanned": str(len(page_snapshots)),
                 "business_category": str(structured_persona.get("detected_niche") or niche["category"]),
                 "detected_niche": str(structured_persona.get("detected_niche") or niche["category"]),
                 "website_type": str(structured_persona.get("website_type") or niche["website_type"]),
                 "visitor_goal_mode": str(structured_persona.get("visitor_goal_mode") or niche["visitor_goal_mode"]),
                 "cta": closing_cta[0] if closing_cta else str(niche["cta"]),
                 "structured_persona": structured_persona,
+                "debug": debug_payload,
             }
 
     try:
