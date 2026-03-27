@@ -110,6 +110,7 @@ def _safe_table_name(table_name: str) -> str:
         "auth_failed_attempts",
         "auth_exchange_codes",
         "request_rate_limits",
+        "persona_generation_cache",
         "activity_logs",
         "settings_audit_logs",
         "scheduled_tasks",
@@ -833,6 +834,17 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS persona_generation_cache (
+            normalized_domain TEXT PRIMARY KEY,
+            source_url TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            generated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS activity_logs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -1437,6 +1449,10 @@ async def ensure_auth_security_indexes() -> None:
         CREATE INDEX IF NOT EXISTS idx_request_rate_limits_updated_at
         ON request_rate_limits(updated_at)
         """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_persona_generation_cache_updated_at
+        ON persona_generation_cache(updated_at)
+        """,
     ]
     for statement in statements:
         try:
@@ -1704,6 +1720,51 @@ async def increment_rate_limit_counter(scope_key: str, *, window_seconds: int) -
         ),
     )
     return hit_count
+
+
+async def get_persona_generation_cache(normalized_domain: str, *, max_age_hours: int = 48) -> dict[str, Any] | None:
+    safe_domain = sanitize_text(normalized_domain, max_length=255).strip().lower()
+    if not safe_domain:
+        return None
+    row = await fetch_one(
+        "SELECT * FROM persona_generation_cache WHERE normalized_domain = ?",
+        (safe_domain,),
+    )
+    if not row:
+        return None
+    updated_at = _parse_datetime(str(row.get("updated_at") or row.get("generated_at") or ""))
+    now = _utc_now()
+    if updated_at is None or updated_at < now - timedelta(hours=max_age_hours):
+        return None
+    payload_text = str(row.get("payload_json") or "").strip()
+    if not payload_text:
+        return None
+    try:
+        payload = json.loads(payload_text)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload
+
+
+async def upsert_persona_generation_cache(normalized_domain: str, source_url: str, payload: dict[str, Any]) -> None:
+    safe_domain = sanitize_text(normalized_domain, max_length=255).strip().lower()
+    safe_source_url = sanitize_text(source_url, max_length=1000).strip()
+    if not safe_domain or not safe_source_url or not isinstance(payload, dict):
+        return
+    payload_json = json.dumps(payload, ensure_ascii=True, default=str)
+    await execute(
+        """
+        INSERT INTO persona_generation_cache (normalized_domain, source_url, payload_json, generated_at, updated_at)
+        VALUES (?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        ON CONFLICT(normalized_domain) DO UPDATE SET
+            source_url = excluded.source_url,
+            payload_json = excluded.payload_json,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (safe_domain, safe_source_url, payload_json),
+    )
 
 
 async def update_persona_settings(

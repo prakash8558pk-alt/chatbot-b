@@ -1,8 +1,10 @@
 import asyncio
 import html
+import ipaddress
 import json
 import os
 import re
+import socket
 import time
 from collections.abc import Iterable
 from urllib.parse import urljoin, urlparse
@@ -13,8 +15,9 @@ from fastapi import HTTPException
 from openai import AsyncOpenAI
 
 from chat_memory import get_json_cache, set_json_cache
+from database import get_persona_generation_cache, upsert_persona_generation_cache
 from env_loader import load_backend_env
-from security import cleanse_untrusted_text
+from security import BLOCKED_OUTBOUND_HOSTS, BLOCKED_OUTBOUND_SUFFIXES, cleanse_untrusted_text
 from vector_store import embed_knowledge
 
 load_backend_env()
@@ -93,6 +96,58 @@ def _persona_sanitize_response_payload(value: object) -> object:
 
 def _persona_cache_key(url: str) -> str:
     return f"persona:url:{(url or '').strip().lower()}"
+
+
+async def _ensure_public_scrape_url(url: str) -> tuple[str, str]:
+    safe_url = (url or "").strip()
+    if not safe_url:
+        raise HTTPException(status_code=400, detail="Website URL is required.")
+    try:
+        parsed = urlparse(safe_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Website URL is invalid.") from exc
+    scheme = (parsed.scheme or "").lower().strip()
+    hostname = (parsed.hostname or "").strip().lower()
+    if scheme not in {"http", "https"} or not hostname or not parsed.netloc:
+        raise HTTPException(status_code=400, detail="Website URL must be a full public http:// or https:// URL.")
+    if parsed.username or parsed.password:
+        raise HTTPException(status_code=400, detail="Website URL must not include embedded credentials.")
+    if parsed.fragment:
+        raise HTTPException(status_code=400, detail="Website URL must not contain fragments.")
+    parsed = urlparse(safe_url)
+    if not hostname:
+        raise HTTPException(status_code=400, detail="Website URL must be a full public URL.")
+    if hostname in BLOCKED_OUTBOUND_HOSTS or hostname.endswith(BLOCKED_OUTBOUND_SUFFIXES):
+        raise HTTPException(status_code=400, detail="Website URL cannot point to internal or local network hosts.")
+    try:
+        literal_ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        literal_ip = None
+    if literal_ip is not None and (
+        literal_ip.is_private
+        or literal_ip.is_loopback
+        or literal_ip.is_link_local
+        or literal_ip.is_multicast
+        or literal_ip.is_reserved
+        or literal_ip.is_unspecified
+    ):
+        raise HTTPException(status_code=400, detail="Website URL cannot point to internal or reserved IP ranges.")
+    try:
+        resolved = await asyncio.to_thread(socket.getaddrinfo, hostname, None, proto=socket.IPPROTO_TCP)
+    except socket.gaierror as exc:
+        raise HTTPException(status_code=400, detail="Website URL hostname could not be resolved.") from exc
+    for entry in resolved:
+        sockaddr = entry[4]
+        if not sockaddr:
+            continue
+        ip_text = str(sockaddr[0]).strip()
+        try:
+            ip = ipaddress.ip_address(ip_text)
+        except ValueError:
+            continue
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
+            raise HTTPException(status_code=400, detail="Website URL cannot point to internal or reserved IP ranges.")
+    return safe_url, _normalize_domain(hostname)
 
 
 async def _persona_get_cached_result(url: str) -> dict[str, object] | None:
@@ -988,12 +1043,7 @@ async def _build_structured_knowledge(
 
 
 async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
-    target_url = (url or "").strip()
-    if not target_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
-    target_domain = _normalize_domain(urlparse(target_url).hostname or "")
-    if not target_domain:
-        raise HTTPException(status_code=400, detail="Provide a valid website domain.")
+    target_url, target_domain = await _ensure_public_scrape_url((url or "").strip())
 
     try:
         await asyncio.sleep(2)
@@ -2215,9 +2265,9 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                 {
                     "role": "user",
                     "content": (
-                        "### SCRAPED DATA START ###\n"
+                        "<<< SCRAPED_DATA >>>\n"
                         f"{combined_context}\n"
-                        "### SCRAPED DATA END ###"
+                        "<<< END SCRAPED_DATA >>>"
                     ),
                 },
             ],
@@ -2266,18 +2316,23 @@ def _persona_collect_contact_block(page_snapshots: list[dict[str, object]], body
 
 
 async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]:
-    target_url = (url or "").strip()
-    if not target_url.startswith(("http://", "https://")):
-        raise HTTPException(status_code=400, detail="Provide a valid website URL including http:// or https://.")
-    target_domain = _normalize_domain(urlparse(target_url).hostname or "")
-    if not target_domain:
-        raise HTTPException(status_code=400, detail="Provide a valid website domain.")
+    target_url, target_domain = await _ensure_public_scrape_url((url or "").strip())
     cache_key = _persona_cache_key(target_url)
+
+    shared_cached = await get_persona_generation_cache(target_domain, max_age_hours=48)
+    if isinstance(shared_cached, dict):
+        shared_debug = dict(shared_cached.get("debug") or {})
+        shared_debug["cache_hit"] = True
+        shared_debug["cache_scope"] = "shared-domain-48h"
+        shared_cached["debug"] = shared_debug
+        sanitized_shared = _persona_sanitize_response_payload(shared_cached)
+        return sanitized_shared if isinstance(sanitized_shared, dict) else shared_cached
 
     cached = await _persona_get_cached_result(target_url)
     if isinstance(cached, dict):
         cached_debug = dict(cached.get("debug") or {})
         cached_debug["cache_hit"] = True
+        cached_debug["cache_scope"] = "local-url-24h"
         cached["debug"] = cached_debug
         sanitized_cached = _persona_sanitize_response_payload(cached)
         return sanitized_cached if isinstance(sanitized_cached, dict) else cached
@@ -2422,6 +2477,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             await _persona_set_cached_result(target_url, final_result)
             if final_url != target_url:
                 await _persona_set_cached_result(final_url, final_result)
+            await upsert_persona_generation_cache(target_domain, str(final_result.get("source_url") or final_url or target_url), final_result)
             return final_result
 
     task = asyncio.create_task(_run_deep_scan())

@@ -2,6 +2,7 @@ import html
 import ipaddress
 import os
 import re
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from pathlib import Path
 
@@ -58,6 +59,9 @@ BLOCKED_OUTBOUND_HOSTS = {
     "host.docker.internal",
 }
 BLOCKED_OUTBOUND_SUFFIXES = (".localhost", ".local", ".internal")
+PERSONA_GENERATION_DAILY_LIMIT = 2
+PERSONA_GENERATION_HOURLY_LIMIT = 1
+PERSONA_GENERATION_LIMIT_MESSAGE = "Daily limit reached or Please wait an hour. Upgrade to Pro for unlimited scans."
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -80,6 +84,55 @@ async def _check_rate_limit(identifier: str, limit: int) -> None:
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Rate limit exceeded. Maximum {limit} requests per minute.",
         )
+
+
+async def _get_window_rate_limit_count(identifier: str, *, window_seconds: int) -> int:
+    if redis is None:
+        from database import fetch_one
+
+        row = await fetch_one("SELECT * FROM request_rate_limits WHERE scope_key = ?", (identifier,))
+        if not row:
+            return 0
+        expires_at_raw = str(row.get("window_expires_at") or "").strip()
+        try:
+            expires_at = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return 0
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
+            return 0
+        return int(row.get("hit_count") or 0)
+    key = f"ratelimit:{identifier}:{window_seconds}"
+    value = await redis.get(key)
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _consume_window_rate_limit(identifier: str, *, window_seconds: int) -> int:
+    if redis is None:
+        from database import increment_rate_limit_counter
+
+        return int(await increment_rate_limit_counter(identifier, window_seconds=window_seconds))
+    key = f"ratelimit:{identifier}:{window_seconds}"
+    count = await redis.incr(key)
+    if int(count) == 1:
+        await redis.expire(key, window_seconds)
+    return int(count)
+
+
+async def rate_limit_persona_generation_request(request: Request) -> None:
+    client_host = request.client.host if request.client else "unknown"
+    hour_identifier = f"persona-generate:hour:{client_host}"
+    day_identifier = f"persona-generate:day:{client_host}"
+    hourly_count = await _get_window_rate_limit_count(hour_identifier, window_seconds=60 * 60)
+    daily_count = await _get_window_rate_limit_count(day_identifier, window_seconds=60 * 60 * 24)
+    if hourly_count >= PERSONA_GENERATION_HOURLY_LIMIT or daily_count >= PERSONA_GENERATION_DAILY_LIMIT:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=PERSONA_GENERATION_LIMIT_MESSAGE)
+    await _consume_window_rate_limit(hour_identifier, window_seconds=60 * 60)
+    await _consume_window_rate_limit(day_identifier, window_seconds=60 * 60 * 24)
 
 
 async def rate_limit_request(request: Request) -> None:

@@ -169,6 +169,7 @@ from security import (
     ensure_safe_outbound_webhook_url,
     ensure_safe_text_input,
     ensure_websocket_message_size,
+    rate_limit_persona_generation_request,
     rate_limit_session,
     rate_limit_request,
     rate_limit_websocket_connect,
@@ -2591,7 +2592,8 @@ async def save_persona(payload: PersonaPayload, current_client: dict = Depends(g
 
 
 @app.post("/api/client/persona/generate", dependencies=[Depends(rate_limit_request)])
-async def generate_persona(payload: PersonaGeneratePayload, current_client: dict = Depends(get_current_client)) -> dict:
+async def generate_persona(payload: PersonaGeneratePayload, request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+    await rate_limit_persona_generation_request(request)
     blueprint = await generate_persona_blueprint_from_website(
         _validate_admin_text(payload.url, field_name="Website URL", max_length=1000) or ""
     )
