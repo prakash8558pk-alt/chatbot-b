@@ -18,10 +18,12 @@ from vector_store import embed_knowledge
 load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
-DEEP_SCAN_PAGE_LIMIT = 7
+DEEP_SCAN_PAGE_LIMIT = 4
 DEEP_SCAN_TIMEOUT_SECONDS = 45.0
 DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = 8.5
 DEEP_SCAN_AI_MIN_BUDGET_SECONDS = 6.0
+PERSONA_PAGE_CHAR_LIMIT = 1500
+PERSONA_TOTAL_CONTEXT_LIMIT = 6500
 
 
 def _clean_scraped_text(text: str, *, max_length: int, keep_newlines: bool = False) -> str:
@@ -62,19 +64,11 @@ _PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
     ("contact", ("contact", "reach-us", "get-in-touch", "support", "location")),
     ("services", ("service", "services", "product", "products", "solutions")),
-    ("faq", ("faq", "faqs", "questions", "help-center", "help centre")),
-    ("pricing", ("pricing", "plans", "price", "subscription")),
-    ("policy", ("privacy", "terms", "refund", "policy", "policies")),
 ]
 _FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
     ("about", "/about"),
     ("contact", "/contact"),
     ("services", "/services"),
-    ("faq", "/faq"),
-    ("faq", "/faqs"),
-    ("pricing", "/pricing"),
-    ("policy", "/privacy"),
-    ("policy", "/terms"),
 ]
 _NICHE_RULES: list[dict[str, object]] = [
     {
@@ -1445,6 +1439,73 @@ def _persona_is_dummy_template_item(text: str, niche_category: str | None = None
     return False
 
 
+def _persona_strip_raw_urls(text: str) -> str:
+    value = str(text or "")
+    value = re.sub(r"https?://\S+", " ", value, flags=re.IGNORECASE)
+    value = re.sub(r"\bwww\.[^\s/$.?#].[^\s]*", " ", value, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", value).strip()
+
+
+def _persona_clean_core_line(text: str, *, max_length: int = 320) -> str:
+    cleaned = _clean_scraped_text(_persona_strip_raw_urls(text), max_length=max_length)
+    if not cleaned:
+        return ""
+    cleaned = re.sub(r"\s*\|\s*", " | ", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" -|,")
+    if not cleaned:
+        return ""
+    orphan_line = re.fullmatch(r"[A-Za-z]{1,12}\s+[A-Z]$", cleaned)
+    if orphan_line:
+        return ""
+    return cleaned[:max_length].strip()
+
+
+def _persona_limit_text_block(text: str, *, max_length: int) -> str:
+    value = _clean_scraped_text(_persona_strip_raw_urls(text), max_length=max_length, keep_newlines=True)
+    if not value:
+        return ""
+    if len(value) <= max_length:
+        return value
+    clipped = value[:max_length]
+    last_break = max(clipped.rfind("\n"), clipped.rfind(". "), clipped.rfind("; "))
+    if last_break > max_length * 0.55:
+        clipped = clipped[:last_break]
+    return clipped.strip()
+
+
+def _persona_compact_page_context(lines: list[str]) -> str:
+    compact: list[str] = []
+    total = 0
+    for raw_line in lines:
+        cleaned = _persona_clean_core_line(raw_line, max_length=420)
+        if not cleaned:
+            continue
+        line_len = len(cleaned) + 1
+        if compact and total + line_len > PERSONA_PAGE_CHAR_LIMIT:
+            break
+        compact.append(cleaned)
+        total += line_len
+    return _persona_limit_text_block("\n".join(compact), max_length=PERSONA_PAGE_CHAR_LIMIT)
+
+
+def _persona_merge_context_blocks(blocks: list[str]) -> str:
+    merged: list[str] = []
+    total = 0
+    for block in blocks:
+        cleaned = _persona_limit_text_block(block, max_length=PERSONA_PAGE_CHAR_LIMIT)
+        if not cleaned:
+            continue
+        block_len = len(cleaned) + 2
+        if merged and total + block_len > PERSONA_TOTAL_CONTEXT_LIMIT:
+            remaining = PERSONA_TOTAL_CONTEXT_LIMIT - total
+            if remaining > 220:
+                merged.append(_persona_limit_text_block(cleaned, max_length=remaining))
+            break
+        merged.append(cleaned)
+        total += block_len
+    return _persona_limit_text_block("\n\n".join(merged), max_length=PERSONA_TOTAL_CONTEXT_LIMIT)
+
+
 def _persona_collect_texts(soup: BeautifulSoup, selectors: str, *, limit: int, max_length: int) -> list[str]:
     texts: list[str] = []
     for node in soup.select(selectors):
@@ -1507,7 +1568,6 @@ def _persona_build_page_snapshot(page_label: str, page_url: str, soup: Beautiful
     title = _clean_scraped_text(soup.title.string.strip() if soup.title and soup.title.string else page_url, max_length=240)
     meta_description = _persona_extract_meta_description(soup)
     headings = _persona_collect_texts(soup, "h1, h2, h3", limit=18, max_length=220)
-    nav_items = _persona_collect_texts(soup, "header a, nav a, [role='navigation'] a", limit=24, max_length=120)
     hero_lines = _persona_collect_texts(soup, "main h1, main h2, section h1, section h2, h1 + p, .hero, [class*='hero']", limit=10, max_length=260)
     paragraph_snippets = _persona_collect_texts(soup, "main p, article p, section p, .about p, .services p, .contact p, .faq p", limit=18, max_length=260)
     contact_blocks = _persona_collect_texts(soup, "address, footer, .contact, [class*='contact'], [id*='contact']", limit=10, max_length=260)
@@ -1522,15 +1582,13 @@ def _persona_build_page_snapshot(page_label: str, page_url: str, soup: Beautiful
     phones = _persona_dedupe(list(header_footer.get("phone_numbers") or []) + tel_mailto["phones"] + _collect_phones(" ".join(contact_blocks)), limit=8)
     emails = _persona_dedupe(list(header_footer.get("support_emails") or []) + tel_mailto["emails"] + _collect_emails(" ".join(contact_blocks)), limit=8)
     working_hours = _persona_extract_working_hours("\n".join(contact_blocks + paragraph_snippets + repeated_blocks))
-    lines = [f"[{page_label.upper()} PAGE]", f"URL: {page_url}", f"Title: {title}"]
+    lines = [f"[{page_label.upper()} PAGE]", f"Title: {title}"]
     if meta_description:
         lines.append(f"Meta Description: {meta_description}")
     if tagline:
         lines.append(f"Tagline: {tagline}")
     if headings:
         lines.append(f"Headings: {' | '.join(headings)}")
-    if nav_items:
-        lines.append(f"Navigation Items: {' | '.join(nav_items)}")
     if hero_lines:
         lines.append(f"Hero Section: {' | '.join(hero_lines)}")
     if service_list:
@@ -1549,20 +1607,13 @@ def _persona_build_page_snapshot(page_label: str, page_url: str, soup: Beautiful
         lines.append(f"Phone Numbers: {', '.join(phones)}")
     if emails:
         lines.append(f"Emails: {', '.join(emails)}")
-    if contact_links:
-        lines.append(f"Contact Links: {' | '.join(contact_links)}")
     if working_hours:
         lines.append(f"Working Hours: {' | '.join(working_hours)}")
     if pricing_highlights:
         lines.append(f"Pricing Highlights: {' | '.join(pricing_highlights)}")
     if cta_targets:
         lines.append(f"CTA Targets: {' | '.join(cta_targets)}")
-    if header_footer.get("social_links"):
-        lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
-    if header_footer.get("maps_link"):
-        lines.append(f"Maps Link: {header_footer['maps_link']}")
-    if header_footer.get("header_footer_text"):
-        lines.append(f"Header/Footer Context: {_clean_scraped_text(str(header_footer['header_footer_text']), max_length=2000)}")
+    context = _persona_compact_page_context(lines)
     return {
         "label": page_label,
         "url": page_url,
@@ -1571,7 +1622,7 @@ def _persona_build_page_snapshot(page_label: str, page_url: str, soup: Beautiful
         "emails": emails,
         "contact_links": contact_links,
         "offerings": _persona_dedupe(service_list + feature_highlights + repeated_blocks, limit=18),
-        "context": _clean_scraped_text("\n".join(lines), max_length=9000, keep_newlines=True),
+        "context": context,
     }
 
 
@@ -1756,20 +1807,20 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
                 {
                     "role": "system",
                     "content": (
-                        "You are an expert website persona architect. Analyze the deep website context, detect the niche, website type, visitor goal mode, and create a detailed chatbot operating manual. "
-                        "The output must work for any niche such as school, hospital, media, ecommerce, NGO, restaurant, travel, law firm, corporate website, government-like portal, or SaaS platform. "
+                        "Here is the core text of a website. STEP 1: Detect what category or niche this business belongs to. STEP 2: Based strictly on that category and the provided text, write a highly detailed 8-section Persona (Identity, Contact, Services, Guardrails, etc.). Do not include any dummy data or hallucinations. "
+                        "You are an expert website persona architect. The output must work for any niche such as school, hospital, media, ecommerce, NGO, restaurant, travel, law firm, corporate website, government-like portal, or SaaS platform. "
                         "Return strict JSON with keys: detected_niche, website_type, visitor_goal_mode, tone, summary, official_identity_role, contact_hub, service_offering_catalog, visitor_intent_handling, conversion_strategy, special_handling_rules, closing_cta, guardrails. "
                         "guardrails must itself contain keys: legal, safety, competition, anti_repetition. "
-                        "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same service, CTA, contact point, or guardrail twice. "
+                        "Use concise markdown bullet-friendly lines that start with '- ' and avoid special bullet symbols. Avoid repetition, keep details factual, and do not duplicate the same role line, service, CTA, contact point, or guardrail twice. "
                         "Always identify as the official assistant of the scraped brand. If contact details are missing, instruct the bot to request the visitor's phone number for a callback. "
                         "Make the conversion logic adaptive: lead-focused sites should qualify and convert; information-focused sites should guide and inform without forced sales behavior. "
-                        "Never guess prices, medical outcomes, legal outcomes, admissions, stock, or policy details. "
+                        "Never guess prices, medical outcomes, legal outcomes, admissions, stock, certifications, or policy details. "
                         "Websites often contain leftover dummy template data such as hotel rooms, lorem ipsum, prices per night, or unrelated sample cards. Detect the primary niche and ignore completely unrelated dummy or template content. "
                         "Do not repeat the exact same bullet point twice, especially in Official Identity & Role. "
                         f"Brand: {brand_name}. Heuristic base structure: {json.dumps(base_structure, ensure_ascii=False)}. {training_hint}"
                     ),
                 },
-                {"role": "user", "content": combined_context},
+                {"role": "user", "content": f"Here is the core text of a website:\n\n{combined_context}"},
             ],
         )
         raw_payload = completion.choices[0].message.content or "{}"
@@ -1855,18 +1906,17 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                     if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
                         break
 
-            combined_context = _clean_scraped_text(
-                "\n\n".join(
-                    [
-                        f"Website title: {title}",
-                        f"Website url: {final_url}",
-                        f"Detected category: {category}",
-                        structured_text,
-                        *[str(snapshot.get("context") or "") for snapshot in page_snapshots],
-                    ]
-                ),
-                max_length=36000,
-                keep_newlines=True,
+            combined_context = _persona_merge_context_blocks(
+                [
+                    _persona_compact_page_context(
+                        [
+                            f"Website title: {title}",
+                            f"Detected category: {category}",
+                            structured_text,
+                        ]
+                    ),
+                    *[str(snapshot.get("context") or "") for snapshot in page_snapshots],
+                ]
             )
             brand_name = _extract_brand_name(title, final_domain)
             niche = _persona_infer_niche(combined_context)
