@@ -18,7 +18,9 @@ load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 DEEP_SCAN_PAGE_LIMIT = 7
-DEEP_SCAN_TIMEOUT_SECONDS = 30.0
+DEEP_SCAN_TIMEOUT_SECONDS = 45.0
+DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = 8.5
+DEEP_SCAN_AI_MIN_BUDGET_SECONDS = 6.0
 _PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("home", ("home",)),
     ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
@@ -1559,10 +1561,14 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
     target_domain = _normalize_domain(urlparse(target_url).hostname or "")
     if not target_domain:
         raise HTTPException(status_code=400, detail="Provide a valid website domain.")
+    timeout_stage = "website crawl"
 
     async def _run_deep_scan() -> dict[str, object]:
+        nonlocal timeout_stage
+        timeout_stage = "website crawl"
+        started_at = asyncio.get_running_loop().time()
         async with httpx.AsyncClient(
-            timeout=12.0,
+            timeout=DEEP_SCAN_REQUEST_TIMEOUT_SECONDS,
             follow_redirects=True,
             headers={
                 "User-Agent": "TrainingAI-PersonaBuilder/3.0 (+https://trainingai.in)",
@@ -1594,18 +1600,33 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             primary_snapshot = _persona_build_page_snapshot("home", final_url, soup)
             page_snapshots.append(primary_snapshot)
             seen_snapshot_urls = {final_url.rstrip("/")}
+            page_tasks: list[tuple[str, str, asyncio.Task[dict[str, object] | None]]] = []
             for page_label, page_url in candidate_pages:
                 if page_url.rstrip("/") in seen_snapshot_urls:
                     continue
-                try:
-                    snapshot = await _persona_fetch_page_snapshot(http_client, page_label, page_url, final_domain)
-                except httpx.HTTPError:
-                    continue
-                if snapshot:
-                    page_snapshots.append(snapshot)
-                    seen_snapshot_urls.add(str(snapshot.get("url") or page_url).rstrip("/"))
-                if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
+                page_tasks.append(
+                    (
+                        page_label,
+                        page_url,
+                        asyncio.create_task(_persona_fetch_page_snapshot(http_client, page_label, page_url, final_domain)),
+                    )
+                )
+                if len(page_tasks) + len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
                     break
+
+            if page_tasks:
+                fetch_results = await asyncio.gather(*(task for _, _, task in page_tasks), return_exceptions=True)
+                for (page_label, page_url, _), result in zip(page_tasks, fetch_results, strict=False):
+                    if isinstance(result, Exception) or result is None:
+                        continue
+                    snapshot = result
+                    snapshot_url = str(snapshot.get("url") or page_url).rstrip("/")
+                    if snapshot_url in seen_snapshot_urls:
+                        continue
+                    page_snapshots.append(snapshot)
+                    seen_snapshot_urls.add(snapshot_url)
+                    if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
+                        break
 
             combined_context = cleanse_untrusted_text(
                 "\n\n".join(
@@ -1622,7 +1643,19 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             brand_name = _extract_brand_name(title, final_domain)
             niche = _persona_infer_niche(combined_context)
             base_structure = _persona_build_structure(brand_name, niche, combined_context)
-            ai_overlay = await _persona_generate_ai_overlay(brand_name, final_domain, combined_context, base_structure)
+            timeout_stage = "AI processing"
+            elapsed = asyncio.get_running_loop().time() - started_at
+            remaining_budget = max(0.0, DEEP_SCAN_TIMEOUT_SECONDS - elapsed)
+            ai_overlay: dict[str, object] = {}
+            if remaining_budget >= DEEP_SCAN_AI_MIN_BUDGET_SECONDS:
+                ai_timeout = max(DEEP_SCAN_AI_MIN_BUDGET_SECONDS, remaining_budget - 1.0)
+                try:
+                    ai_overlay = await asyncio.wait_for(
+                        _persona_generate_ai_overlay(brand_name, final_domain, combined_context, base_structure),
+                        timeout=ai_timeout,
+                    )
+                except asyncio.TimeoutError:
+                    ai_overlay = {}
             structured_persona = _persona_merge_structure(base_structure, ai_overlay) if ai_overlay else base_structure
             if final_domain == "trainingai.in":
                 structured_persona["official_identity_role"] = _persona_normalize_lines(
@@ -1661,7 +1694,10 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
     except HTTPException:
         raise
     except asyncio.TimeoutError as exc:
-        raise HTTPException(status_code=408, detail="Deep scan timed out after 30 seconds.") from exc
+        raise HTTPException(
+            status_code=408,
+            detail=f"Timeout during {timeout_stage}. Partial website scan exceeded the 45 second budget.",
+        ) from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=400, detail="Unable to fetch the website for persona generation.") from exc
     except Exception as exc:  # noqa: BLE001
