@@ -3658,22 +3658,47 @@ async def upload_widget_asset(
 
 @app.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
 async def upload_knowledge(
+    request: Request,
     current_client: dict = Depends(get_current_client),
-    file: UploadFile | None = File(default=None),
-    text: str | None = Form(default=None),
-    source_url: str | None = Form(default=None),
 ) -> dict:
     await _ensure_client_access(current_client)
-    asset_url = _validate_admin_text(source_url, field_name="Source URL", max_length=1000) or ""
-    extracted_text = (_sanitize_manual_knowledge_text(text, field_name="Knowledge text", max_length=20000) if text is not None else "")
+    uploaded_file: UploadFile | None = None
+    raw_text: str | None = None
+    raw_source_url: str | None = None
+    content_type = (request.headers.get("content-type") or "").lower()
+
+    if "application/json" in content_type:
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if isinstance(payload, dict):
+            raw_text = payload.get("text") if isinstance(payload.get("text"), str) else None
+            raw_source_url = payload.get("source_url") if isinstance(payload.get("source_url"), str) else None
+    else:
+        try:
+            form = await request.form()
+        except Exception:
+            form = None
+        if form is not None:
+            form_file = form.get("file")
+            if isinstance(form_file, UploadFile):
+                uploaded_file = form_file
+            form_text = form.get("text")
+            form_source_url = form.get("source_url")
+            raw_text = form_text if isinstance(form_text, str) else None
+            raw_source_url = form_source_url if isinstance(form_source_url, str) else None
+
+    asset_url = _validate_admin_text(raw_source_url, field_name="Source URL", max_length=1000) or ""
+    extracted_text = (_sanitize_manual_knowledge_text(raw_text, field_name="Knowledge text", max_length=20000) if raw_text is not None else "")
     source_type = "manual"
     source_label = asset_url or "manual-entry"
     uploaded_filename: str | None = None
 
-    if file is not None:
-        file_bytes = await file.read()
+    if uploaded_file is not None:
+        file_bytes = await uploaded_file.read()
         try:
-            extracted_file = extract_knowledge_file(file_bytes, file.filename, file.content_type)
+            extracted_file = extract_knowledge_file(file_bytes, uploaded_file.filename, uploaded_file.content_type)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         uploaded_filename = extracted_file["filename"]
@@ -3688,7 +3713,7 @@ async def upload_knowledge(
     if not extracted_text and asset_url:
         extracted_text = f"Knowledge reference from {asset_url}"
     if not extracted_text:
-        raise HTTPException(status_code=400, detail="Provide text, a source URL, or a file.")
+        raise HTTPException(status_code=400, detail="Knowledge payload empty. Provide text, a source URL, or a file.")
     await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
 
     try:
