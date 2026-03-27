@@ -2468,6 +2468,53 @@ async def list_manual_knowledge_chunks(client_id: str, page: int = 1, per_page: 
     }
 
 
+async def list_file_knowledge_chunks(client_id: str, page: int = 1, per_page: int = 10, search: str | None = None) -> dict[str, Any]:
+    safe_page = max(page, 1)
+    safe_per_page = min(max(per_page, 1), 50)
+    offset = (safe_page - 1) * safe_per_page
+    normalized_search = _normalize_text(search, max_length=120)
+    search_clause = ""
+    params: list[Any] = [client_id]
+    count_params: list[Any] = [client_id]
+    if normalized_search:
+        wildcard = f"%{normalized_search.lower()}%"
+        search_clause = " AND (lower(coalesce(chunk_text, '')) LIKE ? OR lower(coalesce(source_url, '')) LIKE ?)"
+        params.extend([wildcard, wildcard])
+        count_params.extend([wildcard, wildcard])
+
+    rows = await fetch_all(
+        f"""
+        SELECT *
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type NOT IN ('manual', 'text', 'scrape', 'business_profile', 'internal_sop')
+          {search_clause}
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, safe_per_page, offset),
+    )
+    total_row = await fetch_one(
+        f"""
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type NOT IN ('manual', 'text', 'scrape', 'business_profile', 'internal_sop')
+          {search_clause}
+        """,
+        tuple(count_params),
+    )
+    total = int(total_row["total"]) if total_row and total_row.get("total") is not None else 0
+    return {
+        "items": rows,
+        "page": safe_page,
+        "per_page": safe_per_page,
+        "total": total,
+    }
+
+
 async def list_knowledge_chunks_by_source_type(client_id: str, source_type: str) -> list[dict[str, Any]]:
     normalized_source_type = sanitize_text(source_type, max_length=50)
     if not normalized_source_type:

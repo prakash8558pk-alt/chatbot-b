@@ -149,6 +149,7 @@ from database import (
     list_activity_logs,
     list_all_client_accounts,
     list_business_profile_assets,
+    list_file_knowledge_chunks,
     list_due_scheduled_tasks,
     list_internal_sop_chunks,
     list_knowledge_activity_logs,
@@ -338,6 +339,19 @@ def _mask_secret(value: str | None, *, keep_last: int = 4, min_visible: int = 0)
     if len(compact) <= max(keep_last, min_visible):
         return "*" * max(len(compact), 4)
     return f"{'*' * max(len(compact) - keep_last, 4)}{compact[-keep_last:]}"
+
+
+_BROKEN_WORD_SPACING_RE = re.compile(r"\b(?:[A-Za-z]\s+){2,}[A-Za-z]\b")
+
+
+def _clean_knowledge_chunk_text(value: str | None) -> str:
+    raw = _validate_admin_text(value, field_name="Chunk text", max_length=6000) or ""
+    if not raw:
+        return ""
+    cleaned = _BROKEN_WORD_SPACING_RE.sub(lambda match: match.group(0).replace(" ", ""), raw)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
 
 
 def _mask_email(value: str | None) -> str:
@@ -3829,6 +3843,22 @@ async def get_manual_knowledge(
     )
 
 
+@app.get("/api/client/knowledge/files", dependencies=[Depends(rate_limit_request)])
+async def get_file_knowledge(
+    page: int = Query(default=1, ge=1),
+    per_page: int = Query(default=10, ge=1, le=50),
+    search: str | None = Query(default=None),
+    current_client: dict = Depends(get_current_client),
+) -> dict:
+    await _ensure_client_access(current_client)
+    normalized_search = sanitize_text(search, max_length=120) or ""
+    return await _get_or_set_json_cache(
+        f"client:{current_client['client_id']}:file-knowledge:{page}:{per_page}:{normalized_search}",
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: list_file_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search),
+    )
+
+
 @app.put("/api/client/knowledge/manual/{chunk_id}", dependencies=[Depends(rate_limit_request)])
 async def save_manual_knowledge_chunk(
     chunk_id: str,
@@ -3911,7 +3941,7 @@ async def save_knowledge_chunk(
             current_client["client_id"],
             chunk_id,
             source_url=_validate_admin_text(payload.source_url, field_name="Source URL", max_length=1000),
-            chunk_text=_validate_admin_text(payload.chunk_text, field_name="Chunk text", max_length=6000) or "",
+            chunk_text=_clean_knowledge_chunk_text(payload.chunk_text),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
