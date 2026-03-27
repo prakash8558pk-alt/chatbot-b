@@ -101,6 +101,8 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_sources",
         "knowledge_chunks",
         "knowledge_crawl_jobs",
+        "knowledge_summary",
+        "knowledge_activity_logs",
         "business_profile",
         "business_profile_assets",
         "profile_history",
@@ -643,6 +645,32 @@ async def init_db() -> None:
             summary TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_summary (
+            client_id TEXT PRIMARY KEY,
+            scanned_websites INTEGER NOT NULL DEFAULT 0,
+            uploaded_files INTEGER NOT NULL DEFAULT 0,
+            manual_entries INTEGER NOT NULL DEFAULT 0,
+            internal_sops INTEGER NOT NULL DEFAULT 0,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS knowledge_activity_logs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            activity_type TEXT NOT NULL,
+            source_label TEXT,
+            body TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
@@ -1518,6 +1546,14 @@ async def ensure_auth_security_indexes() -> None:
         CREATE INDEX IF NOT EXISTS idx_profile_history_client_owner_created_at
         ON profile_history(client_id, owner_user_id, created_at DESC)
         """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_activity_logs_client_created_at
+        ON knowledge_activity_logs(client_id, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_knowledge_summary_updated_at
+        ON knowledge_summary(updated_at)
+        """,
     ]
     for statement in statements:
         try:
@@ -2164,6 +2200,124 @@ async def record_knowledge_source(client_id: str, source_type: str, source_label
         (source_id, client_id, normalized_type, normalized_label),
     )
     return await fetch_one("SELECT * FROM knowledge_sources WHERE id = ?", (source_id,))
+
+
+async def get_knowledge_summary(client_id: str) -> dict[str, Any] | None:
+    return await fetch_one("SELECT * FROM knowledge_summary WHERE client_id = ?", (client_id,))
+
+
+async def recompute_knowledge_summary(client_id: str) -> dict[str, Any] | None:
+    scanned_row = await fetch_one("SELECT COUNT(*) AS total FROM knowledge_sources WHERE client_id = ? AND source_type = 'scrape'", (client_id,))
+    manual_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type IN ('manual', 'text')
+        """,
+        (client_id,),
+    )
+    uploaded_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url NOT LIKE 'internal-sop://%'
+          AND source_type NOT IN ('manual', 'text', 'scrape', 'business_profile', 'internal_sop')
+        """,
+        (client_id,),
+    )
+    sop_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ?
+          AND source_url LIKE 'internal-sop://%'
+          AND (archived_at IS NULL OR archived_at = '')
+          AND (sop_expires_at IS NULL OR datetime(sop_expires_at) > CURRENT_TIMESTAMP)
+        """,
+        (client_id,),
+    )
+    await execute(
+        """
+        INSERT INTO knowledge_summary (client_id, scanned_websites, uploaded_files, manual_entries, internal_sops, updated_at)
+        VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id) DO UPDATE SET
+            scanned_websites = excluded.scanned_websites,
+            uploaded_files = excluded.uploaded_files,
+            manual_entries = excluded.manual_entries,
+            internal_sops = excluded.internal_sops,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            client_id,
+            int((scanned_row or {}).get("total") or 0),
+            int((uploaded_row or {}).get("total") or 0),
+            int((manual_row or {}).get("total") or 0),
+            int((sop_row or {}).get("total") or 0),
+        ),
+    )
+    return await get_knowledge_summary(client_id)
+
+
+async def create_knowledge_activity_log(client_id: str, activity_type: str, source_label: str | None, body: str | None) -> dict[str, Any] | None:
+    log_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO knowledge_activity_logs (id, client_id, activity_type, source_label, body)
+        VALUES (?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            client_id,
+            sanitize_text(activity_type, max_length=50) or "knowledge",
+            _normalize_text(source_label, max_length=255),
+            _normalize_text(body, max_length=2000),
+        ),
+    )
+    await prune_knowledge_activity_logs(client_id)
+    return await fetch_one("SELECT * FROM knowledge_activity_logs WHERE id = ?", (log_id,))
+
+
+async def prune_knowledge_activity_logs(client_id: str) -> None:
+    await execute(
+        """
+        DELETE FROM knowledge_activity_logs
+        WHERE client_id = ? AND datetime(created_at) < datetime('now', '-30 day')
+        """,
+        (client_id,),
+    )
+    rows = await fetch_all(
+        """
+        SELECT id
+        FROM knowledge_activity_logs
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT -1 OFFSET 50
+        """,
+        (client_id,),
+    )
+    if rows:
+        await execute(
+            f"DELETE FROM knowledge_activity_logs WHERE id IN ({','.join('?' for _ in rows)})",
+            tuple(str(row.get('id') or '') for row in rows),
+        )
+
+
+async def list_knowledge_activity_logs(client_id: str, limit: int = 10) -> list[dict[str, Any]]:
+    await prune_knowledge_activity_logs(client_id)
+    safe_limit = min(max(limit, 1), 50)
+    return await fetch_all(
+        """
+        SELECT *
+        FROM knowledge_activity_logs
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ?
+        """,
+        (client_id, safe_limit),
+    )
 
 
 async def count_knowledge_sources(client_id: str) -> int:

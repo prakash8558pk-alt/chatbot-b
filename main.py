@@ -121,6 +121,7 @@ from database import (
     create_activity_log,
     create_business_profile_asset,
     create_business_profile_history,
+    create_knowledge_activity_log,
     create_settings_audit_log,
     create_knowledge_crawl_job,
     create_order,
@@ -138,6 +139,7 @@ from database import (
     get_business_profile_asset,
     get_widget_preferences,
     get_internal_sop_chunk,
+    get_knowledge_summary,
     get_knowledge_chunk,
     get_manual_knowledge_chunk,
     get_order_by_id,
@@ -149,6 +151,7 @@ from database import (
     list_business_profile_assets,
     list_due_scheduled_tasks,
     list_internal_sop_chunks,
+    list_knowledge_activity_logs,
     list_manual_knowledge_chunks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
@@ -157,6 +160,7 @@ from database import (
     list_client_leads,
     list_scheduled_tasks,
     record_knowledge_source,
+    recompute_knowledge_summary,
     sync_client_billing_state,
     unblock_client_access,
     upsert_knowledge_base_item,
@@ -1075,18 +1079,27 @@ async def _process_knowledge_sync_job(job: dict[str, Any]) -> None:
         return
 
     if job_type == "knowledge_embed":
+        source_label = sanitize_text(job.get("source"), max_length=1000) or "manual-entry"
+        source_type = sanitize_text(job.get("source_type"), max_length=40) or "text"
         sync_result = await embed_knowledge(
             client_id=client_id,
             text=sanitize_text(job.get("text"), max_length=140000) or "",
-            source=sanitize_text(job.get("source"), max_length=1000) or "manual-entry",
-            source_type=sanitize_text(job.get("source_type"), max_length=40) or "text",
+            source=source_label,
+            source_type=source_type,
             extra_metadata=job.get("extra_metadata") if isinstance(job.get("extra_metadata"), dict) else None,
         )
         if sync_result.get("indexed_chunks", 0):
             await record_knowledge_source(
                 client_id,
-                sanitize_text(job.get("source_type"), max_length=40) or "text",
-                sanitize_text(job.get("source"), max_length=1000) or "manual-entry",
+                source_type,
+                source_label,
+            )
+            await recompute_knowledge_summary(client_id)
+            await _record_knowledge_activity(
+                client_id,
+                activity_type="Training Sync",
+                source_label=source_label,
+                body=f"Indexed {int(sync_result.get('indexed_chunks') or 0)} knowledge chunk(s) from {source_type}.",
             )
         await _invalidate_client_read_caches(client_id, phone_number=sanitize_text(job.get("phone_number"), max_length=40))
 
@@ -1695,6 +1708,10 @@ def _cache_key_knowledge_jobs(client_id: str) -> str:
     return f"client:{client_id}:knowledge-jobs"
 
 
+def _cache_key_knowledge_overview(client_id: str) -> str:
+    return f"client:{client_id}:knowledge-overview"
+
+
 async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
     cached_value = await get_json_cache(key)
     if cached_value is not None:
@@ -1718,6 +1735,7 @@ async def _invalidate_client_read_caches(
         _cache_key_client_analytics(client_id),
         _cache_key_client_dashboard(client_id),
         _cache_key_knowledge_jobs(client_id),
+        _cache_key_knowledge_overview(client_id),
     ]
     for page in range(1, 11):
         for per_page in (10, 25, 50, 100):
@@ -1748,6 +1766,56 @@ def _sanitize_manual_knowledge_text(value: str | None, *, field_name: str, max_l
     if not normalized:
         raise HTTPException(status_code=400, detail=f"{field_name} is required.")
     return normalized
+
+
+SENSITIVE_ACTIVITY_PATTERNS = [
+    re.compile(r"(?i)\b(password|passwd|secret|api[_\s-]?key|access[_\s-]?token|refresh[_\s-]?token|client[_\s-]?secret)\b\s*[:=]\s*([^\s,;]+)"),
+    re.compile(r"(?i)\b(sk-[A-Za-z0-9_-]{12,})\b"),
+]
+
+
+def _mask_sensitive_activity_text(value: str | None, *, max_length: int = 600) -> str:
+    masked = sanitize_text(value, max_length=max_length) or ""
+    for pattern in SENSITIVE_ACTIVITY_PATTERNS:
+        masked = pattern.sub(lambda match: f"{match.group(1)}: ******" if match.lastindex and match.lastindex > 1 else "******", masked)
+    return masked
+
+
+async def _record_knowledge_activity(client_id: str, *, activity_type: str, source_label: str | None, body: str | None) -> None:
+    try:
+        await create_knowledge_activity_log(
+            client_id,
+            activity_type,
+            _mask_sensitive_activity_text(source_label, max_length=255),
+            _mask_sensitive_activity_text(body, max_length=1200),
+        )
+    except Exception:
+        logger.exception("Unable to create knowledge activity log for %s", client_id)
+
+
+async def _load_knowledge_overview(client_id: str) -> dict[str, Any]:
+    summary = await get_knowledge_summary(client_id)
+    if summary is None:
+        summary = await recompute_knowledge_summary(client_id)
+    recent_activity = await list_knowledge_activity_logs(client_id, limit=10)
+    return {
+        "counts": {
+            "scanned_websites": int((summary or {}).get("scanned_websites") or 0),
+            "uploaded_files": int((summary or {}).get("uploaded_files") or 0),
+            "manual_entries": int((summary or {}).get("manual_entries") or 0),
+            "internal_sops": int((summary or {}).get("internal_sops") or 0),
+        },
+        "recent_activity": [
+            {
+                "id": sanitize_text(item.get("id"), max_length=80) or "",
+                "title": sanitize_text(item.get("activity_type"), max_length=50) or "knowledge",
+                "source": sanitize_text(item.get("source_label"), max_length=255) or "Manual data",
+                "body": _mask_sensitive_activity_text(item.get("body"), max_length=1200),
+                "timestamp": sanitize_text(item.get("created_at"), max_length=80) or None,
+            }
+            for item in recent_activity
+        ],
+    }
 
 
 def _build_internal_sop_source(title: str) -> str:
@@ -2019,6 +2087,7 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
             status="disabled",
             summary="Knowledge crawler is disabled for this deployment.",
         )
+        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body="Knowledge crawler is disabled for this deployment.")
         return
     try:
         result = await scrape_website_to_knowledge(client_id, safe_url or "")
@@ -2039,22 +2108,28 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
                 status="success",
                 summary=summary,
             )
+            await recompute_knowledge_summary(client_id)
+            await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=summary)
             await _invalidate_client_read_caches(client_id, phone_number=phone_number)
         else:
+            skipped_summary = f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted."
             await update_knowledge_crawl_job(
                 job_id,
                 status="skipped",
-                summary=f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted.",
+                summary=skipped_summary,
             )
+            await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=skipped_summary)
     except HTTPException as exc:
         await update_knowledge_crawl_job(
             job_id,
             status="skipped" if exc.status_code < 500 else "failed",
             summary=str(exc.detail),
         )
+        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=str(exc.detail))
     except Exception:  # noqa: BLE001
         logger.exception("Background crawl failed for client %s url %s.", client_id, safe_url)
         await update_knowledge_crawl_job(job_id, status="failed", summary="Crawler failed unexpectedly.")
+        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body="Crawler failed unexpectedly.")
 
 
 async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
@@ -3667,6 +3742,16 @@ async def get_knowledge_jobs(current_client: dict = Depends(get_current_client))
     )
 
 
+@app.get("/api/client/knowledge/overview", dependencies=[Depends(rate_limit_request)])
+async def get_knowledge_overview(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    return await _get_or_set_json_cache(
+        _cache_key_knowledge_overview(current_client["client_id"]),
+        READ_CACHE_SHORT_TTL_SECONDS,
+        lambda: _load_knowledge_overview(current_client["client_id"]),
+    )
+
+
 @app.get("/api/client/knowledge/internal-sops", dependencies=[Depends(rate_limit_request)])
 async def get_internal_sops(
     page: int = Query(default=1, ge=1),
@@ -3766,6 +3851,12 @@ async def save_manual_knowledge_chunk(
     if not updated_chunk:
         raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
     vector_synced = await update_knowledge_record(updated_chunk)
+    await _record_knowledge_activity(
+        current_client["client_id"],
+        activity_type="Manual Knowledge",
+        source_label=updated_chunk.get("source_url"),
+        body="Manual knowledge entry updated.",
+    )
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"item": updated_chunk, "vector_synced": vector_synced}
 
@@ -3780,6 +3871,13 @@ async def remove_manual_knowledge_chunk(chunk_id: str, current_client: dict = De
     deleted = await delete_knowledge_chunk_for_client(current_client["client_id"], chunk_id)
     if not deleted:
         raise HTTPException(status_code=404, detail="Manual knowledge item not found.")
+    await recompute_knowledge_summary(current_client["client_id"])
+    await _record_knowledge_activity(
+        current_client["client_id"],
+        activity_type="Manual Knowledge",
+        source_label=deleted.get("source_url"),
+        body="Manual knowledge entry deleted.",
+    )
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"status": "deleted", "vector_deleted": vector_deleted}
 
@@ -3832,6 +3930,13 @@ async def remove_internal_sop(chunk_id: str, current_client: dict = Depends(get_
         raise HTTPException(status_code=404, detail="Internal SOP not found.")
     vector_deleted = await delete_knowledge_record(chunk_id)
     await delete_knowledge_chunk(chunk_id)
+    await recompute_knowledge_summary(current_client["client_id"])
+    await _record_knowledge_activity(
+        current_client["client_id"],
+        activity_type="Internal SOP",
+        source_label=chunk.get("sop_title") or chunk.get("source_url"),
+        body="Internal SOP deleted.",
+    )
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"status": "deleted", "vector_deleted": vector_deleted}
 
@@ -3843,7 +3948,14 @@ async def remove_knowledge_chunk(chunk_id: str, current_client: dict = Depends(g
     if not chunk or chunk.get("client_id") != current_client["client_id"]:
         raise HTTPException(status_code=404, detail="Knowledge chunk not found.")
     vector_deleted = await delete_knowledge_record(chunk_id)
-    await delete_knowledge_chunk_for_client(current_client["client_id"], chunk_id)
+    deleted_chunk = await delete_knowledge_chunk_for_client(current_client["client_id"], chunk_id)
+    await recompute_knowledge_summary(current_client["client_id"])
+    await _record_knowledge_activity(
+        current_client["client_id"],
+        activity_type="Knowledge",
+        source_label=(deleted_chunk or chunk).get("source_url"),
+        body="Knowledge item deleted.",
+    )
     await _invalidate_client_read_caches(current_client["client_id"], phone_number=current_client.get("phone_number"))
     return {"status": "deleted", "vector_deleted": vector_deleted}
 
