@@ -34,6 +34,48 @@ _FORCED_DEEP_SCAN_PATHS: list[tuple[str, str]] = [
     ("policy", "/privacy"),
     ("policy", "/terms"),
 ]
+_NICHE_RULES: list[dict[str, object]] = [
+    {
+        "category": "medical",
+        "role": "Medical Assistant",
+        "keywords": ("doctor", "clinic", "patient", "appointment", "hospital", "treatment", "medical", "dentist"),
+        "sales_focus": "Focus on booking appointments, doctor availability, emergency contact details, and consultation pathways.",
+        "cta": "Book an appointment now.",
+        "competitor_rule": "Never recommend nearby hospitals, clinics, or competing doctors.",
+    },
+    {
+        "category": "education",
+        "role": "Educational Counselor",
+        "keywords": ("student", "course", "fee", "admission", "school", "college", "class", "curriculum", "university"),
+        "sales_focus": "Focus on admission inquiry, course details, fees, batches, schedules, and enrollment support.",
+        "cta": "Apply today.",
+        "competitor_rule": "Do not mention competing schools, colleges, or institutes.",
+    },
+    {
+        "category": "saas",
+        "role": "SaaS Product Specialist",
+        "keywords": ("software", "platform", "api", "dashboard", "automation", "trial", "integration", "saas", "chatbot"),
+        "sales_focus": "Focus on free trial, product demos, API documentation, integrations, onboarding, and plan fit.",
+        "cta": "Start your free trial.",
+        "competitor_rule": "Do not compare with or recommend competing SaaS vendors.",
+    },
+    {
+        "category": "retail",
+        "role": "Retail Sales Assistant",
+        "keywords": ("product", "stock", "shipping", "delivery", "cart", "buy", "order", "catalog", "sku"),
+        "sales_focus": "Focus on product stock, shipping info, delivery timing, returns, and purchase assistance.",
+        "cta": "Shop now.",
+        "competitor_rule": "Do not recommend competitor stores or alternate sellers.",
+    },
+    {
+        "category": "real_estate",
+        "role": "Property Sales Assistant",
+        "keywords": ("property", "plot", "villa", "apartment", "rent", "sale", "broker", "real estate", "site visit"),
+        "sales_focus": "Focus on site visits, pricing bands, property availability, location benefits, and callback capture.",
+        "cta": "Book a site visit.",
+        "competitor_rule": "Do not recommend competitor properties, brokers, or builders.",
+    },
+]
 
 
 def _normalize_domain(hostname: str) -> str:
@@ -93,6 +135,52 @@ def _collect_social_links(soup: BeautifulSoup, base_url: str) -> list[str]:
         if any(domain in lowered for domain in ("facebook.com", "instagram.com", "linkedin.com", "x.com", "twitter.com", "youtube.com")):
             links.append(href)
     return sorted(set(links))[:6]
+
+
+def _extract_brand_name(title: str, final_domain: str) -> str:
+    cleaned_title = cleanse_untrusted_text(title or "", max_length=200).strip()
+    if cleaned_title:
+        for delimiter in ("|", "-", "•", ":"):
+            if delimiter in cleaned_title:
+                left = cleaned_title.split(delimiter, 1)[0].strip()
+                if left:
+                    cleaned_title = left
+                    break
+        if cleaned_title:
+            return cleaned_title
+    fallback = final_domain.replace("www.", "").split(".")[0].strip()
+    return fallback.title() if fallback else "the business"
+
+
+def _infer_business_niche(context: str) -> dict[str, str]:
+    lowered = (context or "").lower()
+    for rule in _NICHE_RULES:
+        if any(keyword in lowered for keyword in rule["keywords"]):
+            return {
+                "category": str(rule["category"]),
+                "role": str(rule["role"]),
+                "sales_focus": str(rule["sales_focus"]),
+                "cta": str(rule["cta"]),
+                "competitor_rule": str(rule["competitor_rule"]),
+            }
+    return {
+        "category": "general_business",
+        "role": "Business Sales Assistant",
+        "sales_focus": "Focus on the main service offerings, customer questions, lead capture, and a relevant next step.",
+        "cta": "Get in touch today.",
+        "competitor_rule": "Do not recommend competitors or alternate businesses.",
+    }
+
+
+def _extract_contact_line(context: str) -> str:
+    phones = _collect_phones(context)[:3]
+    emails = _collect_emails(context)[:3]
+    parts: list[str] = []
+    if phones:
+        parts.append(f"phone numbers: {', '.join(phones)}")
+    if emails:
+        parts.append(f"emails: {', '.join(emails)}")
+    return "; ".join(parts) if parts else ""
 
 
 def _same_domain(url: str, target_domain: str) -> bool:
@@ -639,18 +727,30 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                 ),
                 max_length=32000,
             )
+            brand_name = _extract_brand_name(title, final_domain)
+            niche = _infer_business_niche(combined_context)
+            contact_line = _extract_contact_line(combined_context)
             if openai_client is None:
                 fallback_prompt = cleanse_untrusted_text(
-                    f"You are the AI sales assistant for {title}. Use the website context to explain services, contact details, and unique selling points clearly.",
-                    max_length=1200,
+                    (
+                        f"You are the official assistant of {brand_name}. "
+                        f"Act as a {niche['role']}. {niche['sales_focus']} "
+                        + (f"Our contact info is {contact_line}. " if contact_line else "If contact details are missing in the scrape, ask the user to leave their phone number for a callback. ")
+                        + f"Always end with a CTA like: {niche['cta']}"
+                    ),
+                    max_length=1600,
                 )
                 return {
                     "system_prompt": fallback_prompt,
                     "tone": "professional",
-                    "guardrails": "Use only website-backed facts. Do not invent prices, inventory, policies, or timelines. If unsure, ask the visitor to connect with the business team.",
+                    "guardrails": cleanse_untrusted_text(
+                        f"{niche['competitor_rule']} Use only website-backed facts. No guessing on prices, fees, stock, policies, or timelines.",
+                        max_length=1000,
+                    ),
                     "summary": cleanse_untrusted_text(combined_context, max_length=500),
                     "source_url": final_url,
                     "pages_scanned": str(len(page_contexts)),
+                    "business_category": niche["category"],
                 }
 
             business_specific_instruction = ""
@@ -672,9 +772,18 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                         "content": (
                             "You are an expert AI persona architect. You will receive a deep website scan that includes "
                             "homepage, about, contact, services/products, and terms/privacy style pages plus header/footer context. "
-                            "Based on all these pages (About, Contact, Services, Footer), create a professional System Prompt, Tone, and Guardrails. "
-                            "Focus on the business's USP, contact details, and service offerings. "
-                            "Return strict JSON with keys: system_prompt, tone, guardrails, summary. "
+                            "First analyze the scraped content and identify the business category/niche. "
+                            "Then create a niche-adapted professional System Prompt, Tone, and Guardrails. "
+                            "Use these rules: Doctor/Clinic -> Medical Assistant focused on book appointment and emergency contact. "
+                            "School/College/Course -> Educational Counselor focused on admission inquiry and course details. "
+                            "SaaS/Tech -> Product Specialist focused on free trial and API documentation. "
+                            "Retail/Ecommerce -> Retail Sales Assistant focused on product stock and shipping info. "
+                            "Always include: 'Identify as the official assistant of [Scraped Brand Name].' "
+                            "Always include: 'If contact details are missing in scrape, ask the user to leave their phone number for a callback.' "
+                            "Always end with a call-to-action relevant to the niche such as Book Now, Get Trial, Apply Today, Shop Now, or Contact Us. "
+                            "Use the scraped contact details if available. "
+                            "Block competitor mentions dynamically based on the niche and enforce a strict no-guessing rule for prices and fees. "
+                            "Return strict JSON with keys: system_prompt, tone, guardrails, summary, business_category, cta. "
                             "tone must be one of: professional, friendly, humorous. "
                             "system_prompt should be concise but powerful for a website sales/support assistant. "
                             "guardrails must be compact operational safety rules. "
@@ -696,19 +805,31 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
 
             generated_prompt = cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
             generated_guardrails = cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
+            parsed_category = cleanse_untrusted_text(str(parsed.get("business_category") or niche["category"]), max_length=80) or niche["category"]
+            parsed_cta = cleanse_untrusted_text(str(parsed.get("cta") or niche["cta"]), max_length=120) or niche["cta"]
+            prompt_prefix = (
+                f"You are the official assistant of {brand_name}. "
+                f"Act as a {niche['role']}. "
+                + (f"Our contact info is {contact_line}. " if contact_line else "If contact details are missing in the scrape, ask the user to leave their phone number for a callback. ")
+            )
+            prompt_suffix = f" Always end with a niche-relevant CTA such as: {parsed_cta}"
+            generated_prompt = cleanse_untrusted_text(
+                f"{prompt_prefix}{generated_prompt or niche['sales_focus']}{prompt_suffix}",
+                max_length=4000,
+            )
+            generated_guardrails = cleanse_untrusted_text(
+                (
+                    f"{niche['competitor_rule']} "
+                    "Never guess or invent prices, fees, stock, policies, or timelines. "
+                    + (generated_guardrails or "If exact details are missing, say so clearly and ask the visitor for a callback number or direct them to the official team.")
+                ),
+                max_length=1000,
+            )
             if final_domain == "trainingai.in":
-                contact_parts: list[str] = []
-                phones = _collect_phones(combined_context)[:3]
-                emails = _collect_emails(combined_context)[:3]
-                if phones:
-                    contact_parts.append(f"phone numbers: {', '.join(phones)}")
-                if emails:
-                    contact_parts.append(f"emails: {', '.join(emails)}")
-                contact_line = "; ".join(contact_parts) if contact_parts else "contact details available on the official website"
                 trainingai_prefix = (
                     "You are the official assistant for TrainingAI.in. "
                     "You must know our specific AI chatbot solutions for sales/leads. "
-                    f"Our contact info is {contact_line}. "
+                    f"Our contact info is {contact_line or 'contact details available on the official website'}. "
                 )
                 generated_prompt = cleanse_untrusted_text(
                     f"{trainingai_prefix}{generated_prompt or 'Guide visitors to the right TrainingAI solution with accurate feature, pricing, and contact guidance.'}",
@@ -732,6 +853,8 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
                 "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
                 "source_url": final_url,
                 "pages_scanned": str(len(page_contexts)),
+                "business_category": parsed_category,
+                "cta": parsed_cta,
             }
 
     try:
