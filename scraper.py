@@ -16,6 +16,15 @@ from vector_store import embed_knowledge
 load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
+DEEP_SCAN_PAGE_LIMIT = 6
+DEEP_SCAN_TIMEOUT_SECONDS = 30.0
+_PAGE_DISCOVERY_RULES: list[tuple[str, tuple[str, ...]]] = [
+    ("home", ("home",)),
+    ("about", ("about", "company", "who-we-are", "our-story", "about-us")),
+    ("contact", ("contact", "reach-us", "get-in-touch", "support", "location")),
+    ("services", ("service", "services", "product", "products", "solutions", "pricing", "plans")),
+    ("policy", ("privacy", "terms", "refund", "policy", "policies")),
+]
 
 
 def _normalize_domain(hostname: str) -> str:
@@ -75,6 +84,110 @@ def _collect_social_links(soup: BeautifulSoup, base_url: str) -> list[str]:
         if any(domain in lowered for domain in ("facebook.com", "instagram.com", "linkedin.com", "x.com", "twitter.com", "youtube.com")):
             links.append(href)
     return sorted(set(links))[:6]
+
+
+def _same_domain(url: str, target_domain: str) -> bool:
+    hostname = _normalize_domain(urlparse(url).hostname or "")
+    return bool(hostname and hostname == target_domain)
+
+
+def _anchor_signature(anchor: BeautifulSoup) -> str:
+    href = str(anchor.get("href") or "").strip().lower()
+    text = anchor.get_text(" ", strip=True).lower()
+    return f"{text} {href}"
+
+
+def _discover_priority_pages(soup: BeautifulSoup, base_url: str, target_domain: str) -> list[tuple[str, str]]:
+    discovered: list[tuple[str, str]] = [("home", base_url)]
+    seen_urls = {base_url.rstrip("/")}
+
+    for label, keywords in _PAGE_DISCOVERY_RULES[1:]:
+        best_url: str | None = None
+        for anchor in soup.find_all("a", href=True):
+            raw_href = str(anchor.get("href") or "").strip()
+            if not raw_href or raw_href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+            resolved = urljoin(base_url, raw_href)
+            if not _same_domain(resolved, target_domain):
+                continue
+            signature = _anchor_signature(anchor)
+            if any(keyword in signature for keyword in keywords):
+                best_url = resolved
+                break
+        if best_url and best_url.rstrip("/") not in seen_urls:
+            discovered.append((label, best_url))
+            seen_urls.add(best_url.rstrip("/"))
+
+    fallback_paths = {
+        "about": ("/about", "/about-us"),
+        "contact": ("/contact", "/contact-us"),
+        "services": ("/services", "/products", "/solutions"),
+        "policy": ("/privacy-policy", "/privacy", "/terms", "/terms-of-service"),
+    }
+    for label, paths in fallback_paths.items():
+        if any(existing_label == label for existing_label, _ in discovered):
+            continue
+        for path in paths:
+            candidate = urljoin(base_url, path)
+            if candidate.rstrip("/") not in seen_urls:
+                discovered.append((label, candidate))
+                seen_urls.add(candidate.rstrip("/"))
+                break
+
+    return discovered[:DEEP_SCAN_PAGE_LIMIT]
+
+
+def _clean_page_for_text(soup: BeautifulSoup) -> None:
+    for tag in soup(["script", "style", "noscript", "iframe", "object"]):
+        tag.decompose()
+
+
+def _extract_page_body_text(soup: BeautifulSoup) -> str:
+    preferred_nodes = soup.select("main, article, section")
+    chunks = [node.get_text(" ", strip=True) for node in preferred_nodes if node.get_text(" ", strip=True)]
+    if not chunks:
+        chunks = [soup.get_text(" ", strip=True)]
+    body = " ".join(chunks)
+    return cleanse_untrusted_text(body, max_length=5000)
+
+
+def _build_page_context_block(page_label: str, page_url: str, soup: BeautifulSoup) -> str:
+    title = soup.title.string.strip() if soup.title and soup.title.string else page_url
+    header_footer = _collect_header_footer_context(soup, page_url)
+    body_text = _extract_page_body_text(soup)
+    lines = [
+        f"[{page_label.upper()} PAGE]",
+        f"URL: {page_url}",
+        f"Title: {title}",
+    ]
+    if header_footer.get("phone_numbers"):
+        lines.append(f"Phone Numbers: {', '.join(header_footer['phone_numbers'])}")
+    if header_footer.get("support_emails"):
+        lines.append(f"Emails: {', '.join(header_footer['support_emails'])}")
+    if header_footer.get("social_links"):
+        lines.append(f"Social Links: {', '.join(header_footer['social_links'])}")
+    if header_footer.get("maps_link"):
+        lines.append(f"Maps Link: {header_footer['maps_link']}")
+    if header_footer.get("header_footer_text"):
+        lines.append(f"Header/Footer Context: {header_footer['header_footer_text']}")
+    lines.append(f"Body Context: {body_text}")
+    return cleanse_untrusted_text("\n".join(lines), max_length=7000)
+
+
+async def _fetch_page_context(http_client: httpx.AsyncClient, page_label: str, page_url: str, target_domain: str) -> dict[str, str] | None:
+    response = await http_client.get(page_url)
+    response.raise_for_status()
+    final_url = str(response.url)
+    if not _same_domain(final_url, target_domain):
+        return None
+    soup = BeautifulSoup(response.text, "html.parser")
+    _clean_page_for_text(soup)
+    page_context = _build_page_context_block(page_label, final_url, soup)
+    return {
+        "label": page_label,
+        "url": final_url,
+        "context": page_context,
+    }
 
 
 def _collect_header_footer_context(soup: BeautifulSoup, base_url: str) -> dict[str, object]:
@@ -414,12 +527,12 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
     if not target_domain:
         raise HTTPException(status_code=400, detail="Provide a valid website domain.")
 
-    try:
+    async def _run_deep_scan() -> dict[str, str]:
         async with httpx.AsyncClient(
-            timeout=25.0,
+            timeout=12.0,
             follow_redirects=True,
             headers={
-                "User-Agent": "TrainingAI-PersonaBuilder/1.0 (+https://trainingai.in)",
+                "User-Agent": "TrainingAI-PersonaBuilder/2.0 (+https://trainingai.in)",
                 "Accept-Language": "en-IN,en;q=0.9",
             },
         ) as http_client:
@@ -430,83 +543,105 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, str]:
             if final_domain != target_domain:
                 raise HTTPException(status_code=400, detail="Generator can only process the exact domain you entered.")
 
-        soup = BeautifulSoup(response.text, "html.parser")
-        for tag in soup(["script", "style", "noscript", "iframe", "object"]):
-            tag.decompose()
+            soup = BeautifulSoup(response.text, "html.parser")
+            _clean_page_for_text(soup)
+            title = soup.title.string.strip() if soup.title and soup.title.string else target_url
+            body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
+            if not body_text:
+                raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
 
-        title = soup.title.string.strip() if soup.title and soup.title.string else target_url
-        body_text = cleanse_untrusted_text(soup.get_text(" ", strip=True), max_length=24000)
-        if not body_text:
-            raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
+            schema_items = _extract_json_ld(soup)
+            og_type = _extract_meta_og_type(soup)
+            category = _detect_category(soup, schema_items, og_type, body_text)
+            primary_header_footer = _collect_header_footer_context(soup, final_url)
+            structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, primary_header_footer)
 
-        schema_items = _extract_json_ld(soup)
-        og_type = _extract_meta_og_type(soup)
-        category = _detect_category(soup, schema_items, og_type, body_text)
-        header_footer = _collect_header_footer_context(soup, final_url)
-        structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, header_footer)
-        site_snapshot = cleanse_untrusted_text(
-            "\n\n".join(
-                [
-                    f"Website title: {title}",
-                    f"Website url: {final_url}",
-                    f"Detected category: {category}",
-                    structured_text,
-                ]
-            ),
-            max_length=22000,
-        )
-        if openai_client is None:
-            fallback_prompt = cleanse_untrusted_text(
-                f"You are the AI sales assistant for {title}. Help visitors clearly, answer based on the website facts, qualify serious buyers, and collect only useful lead details.",
-                max_length=1200,
+            candidate_pages = _discover_priority_pages(soup, final_url, final_domain)
+            page_contexts: list[dict[str, str]] = []
+            for page_label, page_url in candidate_pages:
+                try:
+                    context = await _fetch_page_context(http_client, page_label, page_url, final_domain)
+                except httpx.HTTPError:
+                    continue
+                if context:
+                    page_contexts.append(context)
+                if len(page_contexts) >= DEEP_SCAN_PAGE_LIMIT:
+                    break
+
+            combined_context = cleanse_untrusted_text(
+                "\n\n".join(
+                    [
+                        f"Website title: {title}",
+                        f"Website url: {final_url}",
+                        f"Detected category: {category}",
+                        structured_text,
+                        *[context["context"] for context in page_contexts],
+                    ]
+                ),
+                max_length=32000,
             )
+            if openai_client is None:
+                fallback_prompt = cleanse_untrusted_text(
+                    f"You are the AI sales assistant for {title}. Use the website context to explain services, contact details, and unique selling points clearly.",
+                    max_length=1200,
+                )
+                return {
+                    "system_prompt": fallback_prompt,
+                    "tone": "professional",
+                    "guardrails": "Use only website-backed facts. Do not invent prices, inventory, policies, or timelines. If unsure, ask the visitor to connect with the business team.",
+                    "summary": cleanse_untrusted_text(combined_context, max_length=500),
+                    "source_url": final_url,
+                    "pages_scanned": str(len(page_contexts)),
+                }
+
+            completion = await openai_client.chat.completions.create(
+                model="gpt-4o-mini",
+                temperature=0.2,
+                response_format={"type": "json_object"},
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are an expert AI persona architect. You will receive a deep website scan that includes "
+                            "homepage, about, contact, services/products, and terms/privacy style pages plus header/footer context. "
+                            "Based on all these pages (About, Contact, Services, Footer), create a professional System Prompt, Tone, and Guardrails. "
+                            "Focus on the business's USP, contact details, and service offerings. "
+                            "Return strict JSON with keys: system_prompt, tone, guardrails, summary. "
+                            "tone must be one of: professional, friendly, humorous. "
+                            "system_prompt should be concise but powerful for a website sales/support assistant. "
+                            "guardrails must be compact operational safety rules. "
+                            "summary should be one short business summary."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": combined_context,
+                    },
+                ],
+            )
+            raw_payload = completion.choices[0].message.content or "{}"
+            try:
+                parsed = json.loads(raw_payload)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=502, detail="Persona generator returned invalid data.") from exc
+
             return {
-                "system_prompt": fallback_prompt,
-                "tone": "professional",
-                "guardrails": "Use only website-backed facts. Do not invent prices, inventory, policies, or timelines. If unsure, ask the visitor to connect with the business team.",
-                "summary": cleanse_untrusted_text(site_snapshot, max_length=500),
+                "system_prompt": cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
+                or cleanse_untrusted_text(f"You are the AI assistant for {title}. Help visitors with accurate business guidance.", max_length=4000),
+                "tone": str(parsed.get("tone") or "professional").strip().lower() if str(parsed.get("tone") or "").strip().lower() in {"professional", "friendly", "humorous"} else "professional",
+                "guardrails": cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
+                or "Use only website-backed facts. Never invent pricing, policies, delivery dates, or guarantees.",
+                "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
                 "source_url": final_url,
+                "pages_scanned": str(len(page_contexts)),
             }
 
-        completion = await openai_client.chat.completions.create(
-            model="gpt-4o-mini",
-            temperature=0.2,
-            response_format={"type": "json_object"},
-            messages=[
-                {
-                    "role": "system",
-                    "content": (
-                        "You are an expert AI persona architect. Read the website snapshot and return strict JSON with keys: "
-                        "system_prompt, tone, guardrails, summary. "
-                        "tone must be one of: professional, friendly, humorous. "
-                        "system_prompt should be concise but powerful for a website sales/support assistant. "
-                        "guardrails must be compact operational safety rules. "
-                        "summary should be one short business summary."
-                    ),
-                },
-                {
-                    "role": "user",
-                    "content": site_snapshot,
-                },
-            ],
-        )
-        raw_payload = completion.choices[0].message.content or "{}"
-        try:
-            parsed = json.loads(raw_payload)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=502, detail="Persona generator returned invalid data.") from exc
-
-        return {
-            "system_prompt": cleanse_untrusted_text(str(parsed.get("system_prompt") or ""), max_length=4000)
-            or cleanse_untrusted_text(f"You are the AI assistant for {title}. Help visitors with accurate business guidance.", max_length=4000),
-            "tone": str(parsed.get("tone") or "professional").strip().lower() if str(parsed.get("tone") or "").strip().lower() in {"professional", "friendly", "humorous"} else "professional",
-            "guardrails": cleanse_untrusted_text(str(parsed.get("guardrails") or ""), max_length=1000)
-            or "Use only website-backed facts. Never invent pricing, policies, delivery dates, or guarantees.",
-            "summary": cleanse_untrusted_text(str(parsed.get("summary") or title), max_length=500),
-            "source_url": final_url,
-        }
+    try:
+        return await asyncio.wait_for(_run_deep_scan(), timeout=DEEP_SCAN_TIMEOUT_SECONDS)
     except HTTPException:
         raise
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(status_code=408, detail="Deep scan timed out after 30 seconds.") from exc
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=400, detail="Unable to fetch the website for persona generation.") from exc
     except Exception as exc:  # noqa: BLE001
