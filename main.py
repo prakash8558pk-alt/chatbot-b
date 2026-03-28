@@ -235,7 +235,7 @@ HUMAN_MODE_AUTO_RESUME_ENABLED = os.getenv("HUMAN_MODE_AUTO_RESUME_ENABLED", "fa
 REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
 WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
 WHATSAPP_SOCKET_TOKEN_TTL_SECONDS = 60 * 10
-KNOWLEDGE_CRAWLER_ENABLED = os.getenv("KNOWLEDGE_CRAWLER_ENABLED", "false").strip().lower() in {"1", "true", "yes", "on"}
+KNOWLEDGE_CRAWLER_ENABLED = os.getenv("KNOWLEDGE_CRAWLER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _parse_csv_env(value: str | None) -> list[str]:
