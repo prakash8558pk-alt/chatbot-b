@@ -12,10 +12,12 @@ from chat_memory import redis
 
 DEFAULT_RATE_LIMIT = 120
 AUTH_RATE_LIMIT = 40
-AUTH_ME_RATE_LIMIT = 240
+AUTH_ME_RATE_LIMIT = 120
+DASHBOARD_OVERVIEW_RATE_LIMIT = 30
 SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
 SUPER_ADMIN_ME_RATE_LIMIT = 120
 CLIENT_SETTINGS_WRITE_RATE_LIMIT = 20
+CLIENT_ACCOUNT_SETTINGS_RATE_LIMIT = 10
 CLIENT_INTEGRATIONS_RATE_LIMIT = 10
 CLIENT_WIDGET_SETTINGS_RATE_LIMIT = 20
 CLIENT_BUSINESS_PROFILE_RATE_LIMIT = 10
@@ -161,6 +163,10 @@ async def rate_limit_request(request: Request) -> None:
         await _check_rate_limit(f"api-auth-me:{client_host}", AUTH_ME_RATE_LIMIT)
         return
 
+    if path == "/api/client/dashboard-overview":
+        await _check_rate_limit(f"api-dashboard-overview:{client_host}", DASHBOARD_OVERVIEW_RATE_LIMIT)
+        return
+
     if path == "/api/super-admin/me":
         await _check_rate_limit(f"api-super-admin-me:{client_host}", SUPER_ADMIN_ME_RATE_LIMIT)
         return
@@ -196,6 +202,9 @@ async def rate_limit_request(request: Request) -> None:
 
     if path == "/api/client/settings":
         await _check_rate_limit(f"api-client-settings:{method}:{client_host}", CLIENT_SETTINGS_WRITE_RATE_LIMIT)
+        return
+    if path == "/api/client/settings/account":
+        await _check_rate_limit(f"api-client-settings-account:{method}:{client_host}", CLIENT_ACCOUNT_SETTINGS_RATE_LIMIT)
         return
     if path == "/api/client/integrations":
         await _check_rate_limit(f"api-client-integrations:{method}:{client_host}", CLIENT_INTEGRATIONS_RATE_LIMIT)

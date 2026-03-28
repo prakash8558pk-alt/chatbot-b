@@ -75,6 +75,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
     ("clients", "updated_at"): "ALTER TABLE clients ADD COLUMN updated_at TEXT",
+    ("clients", "auth_revoked_after"): "ALTER TABLE clients ADD COLUMN auth_revoked_after TEXT",
     ("leads", "visitor_journey"): "ALTER TABLE leads ADD COLUMN visitor_journey TEXT",
     ("leads", "lead_status"): "ALTER TABLE leads ADD COLUMN lead_status TEXT NOT NULL DEFAULT 'follow_up'",
     ("leads", "admin_notes"): "ALTER TABLE leads ADD COLUMN admin_notes TEXT",
@@ -119,8 +120,10 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_chunks",
         "knowledge_crawl_jobs",
         "knowledge_summary",
+        "dashboard_summary",
         "knowledge_activity_logs",
         "analytics_logs",
+        "dashboard_audit_logs",
         "business_profile",
         "business_profile_assets",
         "profile_history",
@@ -548,7 +551,8 @@ async def init_db() -> None:
             widget_welcome_msg TEXT,
             tone TEXT NOT NULL DEFAULT 'professional',
             guardrails TEXT,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            auth_revoked_after TEXT
         )
         """
     )
@@ -568,6 +572,7 @@ async def init_db() -> None:
     await _ensure_column("clients", "tone")
     await _ensure_column("clients", "guardrails")
     await _ensure_column("clients", "updated_at")
+    await _ensure_column("clients", "auth_revoked_after")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS leads (
@@ -691,12 +696,40 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS dashboard_summary (
+            client_id TEXT PRIMARY KEY,
+            total_leads INTEGER NOT NULL DEFAULT 0,
+            active_sessions INTEGER NOT NULL DEFAULT 0,
+            knowledge_sources INTEGER NOT NULL DEFAULT 0,
+            conversion_rate INTEGER NOT NULL DEFAULT 0,
+            recent_leads_json TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS knowledge_activity_logs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
             activity_type TEXT NOT NULL,
             source_label TEXT,
             body TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS dashboard_audit_logs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT,
+            event_type TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'warn',
+            fingerprint TEXT,
+            note TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -1079,6 +1112,8 @@ async def init_db() -> None:
     await ensure_auth_security_indexes()
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_created ON analytics_logs(client_id, created_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_session_created ON analytics_logs(client_id, session_id, created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_summary_updated_at ON dashboard_summary(updated_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_audit_logs_client_created ON dashboard_audit_logs(client_id, created_at DESC)")
 
 
 async def create_client(
@@ -1656,6 +1691,7 @@ async def update_client_auth_credentials(
     client_id: str,
     *,
     phone_number: str | None = None,
+    email: str | None = None,
     password_hash: str | None = None,
     m_pin_hash: str | None = None,
 ) -> dict[str, Any] | None:
@@ -1672,6 +1708,7 @@ async def update_client_auth_credentials(
         """
         UPDATE clients
         SET phone_number = ?,
+            email = COALESCE(?, email),
             password_hash = COALESCE(?, password_hash),
             m_pin_hash = COALESCE(?, m_pin_hash),
             updated_at = CURRENT_TIMESTAMP
@@ -1679,12 +1716,46 @@ async def update_client_auth_credentials(
         """,
         (
             next_phone,
+            _normalize_text((email or "").strip().lower(), max_length=255),
             _normalize_text(password_hash, max_length=255),
             _normalize_text(m_pin_hash, max_length=255),
             client_id,
         ),
     )
     return await get_client_by_id(client_id)
+
+
+async def revoke_client_auth_sessions(client_id: str, *, revoke_reason: str) -> dict[str, Any] | None:
+    normalized_client_id = _normalize_text(client_id, max_length=64)
+    if not normalized_client_id:
+        return None
+
+    revoked_at = _to_iso(_utc_now()) or _to_iso(_utc_now())
+    await execute(
+        """
+        UPDATE clients
+        SET auth_revoked_after = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            revoked_at,
+            normalized_client_id,
+        ),
+    )
+    await execute(
+        """
+        UPDATE auth_refresh_tokens
+        SET revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP),
+            revoke_reason = COALESCE(?, revoke_reason)
+        WHERE client_id = ? AND revoked_at IS NULL
+        """,
+        (
+            _normalize_text(revoke_reason, max_length=120) or "credentials_updated",
+            normalized_client_id,
+        ),
+    )
+    return await get_client_by_id(normalized_client_id)
 
 
 async def ensure_client_uniqueness_constraints() -> None:
@@ -2474,7 +2545,160 @@ async def recompute_knowledge_summary(client_id: str) -> dict[str, Any] | None:
             int((sop_row or {}).get("total") or 0),
         ),
     )
-    return await get_knowledge_summary(client_id)
+    summary = await get_knowledge_summary(client_id)
+    try:
+        await recompute_dashboard_summary_row(client_id, knowledge_summary_override=summary)
+    except Exception:
+        logger.exception("Unable to refresh dashboard summary after knowledge summary update for %s", client_id)
+    return summary
+
+
+def _serialize_dashboard_recent_leads(items: list[dict[str, Any]] | None) -> str:
+    compact_items: list[dict[str, Any]] = []
+    for item in items or []:
+        compact_items.append(
+            {
+                "id": sanitize_text(item.get("id"), max_length=80) or "",
+                "session_id": sanitize_text(item.get("session_id"), max_length=120) or "",
+                "user_name": _normalize_text(item.get("user_name"), max_length=120),
+                "user_phone": _normalize_text(item.get("user_phone"), max_length=40),
+                "created_at": _normalize_text(item.get("created_at"), max_length=80),
+            }
+        )
+    return json.dumps(compact_items[:4], ensure_ascii=True, separators=(",", ":"))
+
+
+def _parse_dashboard_recent_leads(value: Any) -> list[dict[str, Any]]:
+    parsed = _parse_json_records(value)
+    return [
+        {
+            "id": sanitize_text(item.get("id"), max_length=80) or "",
+            "session_id": sanitize_text(item.get("session_id"), max_length=120) or "",
+            "user_name": _normalize_text(item.get("user_name"), max_length=120),
+            "user_phone": _normalize_text(item.get("user_phone"), max_length=40),
+            "created_at": _normalize_text(item.get("created_at"), max_length=80),
+        }
+        for item in parsed[:4]
+    ]
+
+
+def _calculate_dashboard_conversion_rate(total_leads: int, active_sessions: int) -> int:
+    safe_total_leads = max(int(total_leads or 0), 0)
+    safe_active_sessions = max(int(active_sessions or 0), 0)
+    denominator = max(safe_total_leads + (safe_active_sessions * 3), 1)
+    return min(100, round((safe_total_leads / denominator) * 100)) if safe_total_leads else 0
+
+
+async def get_dashboard_summary_row(client_id: str) -> dict[str, Any] | None:
+    row = await fetch_one("SELECT * FROM dashboard_summary WHERE client_id = ?", (client_id,))
+    if not row:
+        return None
+    row = dict(row)
+    row["recent_leads"] = _parse_dashboard_recent_leads(row.get("recent_leads_json"))
+    return row
+
+
+async def upsert_dashboard_summary_row(
+    client_id: str,
+    *,
+    total_leads: int,
+    active_sessions: int,
+    knowledge_sources: int,
+    recent_leads: list[dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    safe_total_leads = max(int(total_leads or 0), 0)
+    safe_active_sessions = max(int(active_sessions or 0), 0)
+    safe_knowledge_sources = max(int(knowledge_sources or 0), 0)
+    conversion_rate = _calculate_dashboard_conversion_rate(safe_total_leads, safe_active_sessions)
+    await execute(
+        """
+        INSERT INTO dashboard_summary (
+            client_id,
+            total_leads,
+            active_sessions,
+            knowledge_sources,
+            conversion_rate,
+            recent_leads_json,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(client_id) DO UPDATE SET
+            total_leads = excluded.total_leads,
+            active_sessions = excluded.active_sessions,
+            knowledge_sources = excluded.knowledge_sources,
+            conversion_rate = excluded.conversion_rate,
+            recent_leads_json = excluded.recent_leads_json,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            client_id,
+            safe_total_leads,
+            safe_active_sessions,
+            safe_knowledge_sources,
+            conversion_rate,
+            _serialize_dashboard_recent_leads(recent_leads),
+        ),
+    )
+    return await get_dashboard_summary_row(client_id)
+
+
+async def recompute_dashboard_summary_row(
+    client_id: str,
+    *,
+    knowledge_summary_override: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    from chat_memory import count_active_sessions
+
+    total_leads, active_sessions, recent_leads = await asyncio.gather(
+        count_client_leads(client_id),
+        count_active_sessions(client_id),
+        list_recent_client_leads(client_id, limit=4),
+    )
+    knowledge_summary = knowledge_summary_override if knowledge_summary_override is not None else await get_knowledge_summary(client_id)
+    if knowledge_summary is None:
+        knowledge_summary = {
+            "scanned_websites": 0,
+            "uploaded_files": 0,
+            "manual_entries": 0,
+            "internal_sops": 0,
+        }
+    knowledge_sources = sum(
+        int((knowledge_summary or {}).get(field) or 0)
+        for field in ("scanned_websites", "uploaded_files", "manual_entries", "internal_sops")
+    )
+    return await upsert_dashboard_summary_row(
+        client_id,
+        total_leads=total_leads,
+        active_sessions=active_sessions,
+        knowledge_sources=knowledge_sources,
+        recent_leads=recent_leads,
+    )
+
+
+async def create_dashboard_audit_log(
+    client_id: str | None,
+    event_type: str,
+    severity: str,
+    note: str | None,
+    *,
+    fingerprint: str | None = None,
+) -> dict[str, Any] | None:
+    log_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO dashboard_audit_logs (id, client_id, event_type, severity, fingerprint, note)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            _normalize_text(client_id, max_length=100),
+            sanitize_text(event_type, max_length=80) or "dashboard.event",
+            sanitize_text(severity, max_length=20) or "warn",
+            _normalize_text(fingerprint, max_length=180),
+            _normalize_text(note, max_length=2000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM dashboard_audit_logs WHERE id = ?", (log_id,))
 
 
 async def create_knowledge_activity_log(client_id: str, activity_type: str, source_label: str | None, body: str | None) -> dict[str, Any] | None:
@@ -3708,7 +3932,12 @@ async def save_lead(
             """,
             tuple(values),
         )
-        return await get_lead_by_id(client_id, lead_id)
+        item = await get_lead_by_id(client_id, lead_id)
+        try:
+            await recompute_dashboard_summary_row(client_id)
+        except Exception:
+            logger.exception("Unable to refresh dashboard summary after lead update for %s", client_id)
+        return item
 
     insert_columns = ["id", "client_id", "session_id", "user_name", "user_phone", "chat_history_dump"]
     insert_values: list[Any] = [
@@ -3757,7 +3986,12 @@ async def save_lead(
         """,
         tuple(insert_values),
     )
-    return await get_lead_by_id(client_id, lead_id)
+    item = await get_lead_by_id(client_id, lead_id)
+    try:
+        await recompute_dashboard_summary_row(client_id)
+    except Exception:
+        logger.exception("Unable to refresh dashboard summary after lead insert for %s", client_id)
+    return item
 
 
 async def update_lead_crm_fields(client_id: str, lead_id: str, *, lead_status: str | None, admin_notes: str | None) -> dict[str, Any] | None:
@@ -3784,7 +4018,12 @@ async def update_lead_crm_fields(client_id: str, lead_id: str, *, lead_status: s
         """,
         tuple(values),
     )
-    return await get_lead_by_id(client_id, lead_id)
+    item = await get_lead_by_id(client_id, lead_id)
+    try:
+        await recompute_dashboard_summary_row(client_id)
+    except Exception:
+        logger.exception("Unable to refresh dashboard summary after CRM lead update for %s", client_id)
+    return item
 
 
 async def close_database_resources() -> None:

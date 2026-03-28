@@ -42,6 +42,14 @@ except ImportError:  # pragma: no cover - production dependency fallback
 
 from ai_engine import generate_ai_reply, generate_persona_preview, generate_tts_audio_bytes
 from auth import (
+    _hash_m_pin,
+    _hash_password,
+    _validate_email,
+    _validate_m_pin,
+    _validate_password,
+    _validate_phone_number,
+    _verify_m_pin,
+    _verify_password,
     CheckAccountPayload,
     CheckPhonePayload,
     client_auth_setup_required,
@@ -74,6 +82,7 @@ from auth import (
     login_super_admin,
     register_client,
     refresh_client_session,
+    revoke_client_auth_access,
     create_google_auth_exchange,
 )
 from chat_memory import (
@@ -121,6 +130,7 @@ from database import (
     create_activity_log,
     create_business_profile_asset,
     create_business_profile_history,
+    create_dashboard_audit_log,
     create_knowledge_activity_log,
     create_settings_audit_log,
     create_knowledge_crawl_job,
@@ -135,7 +145,10 @@ from database import (
     ensure_client_billing,
     get_business_profile,
     get_client_billing_snapshot,
+    get_client_by_email,
     get_client_by_id,
+    get_client_by_phone_number,
+    get_dashboard_summary_row,
     get_client_pdf_quota_snapshot,
     get_knowledge_crawl_job,
     refund_client_pdf_quota,
@@ -167,6 +180,7 @@ from database import (
     list_recent_client_leads,
     list_scheduled_tasks,
     record_knowledge_source,
+    recompute_dashboard_summary_row,
     recompute_knowledge_summary,
     sync_client_billing_state,
     unblock_client_access,
@@ -178,6 +192,7 @@ from database import (
     update_knowledge_chunk_for_client,
     update_knowledge_crawl_job,
     update_client_profile,
+    update_client_auth_credentials,
     update_integrations,
     update_lead_crm_fields,
     update_persona_settings,
@@ -241,6 +256,11 @@ CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
 READ_CACHE_MEDIUM_TTL_SECONDS = 180
 READ_CACHE_LONG_TTL_SECONDS = 300
+DASHBOARD_CACHE_TTL_SECONDS = 60
+DASHBOARD_CACHE_LOCK_TIMEOUT_MS = 5000
+AUTH_ME_CACHE_TTL_SECONDS = 60
+DASHBOARD_SECURITY_WINDOW_SECONDS = 300
+DASHBOARD_SECURITY_LOG_THRESHOLD = 24
 LIVE_CHAT_SNAPSHOT_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
 LIVE_CHAT_ADMIN_PAUSE_SECONDS = 30 * 60
@@ -528,6 +548,110 @@ def _ensure_revision_match(expected_revision: str | None, current_revision: str,
         )
 
 
+async def _apply_client_account_settings(payload: "AccountSettingsPayload", current_client: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    latest_client = await get_client_by_id(current_client["client_id"]) or current_client
+    _ensure_revision_match(payload.revision, _client_settings_revision(latest_client), section_name="Account settings")
+
+    current_email = sanitize_text(latest_client.get("email"), max_length=255).lower() or None
+    current_phone = sanitize_text(latest_client.get("phone_number"), max_length=40) or None
+    next_email = current_email
+    next_phone = current_phone
+    changed_fields: list[str] = []
+
+    if (payload.email or "").strip():
+        validated_email = _validate_email(payload.email)
+        if validated_email != current_email:
+            existing_email_client = await get_client_by_email(validated_email)
+            if existing_email_client and existing_email_client.get("client_id") != latest_client.get("client_id"):
+                raise HTTPException(status_code=409, detail="Email is already registered.")
+            next_email = validated_email
+            changed_fields.append("email")
+
+    if (payload.phone_number or "").strip():
+        validated_phone = _validate_phone_number(payload.phone_number or "")
+        if validated_phone != current_phone:
+            existing_phone_client = await get_client_by_phone_number(validated_phone)
+            if existing_phone_client and existing_phone_client.get("client_id") != latest_client.get("client_id"):
+                raise HTTPException(status_code=409, detail="Phone number is already registered.")
+            next_phone = validated_phone
+            changed_fields.append("phone_number")
+
+    next_password_hash: str | None = None
+    if (payload.password or "").strip():
+        next_password_hash = _hash_password(_validate_password(payload.password))
+        changed_fields.append("password")
+
+    next_m_pin_hash: str | None = None
+    if (payload.m_pin or "").strip():
+        next_m_pin_hash = _hash_m_pin(_validate_m_pin(payload.m_pin))
+        changed_fields.append("m_pin")
+
+    if not changed_fields:
+        return latest_client, []
+
+    current_password_hash = sanitize_text(latest_client.get("password_hash"), max_length=255) or None
+    current_m_pin_hash = sanitize_text(latest_client.get("m_pin_hash"), max_length=255) or None
+    changing_password_scope = any(field in changed_fields for field in {"email", "password"})
+    changing_pin_scope = any(field in changed_fields for field in {"phone_number", "m_pin"})
+
+    if changing_password_scope:
+        password_verified = False
+        if current_password_hash:
+            if (payload.current_password or "").strip():
+                password_verified, _ = _verify_password(payload.current_password or "", current_password_hash)
+            if not password_verified:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Current password is required to change email or password.",
+                )
+        elif current_m_pin_hash:
+            if (payload.current_m_pin or "").strip():
+                password_verified, _ = _verify_m_pin(payload.current_m_pin or "", current_m_pin_hash)
+            if not password_verified:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Current M-PIN is required until a password is configured.",
+                )
+
+    if changing_pin_scope:
+        m_pin_verified = False
+        if current_m_pin_hash:
+            if (payload.current_m_pin or "").strip():
+                m_pin_verified, _ = _verify_m_pin(payload.current_m_pin or "", current_m_pin_hash)
+            if not m_pin_verified:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Current M-PIN is required to change mobile or M-PIN.",
+                )
+        elif current_password_hash:
+            if (payload.current_password or "").strip():
+                m_pin_verified, _ = _verify_password(payload.current_password or "", current_password_hash)
+            if not m_pin_verified:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Current password is required until an M-PIN is configured.",
+                )
+
+    updated_client = await update_client_auth_credentials(
+        latest_client["client_id"],
+        phone_number=next_phone,
+        email=next_email,
+        password_hash=next_password_hash,
+        m_pin_hash=next_m_pin_hash,
+    )
+    if not updated_client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+
+    await invalidate_client_auth_cache(
+        latest_client["client_id"],
+        phone_number=next_phone,
+        email=next_email,
+        previous_phone_number=current_phone,
+        previous_email=current_email,
+    )
+    return updated_client, list(dict.fromkeys(changed_fields))
+
+
 def _widget_allowed_suffixes() -> set[str]:
     allowed: set[str] = set()
     for suffixes in WIDGET_ALLOWED_FILENAME_EXTENSIONS.values():
@@ -721,6 +845,44 @@ def _extract_request_ip(request: Request) -> str:
     if forwarded:
         return sanitize_text(forwarded.split(",")[0], max_length=128) or "unknown"
     return sanitize_text(request.client.host if request.client else "unknown", max_length=128) or "unknown"
+
+
+async def _track_dashboard_security_event(
+    client_id: str,
+    *,
+    request: Request,
+    route_name: str,
+    threshold: int = DASHBOARD_SECURITY_LOG_THRESHOLD,
+) -> None:
+    if not client_id or chat_memory_redis is None:
+        return
+    client_ip = _extract_request_ip(request)
+    fingerprint = f"{client_id}:{route_name}:{client_ip}"
+    counter_key = f"dashboard-security:{fingerprint}"
+    logged_key = f"dashboard-security:logged:{fingerprint}"
+    try:
+        count = int(await chat_memory_redis.incr(counter_key) or 0)
+        if count == 1:
+            await chat_memory_redis.expire(counter_key, DASHBOARD_SECURITY_WINDOW_SECONDS)
+        if count < threshold:
+            return
+        logged = await chat_memory_redis.set(
+            logged_key,
+            datetime.now(timezone.utc).isoformat(),
+            nx=True,
+            ex=DASHBOARD_SECURITY_WINDOW_SECONDS,
+        )
+        if not logged:
+            return
+        await create_dashboard_audit_log(
+            client_id,
+            f"dashboard.{route_name}.burst",
+            "warn",
+            f"High-frequency access detected from {client_ip} on {route_name}. count={count} window={DASHBOARD_SECURITY_WINDOW_SECONDS}s",
+            fingerprint=fingerprint,
+        )
+    except Exception:
+        logger.exception("Unable to track dashboard security event for %s", fingerprint)
 
 
 async def _parse_analytics_ping_payload(request: Request) -> dict[str, Any]:
@@ -1666,6 +1828,16 @@ class SettingsPayload(BaseModel):
     revision: str | None = None
 
 
+class AccountSettingsPayload(BaseModel):
+    email: str | None = None
+    phone_number: str | None = None
+    password: str | None = None
+    m_pin: str | None = None
+    current_password: str | None = None
+    current_m_pin: str | None = None
+    revision: str | None = None
+
+
 class PersonaPayload(BaseModel):
     system_prompt: str
     tone: str = "professional"
@@ -1852,6 +2024,66 @@ async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
         if inspect.isawaitable(value):
             value = await value
         await set_json_cache(key, value, ttl_seconds)
+        return value
+
+
+async def _release_distributed_cache_lock(lock_key: str, token: str) -> None:
+    if chat_memory_redis is None:
+        return
+    try:
+        current_value = await chat_memory_redis.get(lock_key)
+        normalized = current_value.decode("utf-8", errors="ignore") if isinstance(current_value, bytes) else str(current_value or "")
+        if normalized == token:
+            await chat_memory_redis.delete(lock_key)
+    except Exception:
+        logger.exception("Unable to release distributed cache lock %s", lock_key)
+
+
+async def _get_or_set_json_cache_distributed(key: str, ttl_seconds: int, loader, *, lock_timeout_ms: int = DASHBOARD_CACHE_LOCK_TIMEOUT_MS) -> Any:
+    cached_value = await get_json_cache(key)
+    if cached_value is not None:
+        return cached_value
+
+    local_lock = _JSON_CACHE_LOCKS.setdefault(key, asyncio.Lock())
+    if chat_memory_redis is None:
+        async with local_lock:
+            cached_value = await get_json_cache(key)
+            if cached_value is not None:
+                return cached_value
+            value = loader()
+            if inspect.isawaitable(value):
+                value = await value
+            await set_json_cache(key, value, ttl_seconds)
+            return value
+
+    lock_key = f"lock:{key}"
+    lock_token = str(uuid.uuid4())
+    acquired = False
+    try:
+        acquired = bool(await chat_memory_redis.set(lock_key, lock_token, nx=True, px=lock_timeout_ms))
+    except Exception:
+        logger.exception("Unable to acquire distributed cache lock for %s", key)
+
+    if not acquired:
+        deadline = time.monotonic() + (lock_timeout_ms / 1000)
+        while time.monotonic() < deadline:
+            await asyncio.sleep(0.1)
+            cached_value = await get_json_cache(key)
+            if cached_value is not None:
+                return cached_value
+
+    async with local_lock:
+        cached_value = await get_json_cache(key)
+        if cached_value is not None:
+            if acquired:
+                await _release_distributed_cache_lock(lock_key, lock_token)
+            return cached_value
+        value = loader()
+        if inspect.isawaitable(value):
+            value = await value
+        await set_json_cache(key, value, ttl_seconds)
+        if acquired:
+            await _release_distributed_cache_lock(lock_key, lock_token)
         return value
 
 
@@ -2189,26 +2421,16 @@ async def _load_client_analytics(client_id: str) -> dict[str, Any]:
 
 
 async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
-    total_leads, active_sessions, knowledge_summary, recent_leads = await asyncio.gather(
-        count_client_leads(client_id),
-        count_active_sessions(client_id),
-        get_knowledge_summary(client_id),
-        list_recent_client_leads(client_id, limit=4),
-    )
-    if knowledge_summary is None:
-        knowledge_summary = await recompute_knowledge_summary(client_id)
-    knowledge_sources = sum(
-        int((knowledge_summary or {}).get(field) or 0)
-        for field in ("scanned_websites", "uploaded_files", "manual_entries", "internal_sops")
-    )
-    denominator = max(total_leads + (active_sessions * 3), 1)
-    conversion_rate = min(100, round((total_leads / denominator) * 100)) if total_leads else 0
+    summary = await get_dashboard_summary_row(client_id)
+    if summary is None:
+        summary = await recompute_dashboard_summary_row(client_id)
     return {
-        "total_leads": total_leads,
-        "active_sessions": active_sessions,
-        "knowledge_sources": knowledge_sources,
-        "conversion_rate": conversion_rate,
-        "recent_leads": recent_leads,
+        "total_leads": int((summary or {}).get("total_leads") or 0),
+        "active_sessions": int((summary or {}).get("active_sessions") or 0),
+        "knowledge_sources": int((summary or {}).get("knowledge_sources") or 0),
+        "conversion_rate": int((summary or {}).get("conversion_rate") or 0),
+        "recent_leads": list((summary or {}).get("recent_leads") or [])[:4],
+        "updated_at": sanitize_text((summary or {}).get("updated_at"), max_length=80) or None,
     }
 
 
@@ -2869,11 +3091,13 @@ async def super_admin_update_account(
 
 
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
-async def get_me(current_client: dict = Depends(get_current_client)) -> dict:
-    return await _get_or_set_json_cache(
+async def get_me(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+    await _track_dashboard_security_event(current_client["client_id"], request=request, route_name="auth-me", threshold=40)
+    return await _get_or_set_json_cache_distributed(
         _cache_key_client_me(current_client["client_id"]),
-        READ_CACHE_SHORT_TTL_SECONDS,
+        AUTH_ME_CACHE_TTL_SECONDS,
         lambda: _serialize_client(current_client),
+        lock_timeout_ms=DASHBOARD_CACHE_LOCK_TIMEOUT_MS,
     )
 
 
@@ -2927,6 +3151,27 @@ async def save_settings(payload: SettingsPayload, current_client: dict = Depends
         changed_fields.append("telegram_chat_id")
     await _create_settings_audit_entry(current_client, "settings.profile.updated", f"Updated fields: {', '.join(changed_fields)}")
     return await _serialize_client(updated_client)
+
+
+@app.put("/api/client/settings/account", dependencies=[Depends(rate_limit_request)])
+async def save_account_settings(payload: AccountSettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    updated_client, changed_fields = await _apply_client_account_settings(payload, current_client)
+    reauth_required = False
+    if changed_fields:
+        revoked_client = await revoke_client_auth_access(updated_client["client_id"], revoke_reason="credentials_updated")
+        if revoked_client:
+            updated_client = revoked_client
+        reauth_required = True
+        await _invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
+        await _create_settings_audit_entry(
+            current_client,
+            "settings.account.updated",
+            f"Updated account access fields: {', '.join(changed_fields)}",
+        )
+    serialized_client = await _serialize_client(updated_client)
+    serialized_client["reauth_required"] = reauth_required
+    return serialized_client
 
 
 
@@ -3653,12 +3898,13 @@ async def run_deepsight_audit(payload: DeepSightSeoAuditPayload, current_client:
 @app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])
 @slowapi_limiter.limit("20/minute")
 async def get_dashboard_overview(request: Request, current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
-    _ = request
     await _ensure_client_access(current_client)
-    payload = await _get_or_set_json_cache(
+    await _track_dashboard_security_event(current_client["client_id"], request=request, route_name="dashboard-overview")
+    payload = await _get_or_set_json_cache_distributed(
         _cache_key_client_dashboard(current_client["client_id"]),
-        READ_CACHE_MEDIUM_TTL_SECONDS,
+        DASHBOARD_CACHE_TTL_SECONDS,
         lambda: _load_dashboard_overview(current_client["client_id"]),
+        lock_timeout_ms=DASHBOARD_CACHE_LOCK_TIMEOUT_MS,
     )
     return DashboardOverviewPayload(**payload)
 
@@ -4455,6 +4701,10 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
             await set_visitor_journey(safe_session_id, initial_visitor_journey)
         elif initial_page_url:
             await set_current_page(safe_session_id, initial_page_url)
+        try:
+            await recompute_dashboard_summary_row(client_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("Dashboard summary refresh failed after widget session connect for client %s.", client_id)
         await delete_cache_values([_cache_key_client_dashboard(client_id)])
         await _broadcast_session_delta(client_id, safe_session_id)
         await _safe_send(websocket, {"type": "auth_ok", "sessionId": safe_session_id})
@@ -4769,6 +5019,10 @@ async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, tok
         await release_websocket_slot("widget-ip", client_ip)
         try:
             session_removed = await unregister_active_session(client_id, safe_session_id)
+            try:
+                await recompute_dashboard_summary_row(client_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Dashboard summary refresh failed after widget session disconnect for client %s.", client_id)
             await delete_cache_values([_cache_key_client_dashboard(client_id)])
             if session_removed:
                 _schedule_session_disconnect_broadcast(client_id, safe_session_id)

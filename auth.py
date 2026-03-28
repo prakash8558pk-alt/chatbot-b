@@ -34,6 +34,7 @@ from database import (
     mark_refresh_token_used,
     normalize_phone_number,
     record_auth_failed_attempt,
+    revoke_client_auth_sessions,
     revoke_refresh_token_family,
     store_refresh_token,
     update_client_auth_credentials,
@@ -317,6 +318,7 @@ def _encode_client_token(
         "role": "client",
         "token_type": token_type,
         "exp": expires_at,
+        "iat": datetime.now(timezone.utc),
         "jti": jti or str(uuid.uuid4()),
     }
     if family_id:
@@ -340,7 +342,7 @@ def create_refresh_token(
     family_id: str | None = None,
     expires_at: datetime | None = None,
     jti: str | None = None,
-) -> str:
+    ) -> str:
     resolved_expires_at = expires_at or _jwt_expiry(days=REFRESH_TOKEN_EXPIRE_DAYS)
     return _encode_client_token(
         client_id=client_id,
@@ -349,6 +351,25 @@ def create_refresh_token(
         jti=jti,
         family_id=family_id or str(uuid.uuid4()),
     )
+
+
+def _parse_token_datetime(value: Any) -> datetime | None:
+    if value in {None, ""}:
+        return None
+    try:
+        timestamp = float(value)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(timestamp, tz=timezone.utc)
+
+
+def _is_auth_timestamp_revoked(token_issued_at: datetime | None, auth_revoked_after: str | None) -> bool:
+    revoked_at = _parse_iso_datetime(auth_revoked_after)
+    if revoked_at is None:
+        return False
+    if token_issued_at is None:
+        return True
+    return token_issued_at <= revoked_at
 
 
 async def issue_client_tokens(client_id: str, *, refresh_family_id: str | None = None) -> dict[str, str]:
@@ -480,6 +501,8 @@ async def decode_access_token(token: str) -> dict[str, Any]:
         client_id = payload.get("sub")
         jti = str(payload.get("jti") or "").strip()
         token_type = str(payload.get("token_type") or "access").strip().lower()
+        token_issued_at = _parse_token_datetime(payload.get("iat"))
+        token_expires_at = _parse_token_datetime(payload.get("exp"))
         if payload.get("role") not in {None, "client"} or not client_id or token_type != "access" or not jti:
             raise credentials_error
     except JWTError as exc:
@@ -491,10 +514,18 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     cache_key = _client_cache_key(str(client_id))
     cached_client = await get_json_cache(cache_key)
     if isinstance(cached_client, dict):
+        if _is_auth_timestamp_revoked(token_issued_at, str(cached_client.get("auth_revoked_after") or "")):
+            if token_expires_at is not None:
+                await add_token_to_denylist(jti, token_type="access", client_id=str(client_id), expires_at=token_expires_at)
+            raise credentials_error
         return cached_client
 
     client = await get_client_by_id(str(client_id))
     if not client:
+        raise credentials_error
+    if _is_auth_timestamp_revoked(token_issued_at, str(client.get("auth_revoked_after") or "")):
+        if token_expires_at is not None:
+            await add_token_to_denylist(jti, token_type="access", client_id=str(client_id), expires_at=token_expires_at)
         raise credentials_error
     await ensure_client_billing(str(client_id))
     await set_json_cache(cache_key, client, AUTH_CACHE_TTL_SECONDS)
@@ -519,6 +550,7 @@ def decode_refresh_token(token: str) -> dict[str, Any]:
             "jti": jti,
             "family_id": family_id,
             "exp": payload.get("exp"),
+            "iat": payload.get("iat"),
         }
     except JWTError as exc:
         raise credentials_error from exc
@@ -791,6 +823,13 @@ async def refresh_client_session(refresh_token: str) -> dict[str, str]:
     if not record:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is not recognized.")
 
+    client = await get_client_by_id(payload["client_id"])
+    if not client:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Client account no longer exists.")
+    if _is_auth_timestamp_revoked(_parse_token_datetime(payload.get("iat")), str(client.get("auth_revoked_after") or "")):
+        await revoke_refresh_token_family(payload["family_id"], revoke_reason="credentials_updated")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is no longer valid.")
+
     if str(record.get("client_id") or "") != payload["client_id"]:
         await revoke_refresh_token_family(payload["family_id"], revoke_reason="client_mismatch")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is invalid.")
@@ -815,10 +854,6 @@ async def refresh_client_session(refresh_token: str) -> dict[str, str]:
         client_id=payload["client_id"],
         expires_at=expires_at,
     )
-
-    client = await get_client_by_id(payload["client_id"])
-    if not client:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Client account no longer exists.")
 
     return {
         "access_token": tokens["access_token"],
@@ -991,12 +1026,32 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
     }
 
 
-async def invalidate_client_auth_cache(client_id: str, phone_number: str | None = None) -> None:
+async def invalidate_client_auth_cache(
+    client_id: str,
+    phone_number: str | None = None,
+    *,
+    email: str | None = None,
+    previous_phone_number: str | None = None,
+    previous_email: str | None = None,
+) -> None:
     keys = [_client_cache_key(client_id)]
     normalized_phone = normalize_phone_number(phone_number)
     if normalized_phone:
         keys.append(_phone_cache_key(normalized_phone))
+    previous_phone = normalize_phone_number(previous_phone_number)
+    if previous_phone:
+        keys.append(_phone_cache_key(previous_phone))
+    normalized_email = (email or "").strip().lower()
+    if normalized_email:
+        keys.append(_email_cache_key(normalized_email))
+    prior_email = (previous_email or "").strip().lower()
+    if prior_email:
+        keys.append(_email_cache_key(prior_email))
     await delete_cache_values(keys)
+
+
+async def revoke_client_auth_access(client_id: str, *, revoke_reason: str = "credentials_updated") -> dict[str, Any] | None:
+    return await revoke_client_auth_sessions(client_id, revoke_reason=revoke_reason)
 
 
 async def get_current_client(token: Annotated[str, Depends(oauth2_scheme)]) -> dict[str, Any]:
