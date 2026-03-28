@@ -224,7 +224,11 @@ def extract_knowledge_file(file_bytes: bytes, filename: str | None, content_type
     if not semantic_chunks:
         raise ValueError("PDF text read nahi ho saka. Please upload a clearer PDF document.")
 
-    warning = "OCR fallback used for scanned PDF pages." if ocr_used else None
+    warning = None
+    if ocr_used:
+        warning = "OCR fallback used for scanned PDF pages."
+    elif convert_from_bytes is None or easyocr is None:
+        warning = "Scanned-image OCR fallback is currently disabled on this deployment. Text-based PDFs work best right now."
     return {
         "filename": safe_filename,
         "source_label": f"Uploaded file: {safe_filename}",
