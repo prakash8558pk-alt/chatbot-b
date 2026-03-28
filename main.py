@@ -163,6 +163,7 @@ from database import (
     list_knowledge_crawl_jobs,
     list_lead_counts_for_last_7_days,
     list_client_leads,
+    list_recent_client_leads,
     list_scheduled_tasks,
     record_knowledge_source,
     recompute_knowledge_summary,
@@ -1779,15 +1780,23 @@ def _cache_key_knowledge_overview(client_id: str) -> str:
     return f"client:{client_id}:knowledge-overview"
 
 
+_JSON_CACHE_LOCKS: dict[str, asyncio.Lock] = {}
+
+
 async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
     cached_value = await get_json_cache(key)
     if cached_value is not None:
         return cached_value
-    value = loader()
-    if inspect.isawaitable(value):
-        value = await value
-    await set_json_cache(key, value, ttl_seconds)
-    return value
+    lock = _JSON_CACHE_LOCKS.setdefault(key, asyncio.Lock())
+    async with lock:
+        cached_value = await get_json_cache(key)
+        if cached_value is not None:
+            return cached_value
+        value = loader()
+        if inspect.isawaitable(value):
+            value = await value
+        await set_json_cache(key, value, ttl_seconds)
+        return value
 
 
 async def _invalidate_client_read_caches(
@@ -2124,11 +2133,17 @@ async def _load_client_analytics(client_id: str) -> dict[str, Any]:
 
 
 async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
-    total_leads, active_sessions, knowledge_sources, recent_leads = await asyncio.gather(
+    total_leads, active_sessions, knowledge_summary, recent_leads = await asyncio.gather(
         count_client_leads(client_id),
         count_active_sessions(client_id),
-        count_knowledge_sources(client_id),
-        list_client_leads(client_id),
+        get_knowledge_summary(client_id),
+        list_recent_client_leads(client_id, limit=4),
+    )
+    if knowledge_summary is None:
+        knowledge_summary = await recompute_knowledge_summary(client_id)
+    knowledge_sources = sum(
+        int((knowledge_summary or {}).get(field) or 0)
+        for field in ("scanned_websites", "uploaded_files", "manual_entries", "internal_sops")
     )
     denominator = max(total_leads + (active_sessions * 3), 1)
     conversion_rate = min(100, round((total_leads / denominator) * 100)) if total_leads else 0
@@ -2137,7 +2152,7 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
         "active_sessions": active_sessions,
         "knowledge_sources": knowledge_sources,
         "conversion_rate": conversion_rate,
-        "recent_leads": recent_leads[:4],
+        "recent_leads": recent_leads,
     }
 
 
@@ -3488,11 +3503,13 @@ async def get_analytics(current_client: dict = Depends(get_current_client)) -> d
 
 
 @app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])
-async def get_dashboard_overview(current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
+@slowapi_limiter.limit("20/minute")
+async def get_dashboard_overview(request: Request, current_client: dict = Depends(get_current_client)) -> DashboardOverviewPayload:
+    _ = request
     await _ensure_client_access(current_client)
     payload = await _get_or_set_json_cache(
         _cache_key_client_dashboard(current_client["client_id"]),
-        READ_CACHE_SHORT_TTL_SECONDS,
+        READ_CACHE_MEDIUM_TTL_SECONDS,
         lambda: _load_dashboard_overview(current_client["client_id"]),
     )
     return DashboardOverviewPayload(**payload)

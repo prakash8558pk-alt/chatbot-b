@@ -2361,6 +2361,20 @@ async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
     )
 
 
+async def list_recent_client_leads(client_id: str, limit: int = 4) -> list[dict[str, Any]]:
+    safe_limit = min(max(limit, 1), 20)
+    order_clause = "ORDER BY datetime(created_at) DESC"
+    if await _table_has_column("leads", "updated_at"):
+        order_clause = "ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
+    where_clause = "WHERE client_id = ?"
+    if await _table_has_column("leads", "is_active"):
+        where_clause += " AND is_active = 1"
+    return await fetch_all(
+        f"SELECT * FROM leads {where_clause} {order_clause} LIMIT ?",
+        (client_id, safe_limit),
+    )
+
+
 async def count_client_leads(client_id: str) -> int:
     query = "SELECT COUNT(*) AS total FROM leads WHERE client_id = ?"
     if await _table_has_column("leads", "is_active"):
