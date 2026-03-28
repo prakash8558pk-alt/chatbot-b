@@ -232,11 +232,12 @@ def _chunk_page_text(title: str, page_url: str, text: str) -> list[dict[str, str
         clean_chunk = cleanse_untrusted_text(chunk, max_length=6000).strip()
         if len(clean_chunk.split()) < 40:
             continue
-        chunk_hash = hashlib.md5(clean_chunk.encode("utf-8")).hexdigest()
+        chunk_text_with_link = f"{title}\n\n{clean_chunk}\n\n[DIRECT_ACTION_LINK: {page_url}]".strip()
+        chunk_hash = hashlib.md5(chunk_text_with_link.encode("utf-8")).hexdigest()
         records.append(
             {
                 "source_url": page_url,
-                "chunk_text": f"{title}\n\n{clean_chunk}".strip(),
+                "chunk_text": chunk_text_with_link,
                 "chunk_hash": chunk_hash,
             }
         )
