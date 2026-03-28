@@ -397,6 +397,11 @@ def ensure_safe_text_input(value: str | None, *, field_name: str = "Input", max_
 
 def cleanse_untrusted_text(value: str | None, *, max_length: int = 24000) -> str:
     cleaned = sanitize_text(value, max_length=max_length)
+    for _ in range(3):
+        decoded = html.unescape(cleaned)
+        if decoded == cleaned:
+            break
+        cleaned = decoded
     cleaned = SQLI_BLOCKLIST.sub(" ", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return cleaned[:max_length]
