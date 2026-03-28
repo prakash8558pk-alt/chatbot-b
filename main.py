@@ -116,7 +116,6 @@ from database import (
     count_client_leads,
     count_knowledge_chunks,
     count_knowledge_sources,
-    consume_client_pdf_quota,
     close_database_resources,
     complete_scheduled_task,
     create_activity_log,
@@ -138,6 +137,8 @@ from database import (
     get_client_billing_snapshot,
     get_client_by_id,
     get_client_pdf_quota_snapshot,
+    refund_client_pdf_quota,
+    reserve_client_pdf_quota,
     get_business_profile_asset,
     get_widget_preferences,
     get_internal_sop_chunk,
@@ -180,7 +181,7 @@ from database import (
     update_widget_settings,
 )
 from env_loader import load_backend_env
-from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload
+from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload, inspect_pdf_training_payload
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
 from scraper import generate_persona_blueprint_from_website, scrape_website_to_knowledge
@@ -3791,6 +3792,8 @@ async def upload_knowledge(
     upload_warnings: list[str] = []
     quota_snapshot = await get_client_pdf_quota_snapshot(current_client["client_id"])
     updated_quota_snapshot = quota_snapshot
+    charged_text_pages = 0
+    charged_ocr_pages = 0
     quota_usage = {
         "text_processed": 0,
         "ocr_processed": 0,
@@ -3813,15 +3816,37 @@ async def upload_knowledge(
     if uploaded_file is not None:
         file_bytes = await uploaded_file.read()
         try:
+            inspection = inspect_pdf_training_payload(file_bytes, uploaded_file.filename, uploaded_file.content_type)
+            reservation = await reserve_client_pdf_quota(
+                current_client["client_id"],
+                text_pages=int(inspection.get("text_page_count") or 0),
+                ocr_pages=int(inspection.get("ocr_page_count") or 0),
+            )
+            charged_text_pages = int(reservation.get("reserved_text_pages") or 0)
+            charged_ocr_pages = int(reservation.get("reserved_ocr_pages") or 0)
+            updated_quota_snapshot = reservation.get("quota") if isinstance(reservation.get("quota"), dict) else updated_quota_snapshot
             extracted_file = await extract_pdf_training_payload(
                 file_bytes,
-                uploaded_file.filename,
-                uploaded_file.content_type,
-                text_pages_available=max(0, int(quota_snapshot["monthly_text_limit"]) - int(quota_snapshot["monthly_text_used"])),
-                ocr_pages_available=max(0, int(quota_snapshot["monthly_ocr_limit"]) - int(quota_snapshot["monthly_ocr_used"])),
+                inspection,
+                reserved_text_pages=charged_text_pages,
+                reserved_ocr_pages=charged_ocr_pages,
             )
         except ValueError as exc:
+            if charged_text_pages or charged_ocr_pages:
+                updated_quota_snapshot = await refund_client_pdf_quota(
+                    current_client["client_id"],
+                    text_pages=charged_text_pages,
+                    ocr_pages=charged_ocr_pages,
+                )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception:
+            if charged_text_pages or charged_ocr_pages:
+                updated_quota_snapshot = await refund_client_pdf_quota(
+                    current_client["client_id"],
+                    text_pages=charged_text_pages,
+                    ocr_pages=charged_ocr_pages,
+                )
+            raise
         uploaded_filename = extracted_file["filename"]
         source_type = extracted_file["source_type"]
         source_label = extracted_file["source_label"]
@@ -3832,6 +3857,16 @@ async def upload_knowledge(
             **quota_usage,
             **(extracted_file.get("quota_usage") if isinstance(extracted_file.get("quota_usage"), dict) else {}),
         }
+        unused_text_pages = max(0, charged_text_pages - int(quota_usage.get("text_processed") or 0))
+        unused_ocr_pages = max(0, charged_ocr_pages - int(quota_usage.get("ocr_processed") or 0))
+        if unused_text_pages or unused_ocr_pages:
+            updated_quota_snapshot = await refund_client_pdf_quota(
+                current_client["client_id"],
+                text_pages=unused_text_pages,
+                ocr_pages=unused_ocr_pages,
+            )
+            charged_text_pages -= unused_text_pages
+            charged_ocr_pages -= unused_ocr_pages
         extracted_text = (
             f"{extracted_file['source_label']}\n\n"
             f"{extracted_file['text']}\n\n"
@@ -3851,21 +3886,14 @@ async def upload_knowledge(
         extracted_text = f"Knowledge reference from {asset_url}"
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Knowledge payload empty. Provide text, a source URL, or a file.")
-    await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
-    if uploaded_file is not None:
-        updated_quota_snapshot = await consume_client_pdf_quota(
-            current_client["client_id"],
-            text_pages=int(quota_usage.get("text_processed") or 0),
-            ocr_pages=int(quota_usage.get("ocr_processed") or 0),
-        )
-    logger.debug(
-        "Knowledge upload accepted content_type=%s client_id=%s source_type=%s",
-        content_type or "missing",
-        current_client["client_id"],
-        source_type,
-    )
-
     try:
+        await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
+        logger.debug(
+            "Knowledge upload accepted content_type=%s client_id=%s source_type=%s",
+            content_type or "missing",
+            current_client["client_id"],
+            source_type,
+        )
         queued = enqueue_knowledge_embed_job(
             client_id=current_client["client_id"],
             phone_number=current_client.get("phone_number"),
@@ -3885,8 +3913,20 @@ async def upload_knowledge(
             "warning": " ".join(["Knowledge file queued for AI sync in the background.", *upload_warnings]).strip(),
         }
     except HTTPException:
+        if charged_text_pages or charged_ocr_pages:
+            await refund_client_pdf_quota(
+                current_client["client_id"],
+                text_pages=charged_text_pages,
+                ocr_pages=charged_ocr_pages,
+            )
         raise
     except Exception as exc:  # noqa: BLE001
+        if charged_text_pages or charged_ocr_pages:
+            await refund_client_pdf_quota(
+                current_client["client_id"],
+                text_pages=charged_text_pages,
+                ocr_pages=charged_ocr_pages,
+            )
         logger.exception("Knowledge queue enqueue failed for client %s.", current_client["client_id"])
         raise HTTPException(status_code=500, detail="Knowledge save failed before background sync could start.") from exc
 

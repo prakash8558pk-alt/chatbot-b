@@ -29,6 +29,8 @@ TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 REMOTE_DB_TIMEOUT_SECONDS = float(os.getenv("REMOTE_DB_TIMEOUT_SECONDS", "12"))
 
 DB_INIT_LOCK = Lock()
+PDF_QUOTA_LOCKS_GUARD = Lock()
+PDF_QUOTA_LOCKS: dict[str, Lock] = {}
 REMOTE_CLIENT = None
 SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["bcrypt"], deprecated="auto")
 DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "prnk8p@gmail.com")
@@ -1347,6 +1349,65 @@ async def get_client_pdf_quota_snapshot(client_id: str) -> dict[str, Any]:
         "monthly_ocr_used": int(snapshot.get("monthly_ocr_used") or 0),
         "quota_reset_date": snapshot.get("quota_reset_date"),
     }
+
+
+async def _get_pdf_quota_lock(client_id: str) -> Lock:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    async with PDF_QUOTA_LOCKS_GUARD:
+        lock = PDF_QUOTA_LOCKS.get(safe_client_id)
+        if lock is None:
+            lock = Lock()
+            PDF_QUOTA_LOCKS[safe_client_id] = lock
+        return lock
+
+
+async def reserve_client_pdf_quota(client_id: str, *, text_pages: int, ocr_pages: int) -> dict[str, Any]:
+    lock = await _get_pdf_quota_lock(client_id)
+    async with lock:
+        snapshot = await get_client_pdf_quota_snapshot(client_id)
+        available_text = max(0, int(snapshot["monthly_text_limit"]) - int(snapshot["monthly_text_used"]))
+        available_ocr = max(0, int(snapshot["monthly_ocr_limit"]) - int(snapshot["monthly_ocr_used"]))
+        reserved_text = min(max(text_pages, 0), available_text)
+        reserved_ocr = min(max(ocr_pages, 0), available_ocr)
+        if reserved_text or reserved_ocr:
+            await execute(
+                """
+                UPDATE client_billing
+                SET monthly_text_used = ?,
+                    monthly_ocr_used = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE client_id = ?
+                """,
+                (
+                    int(snapshot["monthly_text_used"]) + reserved_text,
+                    int(snapshot["monthly_ocr_used"]) + reserved_ocr,
+                    client_id,
+                ),
+            )
+        return {
+            "reserved_text_pages": reserved_text,
+            "reserved_ocr_pages": reserved_ocr,
+            "quota": await get_client_pdf_quota_snapshot(client_id),
+        }
+
+
+async def refund_client_pdf_quota(client_id: str, *, text_pages: int, ocr_pages: int) -> dict[str, Any]:
+    lock = await _get_pdf_quota_lock(client_id)
+    async with lock:
+        snapshot = await get_client_pdf_quota_snapshot(client_id)
+        next_text_used = max(0, int(snapshot["monthly_text_used"]) - max(text_pages, 0))
+        next_ocr_used = max(0, int(snapshot["monthly_ocr_used"]) - max(ocr_pages, 0))
+        await execute(
+            """
+            UPDATE client_billing
+            SET monthly_text_used = ?,
+                monthly_ocr_used = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE client_id = ?
+            """,
+            (next_text_used, next_ocr_used, client_id),
+        )
+        return await get_client_pdf_quota_snapshot(client_id)
 
 
 async def consume_client_pdf_quota(client_id: str, *, text_pages: int, ocr_pages: int) -> dict[str, Any]:
