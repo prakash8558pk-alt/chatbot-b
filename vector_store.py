@@ -21,19 +21,31 @@ if os.getenv("UPSTASH_VECTOR_REST_URL") and os.getenv("UPSTASH_VECTOR_REST_TOKEN
     )
 
 
-def chunk_text(text: str, chunk_size: int = 1200, overlap: int = 200) -> list[str]:
-    cleaned = " ".join(text.split())
-    if not cleaned:
+def chunk_text(text: str, chunk_size: int = 450, overlap: int = 80) -> list[str]:
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
         return []
+
+    paragraphs = [part.strip() for part in normalized.split("\n\n") if part.strip()]
+    if not paragraphs:
+        paragraphs = [" ".join(normalized.split())]
+
     chunks: list[str] = []
-    start = 0
-    while start < len(cleaned):
-        end = min(len(cleaned), start + chunk_size)
-        chunks.append(cleaned[start:end])
-        if end == len(cleaned):
-            break
-        start = max(0, end - overlap)
-    return chunks
+    current_parts: list[str] = []
+    current_words = 0
+    for paragraph in paragraphs:
+        paragraph_words = len(paragraph.split())
+        if current_parts and current_words + paragraph_words > chunk_size:
+            chunks.append("\n\n".join(current_parts).strip())
+            overlap_text = " ".join(" ".join(current_parts).split()[-overlap:]).strip()
+            current_parts = [overlap_text, paragraph] if overlap_text else [paragraph]
+            current_words = len(" ".join(current_parts).split())
+            continue
+        current_parts.append(paragraph)
+        current_words += paragraph_words
+    if current_parts:
+        chunks.append("\n\n".join(current_parts).strip())
+    return [chunk for chunk in chunks if chunk]
 
 
 async def create_embedding(text: str) -> list[float]:

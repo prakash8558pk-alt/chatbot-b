@@ -3779,6 +3779,9 @@ async def upload_knowledge(
         uploaded_filename = extracted_file["filename"]
         source_type = extracted_file["source_type"]
         source_label = extracted_file["source_label"]
+        extracted_warning = sanitize_text(extracted_file.get("warning"), max_length=240)
+        if extracted_warning:
+            upload_warnings.append(extracted_warning)
         extracted_text = (
             f"{extracted_file['source_label']}\n\n"
             f"{extracted_file['text']}\n\n"
