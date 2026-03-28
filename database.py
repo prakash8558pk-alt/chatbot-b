@@ -40,6 +40,9 @@ PLAN_PRICES = {
     "pro": 199,
     "agency": 499,
 }
+PDF_MONTHLY_TEXT_LIMIT_DEFAULT = 50
+PDF_MONTHLY_OCR_LIMIT_DEFAULT = 10
+PDF_QUOTA_RESET_DAYS = 30
 PLAN_CODE_ALIASES = {
     "free": "trial",
     "trial": "trial",
@@ -90,6 +93,11 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("knowledge_chunks", "sop_priority"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_priority TEXT NOT NULL DEFAULT 'medium'",
     ("knowledge_chunks", "sop_expires_at"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_expires_at TEXT",
     ("knowledge_chunks", "archived_at"): "ALTER TABLE knowledge_chunks ADD COLUMN archived_at TEXT",
+    ("client_billing", "monthly_text_limit"): f"ALTER TABLE client_billing ADD COLUMN monthly_text_limit INTEGER NOT NULL DEFAULT {PDF_MONTHLY_TEXT_LIMIT_DEFAULT}",
+    ("client_billing", "monthly_text_used"): "ALTER TABLE client_billing ADD COLUMN monthly_text_used INTEGER NOT NULL DEFAULT 0",
+    ("client_billing", "monthly_ocr_limit"): f"ALTER TABLE client_billing ADD COLUMN monthly_ocr_limit INTEGER NOT NULL DEFAULT {PDF_MONTHLY_OCR_LIMIT_DEFAULT}",
+    ("client_billing", "monthly_ocr_used"): "ALTER TABLE client_billing ADD COLUMN monthly_ocr_used INTEGER NOT NULL DEFAULT 0",
+    ("client_billing", "quota_reset_date"): "ALTER TABLE client_billing ADD COLUMN quota_reset_date TEXT",
 }
 
 
@@ -803,6 +811,11 @@ async def init_db() -> None:
             trial_ends_at TEXT,
             current_period_start TEXT,
             current_period_end TEXT,
+            monthly_text_limit INTEGER NOT NULL DEFAULT 50,
+            monthly_text_used INTEGER NOT NULL DEFAULT 0,
+            monthly_ocr_limit INTEGER NOT NULL DEFAULT 10,
+            monthly_ocr_used INTEGER NOT NULL DEFAULT 0,
+            quota_reset_date TEXT,
             payment_required INTEGER NOT NULL DEFAULT 0,
             access_blocked INTEGER NOT NULL DEFAULT 0,
             blocked_reason TEXT,
@@ -812,6 +825,23 @@ async def init_db() -> None:
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
         """
+    )
+    await _ensure_column("client_billing", "monthly_text_limit")
+    await _ensure_column("client_billing", "monthly_text_used")
+    await _ensure_column("client_billing", "monthly_ocr_limit")
+    await _ensure_column("client_billing", "monthly_ocr_used")
+    await _ensure_column("client_billing", "quota_reset_date")
+    reset_default_iso = _to_iso(_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS))
+    await execute(
+        """
+        UPDATE client_billing
+        SET quota_reset_date = COALESCE(quota_reset_date, ?),
+            monthly_text_limit = COALESCE(monthly_text_limit, ?),
+            monthly_text_used = COALESCE(monthly_text_used, 0),
+            monthly_ocr_limit = COALESCE(monthly_ocr_limit, ?),
+            monthly_ocr_used = COALESCE(monthly_ocr_used, 0)
+        """,
+        (reset_default_iso, PDF_MONTHLY_TEXT_LIMIT_DEFAULT, PDF_MONTHLY_OCR_LIMIT_DEFAULT),
     )
     await execute(
         """
@@ -1193,6 +1223,11 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "active_until": _to_iso(active_until),
         "plan_price_inr": PLAN_PRICES.get(normalized_plan_code, 0),
         "leads_limit": get_plan_leads_limit(normalized_plan_code),
+        "monthly_text_limit": int((row or {}).get("monthly_text_limit") or PDF_MONTHLY_TEXT_LIMIT_DEFAULT),
+        "monthly_text_used": int((row or {}).get("monthly_text_used") or 0),
+        "monthly_ocr_limit": int((row or {}).get("monthly_ocr_limit") or PDF_MONTHLY_OCR_LIMIT_DEFAULT),
+        "monthly_ocr_used": int((row or {}).get("monthly_ocr_used") or 0),
+        "quota_reset_date": (row or {}).get("quota_reset_date") or _to_iso(now + timedelta(days=PDF_QUOTA_RESET_DAYS)),
     }
 
 
@@ -1202,6 +1237,7 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
         return _build_billing_snapshot(existing)
     trial_started_at = _utc_now()
     trial_ends_at = trial_started_at + timedelta(days=TRIAL_DAYS)
+    quota_reset_date = trial_started_at + timedelta(days=PDF_QUOTA_RESET_DAYS)
     await execute(
         """
         INSERT INTO client_billing (
@@ -1210,14 +1246,26 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
             billing_status,
             trial_started_at,
             trial_ends_at,
+            monthly_text_limit,
+            monthly_text_used,
+            monthly_ocr_limit,
+            monthly_ocr_used,
+            quota_reset_date,
             payment_required,
             access_blocked,
             approved_months,
             updated_at
         )
-        VALUES (?, 'trial', 'trial_active', ?, ?, 0, 0, 0, CURRENT_TIMESTAMP)
+        VALUES (?, 'trial', 'trial_active', ?, ?, ?, 0, ?, 0, ?, 0, 0, 0, CURRENT_TIMESTAMP)
         """,
-        (client_id, _to_iso(trial_started_at), _to_iso(trial_ends_at)),
+        (
+            client_id,
+            _to_iso(trial_started_at),
+            _to_iso(trial_ends_at),
+            PDF_MONTHLY_TEXT_LIMIT_DEFAULT,
+            PDF_MONTHLY_OCR_LIMIT_DEFAULT,
+            _to_iso(quota_reset_date),
+        ),
     )
     created = await get_client_billing(client_id)
     return _build_billing_snapshot(created)
@@ -1260,6 +1308,62 @@ async def sync_client_billing_state(client_id: str) -> dict[str, Any]:
         subscription_status = "payment_due"
     await update_subscription_status(client_id, subscription_status)
     return snapshot
+
+
+async def get_client_pdf_quota_snapshot(client_id: str) -> dict[str, Any]:
+    existing = await get_client_billing(client_id)
+    if not existing:
+        await ensure_client_billing(client_id)
+        existing = await get_client_billing(client_id)
+    if not existing:
+        return {
+            "monthly_text_limit": PDF_MONTHLY_TEXT_LIMIT_DEFAULT,
+            "monthly_text_used": 0,
+            "monthly_ocr_limit": PDF_MONTHLY_OCR_LIMIT_DEFAULT,
+            "monthly_ocr_used": 0,
+            "quota_reset_date": _to_iso(_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS)),
+        }
+    quota_reset_date = _parse_datetime(existing.get("quota_reset_date")) or (_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS))
+    now = _utc_now()
+    if quota_reset_date <= now:
+        next_reset = now + timedelta(days=PDF_QUOTA_RESET_DAYS)
+        await execute(
+            """
+            UPDATE client_billing
+            SET monthly_text_used = 0,
+                monthly_ocr_used = 0,
+                quota_reset_date = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE client_id = ?
+            """,
+            (_to_iso(next_reset), client_id),
+        )
+        existing = await get_client_billing(client_id) or existing
+    snapshot = _build_billing_snapshot(existing)
+    return {
+        "monthly_text_limit": int(snapshot.get("monthly_text_limit") or PDF_MONTHLY_TEXT_LIMIT_DEFAULT),
+        "monthly_text_used": int(snapshot.get("monthly_text_used") or 0),
+        "monthly_ocr_limit": int(snapshot.get("monthly_ocr_limit") or PDF_MONTHLY_OCR_LIMIT_DEFAULT),
+        "monthly_ocr_used": int(snapshot.get("monthly_ocr_used") or 0),
+        "quota_reset_date": snapshot.get("quota_reset_date"),
+    }
+
+
+async def consume_client_pdf_quota(client_id: str, *, text_pages: int, ocr_pages: int) -> dict[str, Any]:
+    snapshot = await get_client_pdf_quota_snapshot(client_id)
+    next_text_used = min(int(snapshot["monthly_text_limit"]), int(snapshot["monthly_text_used"]) + max(text_pages, 0))
+    next_ocr_used = min(int(snapshot["monthly_ocr_limit"]), int(snapshot["monthly_ocr_used"]) + max(ocr_pages, 0))
+    await execute(
+        """
+        UPDATE client_billing
+        SET monthly_text_used = ?,
+            monthly_ocr_used = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (next_text_used, next_ocr_used, client_id),
+    )
+    return await get_client_pdf_quota_snapshot(client_id)
 
 
 async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dict[str, Any]:

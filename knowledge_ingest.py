@@ -1,8 +1,12 @@
+import base64
 import html
+import os
 import re
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+from openai import AsyncOpenAI
 
 try:
     import fitz  # type: ignore[import-not-found]
@@ -31,6 +35,7 @@ _MULTISPACE_SPLIT_RE = re.compile(r"\s{2,}")
 _LINE_ENDS_SENTENCE_RE = re.compile(r"[.!?:)]$")
 _TABLE_LIKE_RE = re.compile(r"\S+\s{2,}\S+")
 _OCR_READER = None
+openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
 
 
 def _clean_filename(filename: str | None) -> str:
@@ -182,6 +187,39 @@ def _ocr_pdf_page(file_bytes: bytes, page_number: int) -> str:
     return "\n".join(page_fragments).strip()
 
 
+async def _ocr_pdf_page_with_openai(page: Any) -> str:
+    if openai_client is None:
+        return ""
+    try:
+        pixmap = page.get_pixmap(dpi=180, alpha=False)
+        image_bytes = pixmap.tobytes("png")
+    except Exception:
+        return ""
+    image_b64 = base64.b64encode(image_bytes).decode("ascii")
+    try:
+        response = await openai_client.chat.completions.create(
+            model="gpt-4o-mini",
+            temperature=0,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Extract readable text from this scanned PDF page. Preserve headings, columns, and labels as best as possible. Return only the extracted text.",
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "Extract the text from this PDF page image. Return only plain text."},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{image_b64}"}},
+                    ],
+                },
+            ],
+            max_tokens=1200,
+        )
+    except Exception:
+        return ""
+    return str(response.choices[0].message.content or "").strip() if response.choices else ""
+
+
 def _extract_pdf_pages(file_bytes: bytes) -> tuple[list[str], bool]:
     if fitz is None:
         raise ValueError("PDF parser is not configured on the server.")
@@ -263,4 +301,86 @@ def extract_knowledge_file(file_bytes: bytes, filename: str | None, content_type
         "text": "\n\n".join(semantic_chunks),
         "chunks": semantic_chunks,
         "warning": warning,
+    }
+
+
+async def extract_pdf_training_payload(
+    file_bytes: bytes,
+    filename: str | None,
+    content_type: str | None,
+    *,
+    text_pages_available: int,
+    ocr_pages_available: int,
+) -> dict[str, Any]:
+    safe_filename = _clean_filename(filename)
+    extension = Path(safe_filename).suffix.lower()
+    normalized_content_type = (content_type or "").strip().lower()
+    if extension != ".pdf" or normalized_content_type not in {"application/pdf", "application/x-pdf", ""}:
+        raise ValueError("Sirf PDF files allowed hain.")
+    if len(file_bytes) > MAX_KNOWLEDGE_UPLOAD_BYTES:
+        raise ValueError("PDF file size must be 10MB or smaller.")
+    if fitz is None:
+        raise ValueError("PDF parser is not configured on the server.")
+
+    text_used = 0
+    ocr_used = 0
+    skipped_text_pages = 0
+    skipped_ocr_pages = 0
+    ocr_used_openai = False
+    warnings: list[str] = []
+    page_texts: list[str] = []
+    document = fitz.open(stream=file_bytes, filetype="pdf")
+    try:
+        total_pages = document.page_count
+        for page_index in range(total_pages):
+            page_number = page_index + 1
+            page = document.load_page(page_index)
+            extracted = _normalize_page_text(page.get_text("text"))
+            if len(re.sub(r"\s+", "", extracted)) >= MIN_DIRECT_TEXT_LENGTH:
+                if text_used < text_pages_available:
+                    text_used += 1
+                    page_texts.append(f"Page {page_number}\n{extracted}".strip())
+                else:
+                    skipped_text_pages += 1
+                continue
+
+            if ocr_used < ocr_pages_available:
+                ocr_text = _normalize_page_text(await _ocr_pdf_page_with_openai(page))
+                if not ocr_text:
+                    ocr_text = _normalize_page_text(_ocr_pdf_page(file_bytes, page_number))
+                if ocr_text:
+                    ocr_used += 1
+                    ocr_used_openai = True
+                    page_texts.append(f"Page {page_number}\n{ocr_text}".strip())
+                    continue
+            skipped_ocr_pages += 1
+    finally:
+        document.close()
+
+    combined_text = "\n\n".join(page_texts).strip()
+    if not combined_text:
+        raise ValueError("PDF process nahi ho saka. Quota exhausted ya readable text unavailable.")
+    semantic_chunks = _semantic_chunk_text(combined_text)
+    if not semantic_chunks:
+        raise ValueError("PDF text read nahi ho saka. Please upload a clearer PDF document.")
+    if ocr_used_openai:
+        warnings.append("Smart OCR used on scanned PDF pages.")
+    if skipped_text_pages or skipped_ocr_pages:
+        warnings.append(f"Quota reached. Only {text_used + ocr_used} pages were processed. Upgrade to process more.")
+    return {
+        "filename": safe_filename,
+        "source_label": f"Uploaded file: {safe_filename}",
+        "source_type": "pdf",
+        "content_type": "application/pdf",
+        "text": "\n\n".join(semantic_chunks),
+        "chunks": semantic_chunks,
+        "warning": " ".join(warnings).strip() or None,
+        "quota_usage": {
+            "text_processed": text_used,
+            "ocr_processed": ocr_used,
+            "text_skipped": skipped_text_pages,
+            "ocr_skipped": skipped_ocr_pages,
+            "total_pages": text_used + ocr_used + skipped_text_pages + skipped_ocr_pages,
+            "processed_pages": text_used + ocr_used,
+        },
     }

@@ -116,6 +116,7 @@ from database import (
     count_client_leads,
     count_knowledge_chunks,
     count_knowledge_sources,
+    consume_client_pdf_quota,
     close_database_resources,
     complete_scheduled_task,
     create_activity_log,
@@ -136,6 +137,7 @@ from database import (
     get_business_profile,
     get_client_billing_snapshot,
     get_client_by_id,
+    get_client_pdf_quota_snapshot,
     get_business_profile_asset,
     get_widget_preferences,
     get_internal_sop_chunk,
@@ -178,7 +180,7 @@ from database import (
     update_widget_settings,
 )
 from env_loader import load_backend_env
-from knowledge_ingest import extract_knowledge_file
+from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
 from scraper import generate_persona_blueprint_from_website, scrape_website_to_knowledge
@@ -353,6 +355,17 @@ def _clean_knowledge_chunk_text(value: str | None) -> str:
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
     return cleaned.strip()
+
+
+def _build_pdf_quota_payload(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    data = snapshot or {}
+    return {
+        "monthly_text_limit": int(data.get("monthly_text_limit") or 0),
+        "monthly_text_used": int(data.get("monthly_text_used") or 0),
+        "monthly_ocr_limit": int(data.get("monthly_ocr_limit") or 0),
+        "monthly_ocr_used": int(data.get("monthly_ocr_used") or 0),
+        "quota_reset_date": data.get("quota_reset_date"),
+    }
 
 
 def _ensure_request_size_within_limit(request: Request, *, max_bytes: int, raw_body: bytes | None = None) -> None:
@@ -1863,6 +1876,23 @@ async def _load_knowledge_overview(client_id: str) -> dict[str, Any]:
             }
             for item in recent_activity
         ],
+    }
+
+
+def _build_pdf_quota_response(snapshot: dict[str, Any] | None) -> dict[str, Any]:
+    data = snapshot or {}
+    text_limit = int(data.get("monthly_text_limit") or 0)
+    text_used = int(data.get("monthly_text_used") or 0)
+    ocr_limit = int(data.get("monthly_ocr_limit") or 0)
+    ocr_used = int(data.get("monthly_ocr_used") or 0)
+    return {
+        "monthly_text_limit": text_limit,
+        "monthly_text_used": text_used,
+        "monthly_text_remaining": max(text_limit - text_used, 0),
+        "monthly_ocr_limit": ocr_limit,
+        "monthly_ocr_used": ocr_used,
+        "monthly_ocr_remaining": max(ocr_limit - ocr_used, 0),
+        "quota_reset_date": sanitize_text(data.get("quota_reset_date"), max_length=80) or None,
     }
 
 
@@ -3759,6 +3789,16 @@ async def upload_knowledge(
     source_label = asset_url or "manual-entry"
     uploaded_filename: str | None = None
     upload_warnings: list[str] = []
+    quota_snapshot = await get_client_pdf_quota_snapshot(current_client["client_id"])
+    updated_quota_snapshot = quota_snapshot
+    quota_usage = {
+        "text_processed": 0,
+        "ocr_processed": 0,
+        "text_skipped": 0,
+        "ocr_skipped": 0,
+        "total_pages": 0,
+        "processed_pages": 0,
+    }
 
     if not (raw_text or "").strip() and uploaded_file is None:
         logger.warning(
@@ -3773,7 +3813,13 @@ async def upload_knowledge(
     if uploaded_file is not None:
         file_bytes = await uploaded_file.read()
         try:
-            extracted_file = extract_knowledge_file(file_bytes, uploaded_file.filename, uploaded_file.content_type)
+            extracted_file = await extract_pdf_training_payload(
+                file_bytes,
+                uploaded_file.filename,
+                uploaded_file.content_type,
+                text_pages_available=max(0, int(quota_snapshot["monthly_text_limit"]) - int(quota_snapshot["monthly_text_used"])),
+                ocr_pages_available=max(0, int(quota_snapshot["monthly_ocr_limit"]) - int(quota_snapshot["monthly_ocr_used"])),
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         uploaded_filename = extracted_file["filename"]
@@ -3782,6 +3828,10 @@ async def upload_knowledge(
         extracted_warning = sanitize_text(extracted_file.get("warning"), max_length=240)
         if extracted_warning:
             upload_warnings.append(extracted_warning)
+        quota_usage = {
+            **quota_usage,
+            **(extracted_file.get("quota_usage") if isinstance(extracted_file.get("quota_usage"), dict) else {}),
+        }
         extracted_text = (
             f"{extracted_file['source_label']}\n\n"
             f"{extracted_file['text']}\n\n"
@@ -3802,6 +3852,12 @@ async def upload_knowledge(
     if not extracted_text:
         raise HTTPException(status_code=400, detail="Knowledge payload empty. Provide text, a source URL, or a file.")
     await _enforce_knowledge_quota(current_client["client_id"], extracted_text)
+    if uploaded_file is not None:
+        updated_quota_snapshot = await consume_client_pdf_quota(
+            current_client["client_id"],
+            text_pages=int(quota_usage.get("text_processed") or 0),
+            ocr_pages=int(quota_usage.get("ocr_processed") or 0),
+        )
     logger.debug(
         "Knowledge upload accepted content_type=%s client_id=%s source_type=%s",
         content_type or "missing",
@@ -3824,6 +3880,8 @@ async def upload_knowledge(
             "uploaded_filename": uploaded_filename,
             "source_type": source_type,
             "indexed_chunks": 0,
+            "quota": _build_pdf_quota_payload(updated_quota_snapshot),
+            "quota_usage": quota_usage,
             "warning": " ".join(["Knowledge file queued for AI sync in the background.", *upload_warnings]).strip(),
         }
     except HTTPException:
@@ -3969,7 +4027,14 @@ async def get_file_knowledge(
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
-    return await list_file_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search)
+    items_payload, quota_snapshot = await asyncio.gather(
+        list_file_knowledge_chunks(current_client["client_id"], page=page, per_page=per_page, search=search),
+        get_client_pdf_quota_snapshot(current_client["client_id"]),
+    )
+    return {
+        **items_payload,
+        "quota": _build_pdf_quota_payload(quota_snapshot),
+    }
 
 
 @app.put("/api/client/knowledge/manual/{chunk_id}", dependencies=[Depends(rate_limit_request)])
