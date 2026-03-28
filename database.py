@@ -95,6 +95,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("knowledge_chunks", "sop_priority"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_priority TEXT NOT NULL DEFAULT 'medium'",
     ("knowledge_chunks", "sop_expires_at"): "ALTER TABLE knowledge_chunks ADD COLUMN sop_expires_at TEXT",
     ("knowledge_chunks", "archived_at"): "ALTER TABLE knowledge_chunks ADD COLUMN archived_at TEXT",
+    ("knowledge_chunks", "chunk_hash"): "ALTER TABLE knowledge_chunks ADD COLUMN chunk_hash TEXT",
     ("client_billing", "monthly_text_limit"): f"ALTER TABLE client_billing ADD COLUMN monthly_text_limit INTEGER NOT NULL DEFAULT {PDF_MONTHLY_TEXT_LIMIT_DEFAULT}",
     ("client_billing", "monthly_text_used"): "ALTER TABLE client_billing ADD COLUMN monthly_text_used INTEGER NOT NULL DEFAULT 0",
     ("client_billing", "monthly_ocr_limit"): f"ALTER TABLE client_billing ADD COLUMN monthly_ocr_limit INTEGER NOT NULL DEFAULT {PDF_MONTHLY_OCR_LIMIT_DEFAULT}",
@@ -601,6 +602,7 @@ async def init_db() -> None:
     await _ensure_column("knowledge_chunks", "sop_priority")
     await _ensure_column("knowledge_chunks", "sop_expires_at")
     await _ensure_column("knowledge_chunks", "archived_at")
+    await _ensure_column("knowledge_chunks", "chunk_hash")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -621,6 +623,7 @@ async def init_db() -> None:
             source_url TEXT,
             source_type TEXT NOT NULL DEFAULT 'manual',
             chunk_text TEXT NOT NULL,
+            chunk_hash TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
@@ -643,6 +646,13 @@ async def init_db() -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_client_source_type_created_at
         ON knowledge_chunks (client_id, source_type, created_at DESC)
+        """
+    )
+    await execute(
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_chunks_client_chunk_hash_unique
+        ON knowledge_chunks (client_id, chunk_hash)
+        WHERE chunk_hash IS NOT NULL AND trim(chunk_hash) <> ''
         """
     )
     await execute(
@@ -2887,6 +2897,17 @@ async def update_knowledge_crawl_job(
     return await fetch_one("SELECT * FROM knowledge_crawl_jobs WHERE id = ?", (job_id,))
 
 
+async def get_knowledge_crawl_job(client_id: str, job_id: str) -> dict[str, Any] | None:
+    return await fetch_one(
+        """
+        SELECT *
+        FROM knowledge_crawl_jobs
+        WHERE id = ? AND client_id = ?
+        """,
+        (sanitize_text(job_id, max_length=64) or "", sanitize_text(client_id, max_length=64) or ""),
+    )
+
+
 async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dict[str, Any]]:
     safe_limit = min(max(limit, 1), 100)
     return await fetch_all(
@@ -2899,6 +2920,58 @@ async def list_knowledge_crawl_jobs(client_id: str, limit: int = 20) -> list[dic
         """,
         (client_id, safe_limit),
     )
+
+
+async def create_knowledge_chunks_deduped(
+    client_id: str,
+    source_type: str,
+    records: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    normalized_source_type = sanitize_text(source_type, max_length=50) or "scrape"
+    created_chunks: list[dict[str, Any]] = []
+    for record in records:
+        normalized_chunk_text = sanitize_text(record.get("chunk_text"), max_length=6000)
+        normalized_source_url = _normalize_text(record.get("source_url"), max_length=1000)
+        normalized_chunk_hash = _normalize_text(record.get("chunk_hash"), max_length=64)
+        if not normalized_chunk_text or not normalized_chunk_hash:
+            continue
+        chunk_id = str(uuid.uuid4())
+        rows_changed = await execute(
+            """
+            INSERT OR IGNORE INTO knowledge_chunks (
+                id,
+                client_id,
+                source_url,
+                source_type,
+                chunk_text,
+                chunk_hash,
+                created_at,
+                updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            """,
+            (
+                chunk_id,
+                client_id,
+                normalized_source_url,
+                normalized_source_type,
+                normalized_chunk_text,
+                normalized_chunk_hash,
+            ),
+        )
+        if not rows_changed:
+            continue
+        created_chunks.append(
+            {
+                "id": chunk_id,
+                "client_id": client_id,
+                "source_url": normalized_source_url,
+                "source_type": normalized_source_type,
+                "chunk_text": normalized_chunk_text,
+                "chunk_hash": normalized_chunk_hash,
+            }
+        )
+    return created_chunks
 
 
 async def get_business_profile(client_id: str, owner_user_id: str | None = None) -> dict[str, Any] | None:

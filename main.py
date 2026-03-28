@@ -137,6 +137,7 @@ from database import (
     get_client_billing_snapshot,
     get_client_by_id,
     get_client_pdf_quota_snapshot,
+    get_knowledge_crawl_job,
     refund_client_pdf_quota,
     reserve_client_pdf_quota,
     get_business_profile_asset,
@@ -182,9 +183,11 @@ from database import (
 )
 from env_loader import load_backend_env
 from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload, inspect_pdf_training_payload
+from knowledge_crawl_queue import close_knowledge_crawl_workers, enqueue_knowledge_crawl_job, queue_available as knowledge_crawl_queue_available, start_knowledge_crawl_workers
+from knowledge_crawl_service import process_knowledge_crawl_job
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
-from scraper import generate_persona_blueprint_from_website, scrape_website_to_knowledge
+from scraper import generate_persona_blueprint_from_website
 from security import (
     cleanse_untrusted_text,
     ensure_safe_filename,
@@ -1499,6 +1502,7 @@ async def lifespan(_: FastAPI):
             await init_db()
             await start_crm_delivery_workers()
             await start_knowledge_sync_workers()
+            await start_knowledge_crawl_workers(process_knowledge_crawl_job)
             if not SCHEDULER.running:
                 SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
                 SCHEDULER.add_job(_archive_expired_internal_sops_job, "interval", minutes=30, id="archive-expired-internal-sops", replace_existing=True)
@@ -1519,6 +1523,7 @@ async def lifespan(_: FastAPI):
     if SCHEDULER.running:
         SCHEDULER.shutdown(wait=False)
     await close_crm_delivery_workers()
+    await close_knowledge_crawl_workers()
     await close_knowledge_sync_workers()
     await close_redis_connection()
     await close_database_resources()
@@ -2160,55 +2165,14 @@ async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
 
 
 async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, phone_number: str | None) -> None:
-    if not KNOWLEDGE_CRAWLER_ENABLED:
-        await update_knowledge_crawl_job(
-            job_id,
-            status="disabled",
-            summary="Knowledge crawler is disabled for this deployment.",
-        )
-        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body="Knowledge crawler is disabled for this deployment.")
-        return
-    try:
-        result = await scrape_website_to_knowledge(client_id, safe_url or "")
-        await upsert_knowledge_base_item(
-            client_id,
-            result.get("source") or safe_url or "",
-            result.get("detected_category", "generic"),
-            result,
-        )
-        if result.get("indexed_chunks", 0):
-            await record_knowledge_source(client_id, "scrape", safe_url or "")
-            preview = sanitize_text(result.get("capture_preview"), max_length=260)
-            summary = f"Detected: {result.get('detected_category', 'generic')}. Indexed {result['indexed_chunks']} high-signal chunk(s)."
-            if preview:
-                summary = f"{summary} {preview}"
-            await update_knowledge_crawl_job(
-                job_id,
-                status="success",
-                summary=summary,
-            )
-            await recompute_knowledge_summary(client_id)
-            await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=summary)
-            await _invalidate_client_read_caches(client_id, phone_number=phone_number)
-        else:
-            skipped_summary = f"Detected: {result.get('detected_category', 'generic')}. No useful knowledge chunks were extracted."
-            await update_knowledge_crawl_job(
-                job_id,
-                status="skipped",
-                summary=skipped_summary,
-            )
-            await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=skipped_summary)
-    except HTTPException as exc:
-        await update_knowledge_crawl_job(
-            job_id,
-            status="skipped" if exc.status_code < 500 else "failed",
-            summary=str(exc.detail),
-        )
-        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body=str(exc.detail))
-    except Exception:  # noqa: BLE001
-        logger.exception("Background crawl failed for client %s url %s.", client_id, safe_url)
-        await update_knowledge_crawl_job(job_id, status="failed", summary="Crawler failed unexpectedly.")
-        await _record_knowledge_activity(client_id, activity_type="Website Scan", source_label=safe_url or "Website", body="Crawler failed unexpectedly.")
+    await process_knowledge_crawl_job(
+        {
+            "job_id": job_id,
+            "client_id": client_id,
+            "source_url": safe_url,
+            "phone_number": phone_number,
+        }
+    )
 
 
 async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
@@ -3937,26 +3901,31 @@ async def scrape_knowledge(payload: ScrapePayload, current_client: dict = Depend
     if not KNOWLEDGE_CRAWLER_ENABLED:
         raise HTTPException(status_code=410, detail="Knowledge crawler has been disabled. Use file upload or manual knowledge instead.")
     safe_url = _validate_admin_text(payload.url, field_name="Target website URL", max_length=1000)
+    if not knowledge_crawl_queue_available():
+        raise HTTPException(status_code=503, detail="Knowledge crawl queue is not configured.")
     try:
         job = await create_knowledge_crawl_job(current_client["client_id"], safe_url or "")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    asyncio.create_task(
-        _run_knowledge_crawl_job(
-            job["id"],
-            current_client["client_id"],
-            safe_url or "",
-            current_client.get("phone_number"),
-        )
+    queued = await enqueue_knowledge_crawl_job(
+        {
+            "job_id": job["id"],
+            "client_id": current_client["client_id"],
+            "source_url": safe_url or "",
+            "phone_number": current_client.get("phone_number"),
+        }
     )
+    if not queued:
+        await update_knowledge_crawl_job(job["id"], status="failed", summary="Unable to enqueue crawl job.")
+        raise HTTPException(status_code=503, detail="Website scan queue is not available right now.")
     return {
         "job_id": job["id"],
-        "status": "queued",
+        "status": "pending",
         "source": safe_url or "",
         "detected_category": "queued",
         "indexed_chunks": 0,
-        "warning": "Crawler started in the background. Refresh the status table for progress.",
+        "warning": "Added to queue.",
     }
 
 
@@ -3965,11 +3934,17 @@ async def get_knowledge_jobs(current_client: dict = Depends(get_current_client))
     await _ensure_client_access(current_client)
     if not KNOWLEDGE_CRAWLER_ENABLED:
         return {"items": [], "disabled": True, "message": "Knowledge crawler has been disabled."}
-    return await _get_or_set_json_cache(
-        _cache_key_knowledge_jobs(current_client["client_id"]),
-        READ_CACHE_SHORT_TTL_SECONDS,
-        lambda: _load_knowledge_jobs(current_client["client_id"]),
-    )
+    return await _load_knowledge_jobs(current_client["client_id"])
+
+
+@app.get("/api/client/scrape/status/{job_id}", dependencies=[Depends(rate_limit_request)])
+@app.get("/api/scan/status/{job_id}", dependencies=[Depends(rate_limit_request)])
+async def get_scrape_status(job_id: str, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    item = await get_knowledge_crawl_job(current_client["client_id"], job_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Scan job not found.")
+    return {"item": item}
 
 
 @app.get("/api/client/knowledge/overview", dependencies=[Depends(rate_limit_request)])
@@ -4137,11 +4112,7 @@ async def get_knowledge_chunks(
     current_client: dict = Depends(get_current_client),
 ) -> dict:
     await _ensure_client_access(current_client)
-    return await _get_or_set_json_cache(
-        _cache_key_knowledge_chunks(current_client["client_id"], page, per_page),
-        READ_CACHE_SHORT_TTL_SECONDS,
-        lambda: _load_knowledge_chunks(current_client["client_id"], page, per_page),
-    )
+    return await _load_knowledge_chunks(current_client["client_id"], page, per_page)
 
 
 @app.put("/api/client/knowledge/chunks/{chunk_id}", dependencies=[Depends(rate_limit_request)])
