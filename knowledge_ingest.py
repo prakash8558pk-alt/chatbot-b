@@ -1,3 +1,4 @@
+import html
 import re
 from io import BytesIO
 from pathlib import Path
@@ -38,7 +39,13 @@ def _clean_filename(filename: str | None) -> str:
 
 
 def _normalize_text_lines(value: str) -> str:
-    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = value or ""
+    for _ in range(3):
+        decoded = html.unescape(normalized)
+        if decoded == normalized:
+            break
+        normalized = decoded
+    normalized = normalized.replace("\r\n", "\n").replace("\r", "\n")
     normalized = normalized.replace("\x00", " ")
     normalized = re.sub(r"[ \t]+", " ", normalized)
     normalized = re.sub(r"\n{4,}", "\n\n\n", normalized)
@@ -46,11 +53,17 @@ def _normalize_text_lines(value: str) -> str:
 
 
 def _fix_de_spaced_words(value: str) -> str:
-    return _DE_SPACING_RE.sub(lambda match: match.group(0).replace(" ", ""), value)
+    def _restore_word(match: re.Match[str]) -> str:
+        token = match.group(0)
+        compact = re.sub(r"\s+", "", token)
+        return compact if compact.isalpha() else token
+
+    return _DE_SPACING_RE.sub(_restore_word, value)
 
 
 def _clean_pdf_line(line: str) -> str:
     cleaned = _fix_de_spaced_words(line.strip())
+    cleaned = re.sub(r"\s*-\s*", "-", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned)
     return cleaned.strip()
 
@@ -125,6 +138,19 @@ def _normalize_page_text(raw_text: str) -> str:
         normalized_blocks.append("\n".join(joined_lines))
 
     return "\n\n".join(block for block in normalized_blocks if block.strip()).strip()
+
+
+def _finalize_readable_text(value: str) -> str:
+    normalized = value or ""
+    for _ in range(3):
+        decoded = html.unescape(normalized)
+        if decoded == normalized:
+            break
+        normalized = decoded
+    normalized = _fix_de_spaced_words(normalized)
+    normalized = normalized.replace("\r\n", " ").replace("\r", " ").replace("\n", " ")
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
 
 
 def _get_easyocr_reader():
@@ -202,7 +228,7 @@ def _semantic_chunk_text(text: str, *, target_words: int = 380, max_words: int =
             current_words = 0
     if current_parts:
         chunks.append("\n\n".join(current_parts).strip())
-    return [chunk for chunk in chunks if chunk]
+    return [_finalize_readable_text(chunk) for chunk in chunks if chunk]
 
 
 def extract_knowledge_file(file_bytes: bytes, filename: str | None, content_type: str | None) -> dict[str, Any]:
