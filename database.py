@@ -120,6 +120,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_crawl_jobs",
         "knowledge_summary",
         "knowledge_activity_logs",
+        "analytics_logs",
         "business_profile",
         "business_profile_assets",
         "profile_history",
@@ -703,6 +704,24 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS analytics_logs (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ip_address TEXT,
+            url TEXT NOT NULL,
+            path TEXT,
+            referrer TEXT,
+            user_agent TEXT,
+            page_title TEXT,
+            host TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS business_profile (
             client_id TEXT PRIMARY KEY,
             owner_user_id TEXT,
@@ -1058,6 +1077,8 @@ async def init_db() -> None:
     )
     await ensure_client_uniqueness_constraints()
     await ensure_auth_security_indexes()
+    await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_created ON analytics_logs(client_id, created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_session_created ON analytics_logs(client_id, session_id, created_at DESC)")
 
 
 async def create_client(
@@ -2473,6 +2494,51 @@ async def create_knowledge_activity_log(client_id: str, activity_type: str, sour
     )
     await prune_knowledge_activity_logs(client_id)
     return await fetch_one("SELECT * FROM knowledge_activity_logs WHERE id = ?", (log_id,))
+
+
+async def bulk_insert_analytics_logs(rows: list[dict[str, Any]]) -> int:
+    if not rows:
+        return 0
+    placeholders: list[str] = []
+    params: list[Any] = []
+    for row in rows:
+        placeholders.append("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+        params.extend(
+            [
+                str(uuid.uuid4()),
+                sanitize_text(row.get("client_id"), max_length=100) or "",
+                sanitize_text(row.get("session_id"), max_length=120) or "",
+                _normalize_text(row.get("ip_address"), max_length=128),
+                sanitize_text(row.get("url"), max_length=2000) or "",
+                _normalize_text(row.get("path"), max_length=500),
+                _normalize_text(row.get("referrer"), max_length=2000),
+                _normalize_text(row.get("user_agent"), max_length=1000),
+                _normalize_text(row.get("page_title"), max_length=255),
+                _normalize_text(row.get("host"), max_length=255),
+                _normalize_text(row.get("created_at"), max_length=64) or _utc_now().isoformat(),
+            ]
+        )
+    query = (
+        "INSERT INTO analytics_logs "
+        "(id, client_id, session_id, ip_address, url, path, referrer, user_agent, page_title, host, created_at) VALUES "
+        + ", ".join(placeholders)
+    )
+    await execute(query, tuple(params))
+    return len(rows)
+
+
+async def list_recent_analytics_logs(client_id: str, limit: int = 40) -> list[dict[str, Any]]:
+    safe_limit = min(max(limit, 1), 200)
+    return await fetch_all(
+        """
+        SELECT *
+        FROM analytics_logs
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, created_at DESC
+        LIMIT ?
+        """,
+        (sanitize_text(client_id, max_length=100) or "", safe_limit),
+    )
 
 
 async def prune_knowledge_activity_logs(client_id: str) -> None:

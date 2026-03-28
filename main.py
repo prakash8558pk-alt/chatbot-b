@@ -152,6 +152,7 @@ from database import (
     init_db,
     list_activity_logs,
     list_all_client_accounts,
+    list_recent_analytics_logs,
     list_business_profile_assets,
     list_file_knowledge_chunks,
     list_due_scheduled_tasks,
@@ -182,6 +183,18 @@ from database import (
     update_persona_settings,
     update_widget_settings,
 )
+from deepsight_analytics import (
+    count_active_visitors as count_deepsight_active_visitors,
+    DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS,
+    DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED,
+    enqueue_analytics_ping,
+    flush_analytics_queue,
+    get_deepsight_last_flush_at,
+    get_deepsight_queue_depth,
+    list_active_visitors as list_deepsight_active_visitors,
+    register_active_visitor,
+    summarize_recent_pages,
+)
 from env_loader import load_backend_env
 from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload, inspect_pdf_training_payload
 from knowledge_crawl_queue import close_knowledge_crawl_workers, enqueue_knowledge_crawl_job, queue_available as knowledge_crawl_queue_available, start_knowledge_crawl_workers
@@ -189,6 +202,7 @@ from knowledge_crawl_service import process_knowledge_crawl_job
 from payment import router as payment_router
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode
 from scraper import generate_persona_blueprint_from_website
+from seo_auditor import audit_seo_url
 from security import (
     cleanse_untrusted_text,
     ensure_safe_filename,
@@ -695,6 +709,36 @@ def _deserialize_visitor_journey(value: Any) -> list[dict[str, str]]:
     except (TypeError, ValueError):
         return []
     return _sanitize_visitor_journey_entries(parsed)
+
+
+def _extract_request_ip(request: Request) -> str:
+    forwarded = sanitize_text(
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-real-ip")
+        or request.headers.get("x-forwarded-for"),
+        max_length=255,
+    )
+    if forwarded:
+        return sanitize_text(forwarded.split(",")[0], max_length=128) or "unknown"
+    return sanitize_text(request.client.host if request.client else "unknown", max_length=128) or "unknown"
+
+
+async def _parse_analytics_ping_payload(request: Request) -> dict[str, Any]:
+    content_type = (request.headers.get("content-type") or "").lower()
+    if "application/json" in content_type:
+        parsed = await request.json()
+        return parsed if isinstance(parsed, dict) else {}
+    if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        form = await request.form()
+        return {key: value for key, value in form.items()}
+    raw_body = await request.body()
+    if not raw_body:
+        return {}
+    try:
+        parsed = json.loads(raw_body.decode("utf-8", errors="ignore"))
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        return {}
 
 
 def _parse_browser_os(user_agent: str | None) -> tuple[str, str]:
@@ -1507,6 +1551,14 @@ async def lifespan(_: FastAPI):
             if not SCHEDULER.running:
                 SCHEDULER.add_job(_process_due_reminders, "interval", seconds=20, id="due-reminders", replace_existing=True)
                 SCHEDULER.add_job(_archive_expired_internal_sops_job, "interval", minutes=30, id="archive-expired-internal-sops", replace_existing=True)
+                if DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED:
+                    SCHEDULER.add_job(
+                        flush_analytics_queue,
+                        "interval",
+                        seconds=DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS,
+                        id="deepsight-analytics-flush",
+                        replace_existing=True,
+                    )
                 SCHEDULER.start()
             STARTUP_READY.set()
             STARTUP_ERROR = None
@@ -1680,6 +1732,10 @@ class DashboardOverviewPayload(BaseModel):
     knowledge_sources: int
     conversion_rate: int
     recent_leads: list[dict[str, Any]]
+
+
+class DeepSightSeoAuditPayload(BaseModel):
+    url: str
 
 
 class ActivityLogPayload(BaseModel):
@@ -2153,6 +2209,38 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
         "knowledge_sources": knowledge_sources,
         "conversion_rate": conversion_rate,
         "recent_leads": recent_leads,
+    }
+
+
+async def _load_deepsight_overview(client_id: str) -> dict[str, Any]:
+    active_visitors, active_count, queue_depth, last_flush_at, recent_logs = await asyncio.gather(
+        list_deepsight_active_visitors(client_id, limit=18),
+        count_deepsight_active_visitors(client_id),
+        get_deepsight_queue_depth(),
+        get_deepsight_last_flush_at(),
+        list_recent_analytics_logs(client_id, limit=36),
+    )
+    recent_table = [
+        {
+            "id": row.get("id"),
+            "session_id": sanitize_text(row.get("session_id"), max_length=120),
+            "ip_address": sanitize_text(row.get("ip_address"), max_length=128),
+            "url": sanitize_text(row.get("url"), max_length=2000),
+            "path": sanitize_text(row.get("path"), max_length=500),
+            "referrer": sanitize_text(row.get("referrer"), max_length=2000),
+            "page_title": sanitize_text(row.get("page_title"), max_length=255),
+            "host": sanitize_text(row.get("host"), max_length=255),
+            "created_at": sanitize_text(row.get("created_at"), max_length=64),
+        }
+        for row in recent_logs
+    ]
+    return {
+        "active_users": active_count,
+        "queue_depth": queue_depth,
+        "last_flush_at": last_flush_at,
+        "active_visitors": active_visitors,
+        "visitor_journey": recent_table,
+        "top_pages": summarize_recent_pages(recent_table, limit=6),
     }
 
 
@@ -3492,6 +3580,45 @@ async def generate_order_invoice_public(order_id: str, client_id: str = Query(..
     )
 
 
+@app.post("/api/analytics/ping", dependencies=[Depends(rate_limit_request)])
+async def deepsight_analytics_ping(request: Request) -> dict[str, bool]:
+    payload = await _parse_analytics_ping_payload(request)
+    client_id = sanitize_text(payload.get("client_id"), max_length=100) or ""
+    if not client_id:
+        raise HTTPException(status_code=400, detail="Client ID is required.")
+    session_id = sanitize_text(payload.get("session_id"), max_length=120) or str(uuid.uuid4())
+    page_url = _sanitize_page_url(payload.get("url"))
+    if not page_url or page_url == "whatsapp":
+        raise HTTPException(status_code=400, detail="Valid URL is required.")
+    referrer = _sanitize_page_url(payload.get("referrer"))
+    user_agent = sanitize_text(payload.get("user_agent") or request.headers.get("user-agent"), max_length=1000) or ""
+    page_title = sanitize_text(payload.get("page_title"), max_length=255) or ""
+    ip_address = _extract_request_ip(request)
+    created_at = datetime.now(timezone.utc).isoformat()
+    await enqueue_analytics_ping(
+        {
+            "client_id": client_id,
+            "session_id": session_id,
+            "ip_address": ip_address,
+            "url": page_url,
+            "referrer": referrer,
+            "user_agent": user_agent,
+            "page_title": page_title,
+            "created_at": created_at,
+        }
+    )
+    await register_active_visitor(
+        client_id=client_id,
+        session_id=session_id,
+        ip_address=ip_address,
+        url=page_url,
+        referrer=referrer,
+        user_agent=user_agent,
+        page_title=page_title,
+    )
+    return {"ok": True}
+
+
 @app.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])
 async def get_analytics(current_client: dict = Depends(get_current_client)) -> dict:
     await _ensure_client_access(current_client)
@@ -3500,6 +3627,27 @@ async def get_analytics(current_client: dict = Depends(get_current_client)) -> d
         READ_CACHE_MEDIUM_TTL_SECONDS,
         lambda: _load_client_analytics(current_client["client_id"]),
     )
+
+
+@app.get("/api/client/deepsight/overview", dependencies=[Depends(rate_limit_request)])
+async def get_deepsight_overview(current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    return await _load_deepsight_overview(current_client["client_id"])
+
+
+@app.post("/api/client/deepsight/audit", dependencies=[Depends(rate_limit_request)])
+async def run_deepsight_audit(payload: DeepSightSeoAuditPayload, current_client: dict = Depends(get_current_client)) -> dict:
+    await _ensure_client_access(current_client)
+    target_url = _validate_admin_text(payload.url, field_name="Audit URL", max_length=2000) or ""
+    if not target_url:
+        raise HTTPException(status_code=400, detail="Audit URL is required.")
+    try:
+        report = await audit_seo_url(target_url)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Unable to fetch the audit target: {exc}") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"item": report}
 
 
 @app.get("/api/client/dashboard-overview", dependencies=[Depends(rate_limit_request)])

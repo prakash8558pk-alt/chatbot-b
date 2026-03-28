@@ -33,6 +33,7 @@ INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT = 360
 WIDGET_CONFIG_RATE_LIMIT = 120
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
+ANALYTICS_PING_RATE_LIMIT = 360
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 10
 WEBSOCKET_FINGERPRINT_RATE_LIMIT = 20
@@ -188,6 +189,9 @@ async def rate_limit_request(request: Request) -> None:
         return
     if path.startswith("/api/public/widget/"):
         await _check_rate_limit(f"api-widget-config:{client_host}", WIDGET_CONFIG_RATE_LIMIT)
+        return
+    if path == "/api/analytics/ping":
+        await _check_rate_limit(f"api-analytics-ping:{client_host}", ANALYTICS_PING_RATE_LIMIT)
         return
 
     if path == "/api/client/settings":
