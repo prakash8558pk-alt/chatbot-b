@@ -23,6 +23,24 @@ QUEUE_FLUSH_BATCH_SIZE = 500
 DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS = max(5, int(os.getenv("DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS", "10")))
 DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED = os.getenv("DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 _MEMORY_QUEUE: list[str] = []
+_REDIS_DISABLED = False
+
+
+def _disable_redis(reason: str, exc: Exception | None = None) -> None:
+    global _REDIS_DISABLED
+    if _REDIS_DISABLED:
+        return
+    _REDIS_DISABLED = True
+    if exc is not None:
+        logger.warning("%s Redis disabled for DeepSight analytics fallback: %s", reason, exc)
+    else:
+        logger.warning("%s Redis disabled for DeepSight analytics fallback.", reason)
+
+
+def _redis_client():
+    if _REDIS_DISABLED:
+        return None
+    return redis
 
 
 def _active_key(client_id: str) -> str:
@@ -64,10 +82,15 @@ def _visitor_fingerprint(ip_address: str, user_agent: str, url: str) -> str:
 
 async def enqueue_analytics_ping(payload: dict[str, Any]) -> None:
     serialized = json.dumps(payload, ensure_ascii=True, separators=(",", ":"))
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         _MEMORY_QUEUE.append(serialized)
         return
-    await redis.rpush(ANALYTICS_QUEUE_KEY, serialized)
+    try:
+        await redis_client.rpush(ANALYTICS_QUEUE_KEY, serialized)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Analytics enqueue failed.", exc)
+        _MEMORY_QUEUE.append(serialized)
 
 
 async def register_active_visitor(
@@ -80,42 +103,54 @@ async def register_active_visitor(
     user_agent: str,
     page_title: str,
 ) -> None:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return
     now_ts = int(time.time())
     active_key = _active_key(client_id)
     session_key = _session_meta_key(client_id, session_id)
-    await redis.zadd(active_key, {session_id: now_ts})
-    await redis.expire(active_key, ACTIVE_USER_WINDOW_SECONDS + 120)
-    await redis.hset(
-        session_key,
-        values={
-            "client_id": client_id,
-            "session_id": session_id,
-            "ip_address": ip_address,
-            "url": url,
-            "path": _normalize_path(url),
-            "referrer": referrer,
-            "user_agent": user_agent,
-            "page_title": page_title,
-            "last_seen": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    await redis.expire(session_key, SESSION_META_TTL_SECONDS)
+    try:
+        await redis_client.zadd(active_key, {session_id: now_ts})
+        await redis_client.expire(active_key, ACTIVE_USER_WINDOW_SECONDS + 120)
+        await redis_client.hset(
+            session_key,
+            values={
+                "client_id": client_id,
+                "session_id": session_id,
+                "ip_address": ip_address,
+                "url": url,
+                "path": _normalize_path(url),
+                "referrer": referrer,
+                "user_agent": user_agent,
+                "page_title": page_title,
+                "last_seen": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        await redis_client.expire(session_key, SESSION_META_TTL_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Active visitor registration failed.", exc)
 
 
 async def flush_analytics_queue() -> dict[str, Any]:
     drained_items: list[str] = []
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         if not _MEMORY_QUEUE:
             return {"inserted": 0, "queue_depth": 0}
         drained_items = _MEMORY_QUEUE[:QUEUE_FLUSH_BATCH_SIZE]
         del _MEMORY_QUEUE[: len(drained_items)]
     else:
-        drained_items = [item for item in (await redis.lrange(ANALYTICS_QUEUE_KEY, 0, QUEUE_FLUSH_BATCH_SIZE - 1)) or [] if item]
-        if not drained_items:
-            return {"inserted": 0, "queue_depth": 0}
-        await redis.ltrim(ANALYTICS_QUEUE_KEY, len(drained_items), -1)
+        try:
+            drained_items = [item for item in (await redis_client.lrange(ANALYTICS_QUEUE_KEY, 0, QUEUE_FLUSH_BATCH_SIZE - 1)) or [] if item]
+            if not drained_items:
+                return {"inserted": 0, "queue_depth": 0}
+            await redis_client.ltrim(ANALYTICS_QUEUE_KEY, len(drained_items), -1)
+        except Exception as exc:  # noqa: BLE001
+            _disable_redis("Analytics queue flush failed.", exc)
+            if not _MEMORY_QUEUE:
+                return {"inserted": 0, "queue_depth": 0}
+            drained_items = _MEMORY_QUEUE[:QUEUE_FLUSH_BATCH_SIZE]
+            del _MEMORY_QUEUE[: len(drained_items)]
 
     rows: list[dict[str, Any]] = []
     for raw_item in drained_items:
@@ -152,9 +187,13 @@ async def flush_analytics_queue() -> dict[str, Any]:
     inserted = 0
     if rows:
         inserted = await bulk_insert_analytics_logs(rows)
-    if redis is not None:
-        await redis.set(ANALYTICS_LAST_FLUSH_KEY, datetime.now(timezone.utc).isoformat())
-        queue_depth = int(await redis.llen(ANALYTICS_QUEUE_KEY) or 0)
+    if redis_client is not None and not _REDIS_DISABLED:
+        try:
+            await redis_client.set(ANALYTICS_LAST_FLUSH_KEY, datetime.now(timezone.utc).isoformat())
+            queue_depth = int(await redis_client.llen(ANALYTICS_QUEUE_KEY) or 0)
+        except Exception as exc:  # noqa: BLE001
+            _disable_redis("Analytics queue post-flush bookkeeping failed.", exc)
+            queue_depth = len(_MEMORY_QUEUE)
     else:
         queue_depth = len(_MEMORY_QUEUE)
     logger.info("DeepSight flush complete inserted=%s queue_depth=%s", inserted, queue_depth)
@@ -162,28 +201,43 @@ async def flush_analytics_queue() -> dict[str, Any]:
 
 
 async def get_deepsight_queue_depth() -> int:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return len(_MEMORY_QUEUE)
-    return int(await redis.llen(ANALYTICS_QUEUE_KEY) or 0)
+    try:
+        return int(await redis_client.llen(ANALYTICS_QUEUE_KEY) or 0)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Queue depth read failed.", exc)
+        return len(_MEMORY_QUEUE)
 
 
 async def get_deepsight_last_flush_at() -> str | None:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return None
-    raw_value = await redis.get(ANALYTICS_LAST_FLUSH_KEY)
+    try:
+        raw_value = await redis_client.get(ANALYTICS_LAST_FLUSH_KEY)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Last flush lookup failed.", exc)
+        return None
     if isinstance(raw_value, bytes):
         return raw_value.decode("utf-8", errors="ignore")
     return str(raw_value or "") or None
 
 
 async def list_active_visitors(client_id: str, *, limit: int = 20) -> list[dict[str, Any]]:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return []
     now_ts = int(time.time())
     cutoff = now_ts - ACTIVE_USER_WINDOW_SECONDS
     active_key = _active_key(client_id)
-    await redis.zremrangebyscore(active_key, 0, cutoff)
-    session_ids = await redis.zrange(active_key, 0, -1)
+    try:
+        await redis_client.zremrangebyscore(active_key, 0, cutoff)
+        session_ids = await redis_client.zrange(active_key, 0, -1)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Active visitor listing failed.", exc)
+        return []
     normalized_ids = []
     for item in session_ids or []:
         normalized_ids.append(item.decode("utf-8") if isinstance(item, bytes) else str(item))
@@ -191,7 +245,11 @@ async def list_active_visitors(client_id: str, *, limit: int = 20) -> list[dict[
     active_sessions.reverse()
     visitors: list[dict[str, Any]] = []
     for session_id in active_sessions:
-        data = await redis.hgetall(_session_meta_key(client_id, session_id))
+        try:
+            data = await redis_client.hgetall(_session_meta_key(client_id, session_id))
+        except Exception as exc:  # noqa: BLE001
+            _disable_redis("Active visitor session lookup failed.", exc)
+            return []
         if not data:
             continue
         normalized = {}

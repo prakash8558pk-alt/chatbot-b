@@ -20,10 +20,28 @@ KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS = int(os.getenv("KNOWLEDGE_CRAWL_ACTIVE_TTL_S
 KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED = os.getenv("KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 _knowledge_crawl_workers: list[asyncio.Task[None]] = []
+_REDIS_DISABLED = False
+
+
+def _disable_redis(reason: str, exc: Exception | None = None) -> None:
+    global _REDIS_DISABLED
+    if _REDIS_DISABLED:
+        return
+    _REDIS_DISABLED = True
+    if exc is not None:
+        logger.warning("%s Knowledge crawl queue disabled because Redis is unavailable: %s", reason, exc)
+    else:
+        logger.warning("%s Knowledge crawl queue disabled because Redis is unavailable.", reason)
+
+
+def _redis_client():
+    if _REDIS_DISABLED:
+        return None
+    return redis
 
 
 def queue_available() -> bool:
-    return redis is not None
+    return _redis_client() is not None
 
 
 def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -36,44 +54,60 @@ def _normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 async def enqueue_knowledge_crawl_job(payload: dict[str, Any]) -> bool:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return False
     job_payload = _normalize_payload(payload)
     if not job_payload["job_id"] or not job_payload["client_id"] or not job_payload["source_url"]:
         return False
-    await redis.rpush(KNOWLEDGE_CRAWL_QUEUE_KEY, json.dumps(job_payload, ensure_ascii=True))
-    return True
+    try:
+        await redis_client.rpush(KNOWLEDGE_CRAWL_QUEUE_KEY, json.dumps(job_payload, ensure_ascii=True))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Knowledge crawl enqueue failed.", exc)
+        return False
 
 
 async def _acquire_active_slot() -> bool:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return False
-    count = await redis.incr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
-    await redis.expire(KNOWLEDGE_CRAWL_ACTIVE_KEY, KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS)
-    if int(count) > KNOWLEDGE_CRAWL_CONCURRENCY_LIMIT:
-        await redis.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+    try:
+        count = await redis_client.incr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+        await redis_client.expire(KNOWLEDGE_CRAWL_ACTIVE_KEY, KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS)
+        if int(count) > KNOWLEDGE_CRAWL_CONCURRENCY_LIMIT:
+            await redis_client.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+            return False
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Knowledge crawl slot acquisition failed.", exc)
         return False
-    return True
 
 
 async def _release_active_slot() -> None:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return
     try:
-        next_count = await redis.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+        next_count = await redis_client.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
     except Exception:  # noqa: BLE001
         return
     if int(next_count) <= 0:
         try:
-            await redis.delete(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+            await redis_client.delete(KNOWLEDGE_CRAWL_ACTIVE_KEY)
         except Exception:  # noqa: BLE001
             return
 
 
 async def _pop_job_payload() -> dict[str, Any] | None:
-    if redis is None:
+    redis_client = _redis_client()
+    if redis_client is None:
         return None
-    raw_value = await redis.lpop(KNOWLEDGE_CRAWL_QUEUE_KEY)
+    try:
+        raw_value = await redis_client.lpop(KNOWLEDGE_CRAWL_QUEUE_KEY)
+    except Exception as exc:  # noqa: BLE001
+        _disable_redis("Knowledge crawl queue pop failed.", exc)
+        return None
     if not raw_value:
         return None
     try:
@@ -112,7 +146,7 @@ async def _worker_loop(
 async def start_knowledge_crawl_workers(
     processor: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> None:
-    if not KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED or redis is None or _knowledge_crawl_workers:
+    if not KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED or _redis_client() is None or _knowledge_crawl_workers:
         return
     for index in range(KNOWLEDGE_CRAWL_WORKER_COUNT):
         _knowledge_crawl_workers.append(asyncio.create_task(_worker_loop(index + 1, processor)))
@@ -130,6 +164,6 @@ async def close_knowledge_crawl_workers() -> None:
 async def run_knowledge_crawl_worker_forever(
     processor: Callable[[dict[str, Any]], Awaitable[None]],
 ) -> None:
-    if redis is None:
+    if _redis_client() is None:
         raise RuntimeError("Redis is not configured for crawl workers.")
     await _worker_loop(1, processor)
