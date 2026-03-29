@@ -291,6 +291,8 @@ def _load_allowed_origins() -> list[str]:
         "https://www.trainingai.in",
         "https://resultfast-frontend.vercel.app",
         "https://result-fast-frontend.vercel.app",
+        "https://resultfast-frontend-production.up.railway.app",
+        "https://result-fast-frontend.up.railway.app",
     ]
     return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("CORS_ALLOWED_ORIGINS"))))
 
@@ -304,6 +306,7 @@ def _load_allowed_hosts() -> list[str]:
         "127.0.0.1",
         "*.vercel.app",
         "*.onrender.com",
+        "*.up.railway.app",
     ]
     return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("ALLOWED_HOSTS"))))
 
