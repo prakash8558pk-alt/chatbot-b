@@ -23,18 +23,21 @@ except ImportError:
 load_backend_env()
 logger = logging.getLogger(__name__)
 
-LOCAL_DB_PATH = Path(__file__).resolve().parent / "app.db"
+LOCAL_DB_PATH = Path(os.getenv("LOCAL_SQLITE_PATH", str(Path(__file__).resolve().parent / "app.db")))
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 REMOTE_DB_TIMEOUT_SECONDS = float(os.getenv("REMOTE_DB_TIMEOUT_SECONDS", "12"))
+LOCAL_SQLITE_ENABLED = os.getenv("LOCAL_SQLITE_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 DB_INIT_LOCK = Lock()
 PDF_QUOTA_LOCKS_GUARD = Lock()
 PDF_QUOTA_LOCKS: dict[str, Lock] = {}
+AI_MESSAGE_LOCKS_GUARD = Lock()
+AI_MESSAGE_LOCKS: dict[str, Lock] = {}
 REMOTE_CLIENT = None
 SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["bcrypt"], deprecated="auto")
-DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "prnk8p@gmail.com")
-DEFAULT_SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "prnk8p@#P")
+DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "")
+DEFAULT_SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "")
 DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
 TRIAL_DAYS = 7
 PLAN_PRICES = {
@@ -47,6 +50,7 @@ PLAN_PRICES = {
 PDF_MONTHLY_TEXT_LIMIT_DEFAULT = 50
 PDF_MONTHLY_OCR_LIMIT_DEFAULT = 10
 PDF_QUOTA_RESET_DAYS = 30
+AI_MESSAGE_RESET_DAYS = 30
 PLAN_CODE_ALIASES = {
     "free": "trial",
     "trial": "trial",
@@ -179,6 +183,8 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("client_billing", "monthly_ocr_limit"): f"ALTER TABLE client_billing ADD COLUMN monthly_ocr_limit INTEGER NOT NULL DEFAULT {PDF_MONTHLY_OCR_LIMIT_DEFAULT}",
     ("client_billing", "monthly_ocr_used"): "ALTER TABLE client_billing ADD COLUMN monthly_ocr_used INTEGER NOT NULL DEFAULT 0",
     ("client_billing", "quota_reset_date"): "ALTER TABLE client_billing ADD COLUMN quota_reset_date TEXT",
+    ("client_billing", "ai_message_count"): "ALTER TABLE client_billing ADD COLUMN ai_message_count INTEGER NOT NULL DEFAULT 0",
+    ("client_billing", "ai_message_reset_date"): "ALTER TABLE client_billing ADD COLUMN ai_message_reset_date TEXT",
 }
 
 
@@ -318,6 +324,10 @@ async def _remote_execute(query: str, params: Sequence[Any] = ()):
         raise DatabaseExecutionError(error_message) from exc
 
 def _sqlite_execute(query: str, params: Sequence[Any] = (), fetch: str = "none") -> Any:
+    if not LOCAL_SQLITE_ENABLED:
+        raise DatabaseExecutionError(
+            "Local SQLite fallback is disabled. Configure TURSO_DATABASE_URL/TURSO_AUTH_TOKEN or enable LOCAL_SQLITE_ENABLED for local development."
+        )
     connection = sqlite3.connect(str(LOCAL_DB_PATH))
     connection.row_factory = sqlite3.Row
     try:
@@ -837,6 +847,27 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS bseb_results (
+            id TEXT PRIMARY KEY,
+            roll_code TEXT NOT NULL,
+            roll_no TEXT NOT NULL,
+            student_name TEXT,
+            father_name TEXT,
+            registration_no TEXT,
+            school_name TEXT,
+            result_status TEXT,
+            division TEXT,
+            total_marks INTEGER NOT NULL DEFAULT 0,
+            subjects_json TEXT NOT NULL,
+            raw_response_json TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bseb_results_roll ON bseb_results(roll_code, roll_no)")
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS business_profile (
             client_id TEXT PRIMARY KEY,
             owner_user_id TEXT,
@@ -968,6 +999,8 @@ async def init_db() -> None:
             monthly_ocr_limit INTEGER NOT NULL DEFAULT 10,
             monthly_ocr_used INTEGER NOT NULL DEFAULT 0,
             quota_reset_date TEXT,
+            ai_message_count INTEGER NOT NULL DEFAULT 0,
+            ai_message_reset_date TEXT,
             payment_required INTEGER NOT NULL DEFAULT 0,
             access_blocked INTEGER NOT NULL DEFAULT 0,
             blocked_reason TEXT,
@@ -983,7 +1016,10 @@ async def init_db() -> None:
     await _ensure_column("client_billing", "monthly_ocr_limit")
     await _ensure_column("client_billing", "monthly_ocr_used")
     await _ensure_column("client_billing", "quota_reset_date")
+    await _ensure_column("client_billing", "ai_message_count")
+    await _ensure_column("client_billing", "ai_message_reset_date")
     reset_default_iso = _to_iso(_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS))
+    ai_reset_default_iso = _to_iso(_utc_now() + timedelta(days=AI_MESSAGE_RESET_DAYS))
     await execute(
         """
         UPDATE client_billing
@@ -991,9 +1027,11 @@ async def init_db() -> None:
             monthly_text_limit = COALESCE(monthly_text_limit, ?),
             monthly_text_used = COALESCE(monthly_text_used, 0),
             monthly_ocr_limit = COALESCE(monthly_ocr_limit, ?),
-            monthly_ocr_used = COALESCE(monthly_ocr_used, 0)
+            monthly_ocr_used = COALESCE(monthly_ocr_used, 0),
+            ai_message_count = COALESCE(ai_message_count, 0),
+            ai_message_reset_date = COALESCE(ai_message_reset_date, ?)
         """,
-        (reset_default_iso, PDF_MONTHLY_TEXT_LIMIT_DEFAULT, PDF_MONTHLY_OCR_LIMIT_DEFAULT),
+        (reset_default_iso, PDF_MONTHLY_TEXT_LIMIT_DEFAULT, PDF_MONTHLY_OCR_LIMIT_DEFAULT, ai_reset_default_iso),
     )
     await execute(
         """
@@ -1344,6 +1382,40 @@ def get_plan_leads_limit(plan_code: str | None) -> int:
     return 0
 
 
+def get_plan_ai_message_limit(plan_code: str | None) -> int:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized in {"trial", "starter"}:
+        return 100
+    if normalized == "basic":
+        return 500
+    if normalized == "pro":
+        return 2000
+    if normalized == "scale":
+        return 5000
+    return 0
+
+
+def get_plan_deepsight_history_days(plan_code: str | None) -> int:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized in {"trial", "starter"}:
+        return 3
+    if normalized == "basic":
+        return 7
+    if normalized == "pro":
+        return 30
+    if normalized == "scale":
+        return 90
+    return 0
+
+
+def plan_has_live_realtime_view(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"pro", "scale"}
+
+
+def plan_has_seo_scanner(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"pro", "scale"}
+
+
 def _sanitize_pricing_catalog_text(value: Any, *, max_length: int = 220) -> str:
     return sanitize_text(value, max_length=max_length) or ""
 
@@ -1449,7 +1521,75 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "monthly_ocr_limit": int((row or {}).get("monthly_ocr_limit") or PDF_MONTHLY_OCR_LIMIT_DEFAULT),
         "monthly_ocr_used": int((row or {}).get("monthly_ocr_used") or 0),
         "quota_reset_date": (row or {}).get("quota_reset_date") or _to_iso(now + timedelta(days=PDF_QUOTA_RESET_DAYS)),
+        "ai_message_limit": get_plan_ai_message_limit(normalized_plan_code),
+        "ai_message_count": int((row or {}).get("ai_message_count") or 0),
+        "ai_message_reset_date": (row or {}).get("ai_message_reset_date") or _to_iso(now + timedelta(days=AI_MESSAGE_RESET_DAYS)),
     }
+
+
+async def _get_ai_message_lock(client_id: str) -> Lock:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    async with AI_MESSAGE_LOCKS_GUARD:
+        lock = AI_MESSAGE_LOCKS.get(normalized_client_id)
+        if lock is None:
+            lock = Lock()
+            AI_MESSAGE_LOCKS[normalized_client_id] = lock
+        return lock
+
+
+def _ai_message_reset_base_time(row: dict[str, Any] | None) -> datetime:
+    now = _utc_now()
+    for field_name in ("current_period_start", "trial_started_at", "updated_at", "created_at"):
+        candidate = _parse_datetime((row or {}).get(field_name))
+        if candidate:
+            return candidate
+    return now
+
+
+async def _ensure_ai_message_window(client_id: str, row: dict[str, Any] | None = None) -> dict[str, Any]:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    existing = row or await get_client_billing(normalized_client_id)
+    if not existing:
+        await ensure_client_billing(normalized_client_id)
+        existing = await get_client_billing(normalized_client_id)
+    if not existing:
+        raise ValueError("Unable to initialize billing for AI usage tracking.")
+
+    now = _utc_now()
+    reset_date = _parse_datetime(existing.get("ai_message_reset_date"))
+    next_reset = reset_date
+    if next_reset is None:
+        next_reset = _ai_message_reset_base_time(existing) + timedelta(days=AI_MESSAGE_RESET_DAYS)
+
+    if next_reset <= now:
+        next_reset = now + timedelta(days=AI_MESSAGE_RESET_DAYS)
+        await execute(
+            """
+            UPDATE client_billing
+            SET ai_message_count = 0,
+                ai_message_reset_date = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE client_id = ?
+            """,
+            (_to_iso(next_reset), normalized_client_id),
+        )
+        existing = await get_client_billing(normalized_client_id)
+        if not existing:
+            raise ValueError("Unable to refresh AI usage tracking.")
+    elif not existing.get("ai_message_reset_date"):
+        await execute(
+            """
+            UPDATE client_billing
+            SET ai_message_reset_date = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE client_id = ?
+            """,
+            (_to_iso(next_reset), normalized_client_id),
+        )
+        existing = await get_client_billing(normalized_client_id)
+        if not existing:
+            raise ValueError("Unable to refresh AI usage tracking.")
+    return existing
 
 
 async def ensure_client_billing(client_id: str) -> dict[str, Any]:
@@ -1459,6 +1599,7 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
     trial_started_at = _utc_now()
     trial_ends_at = trial_started_at + timedelta(days=TRIAL_DAYS)
     quota_reset_date = trial_started_at + timedelta(days=PDF_QUOTA_RESET_DAYS)
+    ai_message_reset_date = trial_started_at + timedelta(days=AI_MESSAGE_RESET_DAYS)
     await execute(
         """
         INSERT INTO client_billing (
@@ -1472,12 +1613,14 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
             monthly_ocr_limit,
             monthly_ocr_used,
             quota_reset_date,
+            ai_message_count,
+            ai_message_reset_date,
             payment_required,
             access_blocked,
             approved_months,
             updated_at
         )
-        VALUES (?, 'trial', 'trial_active', ?, ?, ?, 0, ?, 0, ?, 0, 0, 0, CURRENT_TIMESTAMP)
+        VALUES (?, 'trial', 'trial_active', ?, ?, ?, 0, ?, 0, ?, 0, ?, 0, 0, 0, CURRENT_TIMESTAMP)
         """,
         (
             client_id,
@@ -1486,6 +1629,7 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
             PDF_MONTHLY_TEXT_LIMIT_DEFAULT,
             PDF_MONTHLY_OCR_LIMIT_DEFAULT,
             _to_iso(quota_reset_date),
+            _to_iso(ai_message_reset_date),
         ),
     )
     created = await get_client_billing(client_id)
@@ -1529,6 +1673,47 @@ async def sync_client_billing_state(client_id: str) -> dict[str, Any]:
         subscription_status = "payment_due"
     await update_subscription_status(client_id, subscription_status)
     return snapshot
+
+
+async def get_client_ai_message_snapshot(client_id: str) -> dict[str, Any]:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    existing = await _ensure_ai_message_window(normalized_client_id)
+    snapshot = _build_billing_snapshot(existing)
+    return {
+        "plan_code": snapshot["plan_code"],
+        "ai_message_limit": int(snapshot.get("ai_message_limit") or 0),
+        "ai_message_count": int(snapshot.get("ai_message_count") or 0),
+        "ai_message_remaining": max(int(snapshot.get("ai_message_limit") or 0) - int(snapshot.get("ai_message_count") or 0), 0),
+        "ai_message_reset_date": snapshot.get("ai_message_reset_date"),
+    }
+
+
+async def increment_ai_message_count(client_id: str, *, amount: int = 1) -> dict[str, Any]:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    safe_amount = max(int(amount or 0), 1)
+    lock = await _get_ai_message_lock(normalized_client_id)
+    async with lock:
+        existing = await _ensure_ai_message_window(normalized_client_id)
+        current_count = int(existing.get("ai_message_count") or 0)
+        next_count = current_count + safe_amount
+        await execute(
+            """
+            UPDATE client_billing
+            SET ai_message_count = ?,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE client_id = ?
+            """,
+            (next_count, normalized_client_id),
+        )
+        refreshed = await _ensure_ai_message_window(normalized_client_id)
+        snapshot = _build_billing_snapshot(refreshed)
+        return {
+            "plan_code": snapshot["plan_code"],
+            "ai_message_limit": int(snapshot.get("ai_message_limit") or 0),
+            "ai_message_count": int(snapshot.get("ai_message_count") or 0),
+            "ai_message_remaining": max(int(snapshot.get("ai_message_limit") or 0) - int(snapshot.get("ai_message_count") or 0), 0),
+            "ai_message_reset_date": snapshot.get("ai_message_reset_date"),
+        }
 
 
 async def get_client_pdf_quota_snapshot(client_id: str) -> dict[str, Any]:
@@ -2955,18 +3140,108 @@ async def bulk_insert_analytics_logs(rows: list[dict[str, Any]]) -> int:
     return len(rows)
 
 
-async def list_recent_analytics_logs(client_id: str, limit: int = 40) -> list[dict[str, Any]]:
+async def list_recent_analytics_logs(client_id: str, limit: int = 40, *, history_days: int | None = None) -> list[dict[str, Any]]:
     safe_limit = min(max(limit, 1), 200)
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    params: list[Any] = [normalized_client_id]
+    history_clause = ""
+    if history_days is not None and history_days > 0:
+        safe_history_days = min(max(int(history_days), 1), 3650)
+        history_clause = f" AND datetime(created_at) >= datetime('now', '-{safe_history_days} day')"
     return await fetch_all(
-        """
+        f"""
         SELECT *
         FROM analytics_logs
-        WHERE client_id = ?
+        WHERE client_id = ?{history_clause}
         ORDER BY datetime(created_at) DESC, created_at DESC
         LIMIT ?
         """,
-        (sanitize_text(client_id, max_length=100) or "", safe_limit),
+        (*params, safe_limit),
     )
+
+
+async def get_bseb_result(roll_code: str, roll_no: str) -> dict[str, Any] | None:
+    normalized_roll_code = sanitize_text(roll_code, max_length=32) or ""
+    normalized_roll_no = sanitize_text(roll_no, max_length=32) or ""
+    if not normalized_roll_code or not normalized_roll_no:
+        return None
+    return await fetch_one(
+        """
+        SELECT *
+        FROM bseb_results
+        WHERE roll_code = ? AND roll_no = ?
+        LIMIT 1
+        """,
+        (normalized_roll_code, normalized_roll_no),
+    )
+
+
+async def upsert_bseb_result(
+    *,
+    roll_code: str,
+    roll_no: str,
+    student_name: str | None,
+    father_name: str | None,
+    registration_no: str | None,
+    school_name: str | None,
+    result_status: str | None,
+    division: str | None,
+    total_marks: int,
+    subjects: list[dict[str, Any]],
+    raw_response: dict[str, Any],
+) -> dict[str, Any] | None:
+    normalized_roll_code = sanitize_text(roll_code, max_length=32) or ""
+    normalized_roll_no = sanitize_text(roll_no, max_length=32) or ""
+    if not normalized_roll_code or not normalized_roll_no:
+        raise ValueError("Roll code and roll number are required.")
+
+    payload_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO bseb_results (
+            id,
+            roll_code,
+            roll_no,
+            student_name,
+            father_name,
+            registration_no,
+            school_name,
+            result_status,
+            division,
+            total_marks,
+            subjects_json,
+            raw_response_json,
+            updated_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(roll_code, roll_no) DO UPDATE SET
+            student_name = excluded.student_name,
+            father_name = excluded.father_name,
+            registration_no = excluded.registration_no,
+            school_name = excluded.school_name,
+            result_status = excluded.result_status,
+            division = excluded.division,
+            total_marks = excluded.total_marks,
+            subjects_json = excluded.subjects_json,
+            raw_response_json = excluded.raw_response_json,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            payload_id,
+            normalized_roll_code,
+            normalized_roll_no,
+            sanitize_text(student_name, max_length=180),
+            sanitize_text(father_name, max_length=180),
+            sanitize_text(registration_no, max_length=64),
+            sanitize_text(school_name, max_length=255),
+            sanitize_text(result_status, max_length=80),
+            sanitize_text(division, max_length=80),
+            max(int(total_marks or 0), 0),
+            json.dumps(subjects or [], ensure_ascii=True),
+            json.dumps(raw_response or {}, ensure_ascii=True),
+        ),
+    )
+    return await get_bseb_result(normalized_roll_code, normalized_roll_no)
 
 
 async def prune_knowledge_activity_logs(client_id: str) -> None:

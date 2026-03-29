@@ -39,6 +39,7 @@ WIDGET_CONFIG_RATE_LIMIT = 120
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
 ANALYTICS_PING_RATE_LIMIT = 360
+BSEB_RESULT_RATE_LIMIT = 5
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 10
 WEBSOCKET_FINGERPRINT_RATE_LIMIT = 20
@@ -160,6 +161,11 @@ async def rate_limit_business_profile_image_upload(request: Request, *, client_i
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE)
     for _ in range(max(1, count)):
         await _consume_window_rate_limit(identifier, window_seconds=60 * 60)
+
+
+async def rate_limit_bseb_result_request(request: Request) -> None:
+    client_host = request.client.host if request.client else "unknown"
+    await _check_rate_limit(f"api-bseb-result:{client_host}", BSEB_RESULT_RATE_LIMIT)
 
 
 async def rate_limit_request(request: Request) -> None:

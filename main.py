@@ -40,7 +40,7 @@ try:
 except ImportError:  # pragma: no cover - production dependency fallback
     bleach = None
 
-from ai_engine import generate_ai_reply, generate_persona_preview, generate_tts_audio_bytes
+from ai_engine import AiUsageLimitReachedError, generate_ai_reply, generate_persona_preview, generate_tts_audio_bytes
 from auth import (
     _hash_m_pin,
     _hash_password,
@@ -140,14 +140,17 @@ from database import (
     delete_business_profile_asset,
     delete_knowledge_chunk_for_client,
     get_plan_leads_limit,
+    get_plan_deepsight_history_days,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
     ensure_client_billing,
     get_business_profile,
+    get_bseb_result,
     get_client_billing_snapshot,
     get_client_by_email,
     get_client_by_id,
     get_client_by_phone_number,
+    increment_ai_message_count,
     get_dashboard_summary_row,
     get_client_pdf_quota_snapshot,
     get_knowledge_crawl_job,
@@ -180,12 +183,15 @@ from database import (
     list_client_leads,
     list_recent_client_leads,
     list_scheduled_tasks,
+    plan_has_live_realtime_view,
+    plan_has_seo_scanner,
     record_knowledge_source,
     recompute_dashboard_summary_row,
     recompute_knowledge_summary,
     sync_client_billing_state,
     unblock_client_access,
     upsert_knowledge_base_item,
+    upsert_bseb_result,
     upsert_business_profile,
     update_super_admin_credentials,
     upsert_whatsapp_account,
@@ -226,6 +232,7 @@ from security import (
     ensure_safe_outbound_webhook_url,
     ensure_safe_text_input,
     ensure_websocket_message_size,
+    rate_limit_bseb_result_request,
     rate_limit_business_profile_image_upload,
     rate_limit_persona_generation_request,
     rate_limit_session,
@@ -273,6 +280,9 @@ REMINDER_DEDUPE_TTL_SECONDS = 60 * 60 * 6
 WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
 WHATSAPP_SOCKET_TOKEN_TTL_SECONDS = 60 * 10
 KNOWLEDGE_CRAWLER_ENABLED = os.getenv("KNOWLEDGE_CRAWLER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
+SERVICE_NAME = (os.getenv("SERVICE_NAME") or "fastapi-backend").strip() or "fastapi-backend"
+BSEB_RESULT_API_URL = (os.getenv("BSEB_RESULT_API_URL") or "https://api.matricbiharboard.com/api/result").strip()
+BSEB_RESULT_TIMEOUT_SECONDS = max(5.0, float(os.getenv("BSEB_RESULT_TIMEOUT_SECONDS", "12")))
 
 
 def _parse_csv_env(value: str | None) -> list[str]:
@@ -281,34 +291,58 @@ def _parse_csv_env(value: str | None) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
+def _normalize_public_url(value: str | None) -> str:
+    candidate = (value or "").strip().rstrip("/")
+    if not candidate:
+        return ""
+    parsed = urlparse(candidate)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _extract_host_from_url(value: str | None) -> str:
+    normalized_url = _normalize_public_url(value)
+    if not normalized_url:
+        return ""
+    parsed = urlparse(normalized_url)
+    return (parsed.hostname or "").strip().lower()
+
+
+def _configured_public_urls() -> list[str]:
+    env_keys = [
+        "APP_PUBLIC_URL",
+        "FRONTEND_PUBLIC_URL",
+        "BACKEND_PUBLIC_URL",
+        "PUBLIC_BACKEND_URL",
+        "RENDER_EXTERNAL_URL",
+    ]
+    values = [_normalize_public_url(os.getenv(key)) for key in env_keys]
+    values.extend(_normalize_public_url(item) for item in _parse_csv_env(os.getenv("FRONTEND_PUBLIC_URLS")))
+    values.extend(_normalize_public_url(item) for item in _parse_csv_env(os.getenv("BACKEND_PUBLIC_URLS")))
+    return [item for item in dict.fromkeys(values) if item]
+
+
 def _load_allowed_origins() -> list[str]:
     defaults = [
         "http://localhost:3000",
         "http://127.0.0.1:3000",
         "http://localhost:3001",
         "http://127.0.0.1:3001",
-        "https://trainingai.in",
-        "https://www.trainingai.in",
-        "https://resultfast-frontend.vercel.app",
-        "https://result-fast-frontend.vercel.app",
-        "https://resultfast-frontend-production.up.railway.app",
-        "https://result-fast-frontend.up.railway.app",
     ]
-    return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("CORS_ALLOWED_ORIGINS"))))
+    configured = _configured_public_urls()
+    extra = [_normalize_public_url(item) for item in _parse_csv_env(os.getenv("CORS_ALLOWED_ORIGINS"))]
+    return [item for item in dict.fromkeys([*defaults, *configured, *extra]) if item]
 
 
 def _load_allowed_hosts() -> list[str]:
     defaults = [
-        "trainingai.in",
-        "www.trainingai.in",
-        "resultfast-backend.onrender.com",
         "localhost",
         "127.0.0.1",
-        "*.vercel.app",
-        "*.onrender.com",
-        "*.up.railway.app",
     ]
-    return list(dict.fromkeys(defaults + _parse_csv_env(os.getenv("ALLOWED_HOSTS"))))
+    configured_hosts = [_extract_host_from_url(item) for item in _configured_public_urls()]
+    extra_hosts = [item.strip().lower() for item in _parse_csv_env(os.getenv("ALLOWED_HOSTS"))]
+    return [item for item in dict.fromkeys([*defaults, *configured_hosts, *extra_hosts]) if item]
 
 
 ALLOWED_ORIGINS = _load_allowed_origins()
@@ -363,6 +397,152 @@ def _sanitize_business_profile_text(value: str | None, *, field_name: str, max_l
     cleaned = bleach.clean(raw, tags=[], attributes={}, protocols=[], strip=True) if bleach else re.sub(r"<[^>]+>", " ", raw)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     return _validate_admin_text(cleaned, field_name=field_name, max_length=max_length)
+
+
+def _bseb_clean_text(value: Any, *, max_length: int = 240) -> str:
+    text = cleanse_untrusted_text(str(value or ""), max_length=max_length)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _bseb_pick_value(payload: dict[str, Any], *keys: str) -> Any:
+    for key in keys:
+        if key in payload and payload.get(key) not in {None, ""}:
+            return payload.get(key)
+    return None
+
+
+def _normalize_bseb_subjects(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    subject_candidates = [
+        _bseb_pick_value(payload, "subjects", "subjects_data", "subjectMarks", "subject_wise_marks", "marks"),
+    ]
+    result_payload = payload.get("result")
+    if isinstance(result_payload, dict):
+        subject_candidates.append(_bseb_pick_value(result_payload, "subjects", "subjects_data", "subjectMarks", "subject_wise_marks", "marks"))
+    subject_rows = next((candidate for candidate in subject_candidates if isinstance(candidate, list)), [])
+    normalized_subjects: list[dict[str, Any]] = []
+    for item in subject_rows:
+        if not isinstance(item, dict):
+            continue
+        subject_name = _bseb_clean_text(
+            _bseb_pick_value(item, "subject", "subject_name", "name", "paper", "paper_name"),
+            max_length=160,
+        )
+        if not subject_name:
+            continue
+        theory = _bseb_clean_text(_bseb_pick_value(item, "theory", "theory_marks", "written", "marks_obtained"), max_length=40)
+        practical = _bseb_clean_text(_bseb_pick_value(item, "practical", "ia", "internal_assessment", "practical_ia"), max_length=40)
+        total = _bseb_clean_text(_bseb_pick_value(item, "total", "total_marks", "obtained"), max_length=40)
+        normalized_subjects.append(
+            {
+                "subject": subject_name,
+                "theory": theory or "-",
+                "practical": practical or "-",
+                "total": total or "-",
+            }
+        )
+    return normalized_subjects
+
+
+def _normalize_bseb_result_payload(payload: dict[str, Any], *, roll_code: str, roll_no: str) -> dict[str, Any]:
+    result_payload = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    source_payload = result_payload if isinstance(result_payload, dict) and result_payload else payload
+    subjects = _normalize_bseb_subjects(payload)
+    total_marks_raw = _bseb_pick_value(source_payload, "total_marks", "total", "grand_total", "obtained_total")
+    try:
+        total_marks = int(str(total_marks_raw).strip())
+    except (TypeError, ValueError, AttributeError):
+        total_marks = 0
+    result_status = _bseb_clean_text(_bseb_pick_value(source_payload, "result_status", "status", "result"), max_length=80)
+    division = _bseb_clean_text(_bseb_pick_value(source_payload, "division", "result_division", "division_status"), max_length=80)
+    return {
+        "roll_code": roll_code,
+        "roll_no": roll_no,
+        "name": _bseb_clean_text(_bseb_pick_value(source_payload, "name", "student_name", "studentName"), max_length=160),
+        "father_name": _bseb_clean_text(_bseb_pick_value(source_payload, "father_name", "fathers_name", "fatherName"), max_length=160),
+        "registration_no": _bseb_clean_text(_bseb_pick_value(source_payload, "registration_no", "registration", "registrationNumber"), max_length=80),
+        "school_name": _bseb_clean_text(_bseb_pick_value(source_payload, "school_name", "school", "schoolName", "institution_name"), max_length=240),
+        "result_status": result_status or "Pending",
+        "division": division or result_status or "Pending",
+        "total_marks": total_marks,
+        "subjects": subjects,
+    }
+
+
+def _serialize_cached_bseb_result(cached_result: dict[str, Any]) -> dict[str, Any]:
+    try:
+        subjects = json.loads(str(cached_result.get("subjects_json") or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        subjects = []
+    if not isinstance(subjects, list):
+        subjects = []
+    return {
+        "roll_code": _bseb_clean_text(cached_result.get("roll_code"), max_length=40),
+        "roll_no": _bseb_clean_text(cached_result.get("roll_no"), max_length=40),
+        "name": _bseb_clean_text(cached_result.get("student_name"), max_length=160),
+        "father_name": _bseb_clean_text(cached_result.get("father_name"), max_length=160),
+        "registration_no": _bseb_clean_text(cached_result.get("registration_no"), max_length=80),
+        "school_name": _bseb_clean_text(cached_result.get("school_name"), max_length=240),
+        "result_status": _bseb_clean_text(cached_result.get("result_status"), max_length=80),
+        "division": _bseb_clean_text(cached_result.get("division"), max_length=80),
+        "total_marks": int(cached_result.get("total_marks") or 0),
+        "subjects": [
+            {
+                "subject": _bseb_clean_text(item.get("subject"), max_length=160),
+                "theory": _bseb_clean_text(item.get("theory"), max_length=40) or "-",
+                "practical": _bseb_clean_text(item.get("practical"), max_length=40) or "-",
+                "total": _bseb_clean_text(item.get("total"), max_length=40) or "-",
+            }
+            for item in subjects
+            if isinstance(item, dict)
+        ],
+    }
+
+
+async def _fetch_bseb_result_from_board(roll_code: str, roll_no: str) -> dict[str, Any]:
+    params = {
+        "roll_code": roll_code,
+        "roll_no": roll_no,
+        "rollCode": roll_code,
+        "rollNo": roll_no,
+    }
+    timeout = httpx.Timeout(BSEB_RESULT_TIMEOUT_SECONDS)
+    try:
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
+            response = await client.get(BSEB_RESULT_API_URL, params=params)
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.TimeoutException, httpx.HTTPError, ValueError, json.JSONDecodeError) as exc:
+        logger.warning("BSEB board request failed for roll_code=%s roll_no=%s: %s", roll_code, roll_no, exc)
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "Board server is currently busy. Please try after 5 minutes."},
+        ) from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(
+            status_code=503,
+            detail={"error": "Board server is currently busy. Please try after 5 minutes."},
+        )
+    if str(_bseb_pick_value(payload, "status", "success")).strip().lower() in {"false", "0", "failed", "error"}:
+        message = _bseb_clean_text(_bseb_pick_value(payload, "message", "detail", "error"), max_length=240)
+        raise HTTPException(status_code=404, detail=message or "Result not found for the given roll code and roll number.")
+    normalized = _normalize_bseb_result_payload(payload, roll_code=roll_code, roll_no=roll_no)
+    if not normalized.get("name") and not normalized.get("subjects"):
+        message = _bseb_clean_text(_bseb_pick_value(payload, "message", "detail", "error"), max_length=240)
+        raise HTTPException(status_code=404, detail=message or "Result not found for the given roll code and roll number.")
+    await upsert_bseb_result(
+        roll_code=roll_code,
+        roll_no=roll_no,
+        student_name=normalized.get("name"),
+        father_name=normalized.get("father_name"),
+        registration_no=normalized.get("registration_no"),
+        school_name=normalized.get("school_name"),
+        result_status=normalized.get("result_status"),
+        division=normalized.get("division"),
+        total_marks=int(normalized.get("total_marks") or 0),
+        subjects=normalized.get("subjects") or [],
+        raw_response=payload,
+    )
+    return normalized
 
 
 async def _trigger_business_profile_refresh(current_client: dict[str, Any], *, reason: str) -> bool:
@@ -1137,7 +1317,7 @@ def _normalize_domain(value: str) -> str | None:
 
 
 def _get_whatsapp_gateway_url() -> str:
-    return (os.getenv("WHATSAPP_GATEWAY_URL") or "https://resultfast-whatsapp-gateway.onrender.com").strip().rstrip("/")
+    return (os.getenv("WHATSAPP_GATEWAY_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
 
 
 def _get_whatsapp_gateway_key() -> str:
@@ -2444,13 +2624,14 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
     }
 
 
-async def _load_deepsight_overview(client_id: str) -> dict[str, Any]:
+async def _load_deepsight_overview(client_id: str, *, plan_code: str | None) -> dict[str, Any]:
+    history_days = get_plan_deepsight_history_days(plan_code)
     active_visitors, active_count, queue_depth, last_flush_at, recent_logs = await asyncio.gather(
         list_deepsight_active_visitors(client_id, limit=18),
         count_deepsight_active_visitors(client_id),
         get_deepsight_queue_depth(),
         get_deepsight_last_flush_at(),
-        list_recent_analytics_logs(client_id, limit=36),
+        list_recent_analytics_logs(client_id, limit=36, history_days=history_days),
     )
     recent_table = [
         {
@@ -2592,6 +2773,34 @@ async def _ensure_client_access(current_client: dict[str, Any]) -> dict[str, Any
             },
         )
     return billing
+
+
+def _raise_plan_upgrade_required(*, current_plan: str | None, required_plan: str, feature_name: str) -> None:
+    normalized_current_plan = sanitize_text(current_plan, max_length=40) or "trial"
+    raise HTTPException(
+        status_code=403,
+        detail=f"{feature_name} is locked on the {normalized_current_plan.upper()} plan. Upgrade to {required_plan.upper()} or above to continue.",
+    )
+
+
+def _ensure_deepsight_live_access(billing: dict[str, Any]) -> None:
+    current_plan = billing.get("plan_code")
+    if not plan_has_live_realtime_view(current_plan):
+        _raise_plan_upgrade_required(
+            current_plan=current_plan,
+            required_plan="pro",
+            feature_name="Live Real-Time View",
+        )
+
+
+def _ensure_deepsight_seo_access(billing: dict[str, Any]) -> None:
+    current_plan = billing.get("plan_code")
+    if not plan_has_seo_scanner(current_plan):
+        _raise_plan_upgrade_required(
+            current_plan=current_plan,
+            required_plan="pro",
+            feature_name="SEO Scanner",
+        )
 
 
 async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
@@ -2874,7 +3083,7 @@ async def global_exception_handler(_: Request, __: Exception):
 async def root_status() -> dict[str, str]:
     return {
         "status": "ok",
-        "service": "resultfast-backend",
+        "service": SERVICE_NAME,
     }
 
 
@@ -2888,14 +3097,17 @@ async def health_check() -> dict[str, str]:
 
 
 @app.get("/generate-audio", dependencies=[Depends(rate_limit_request)])
-async def generate_audio(text: str = Query(..., min_length=1, max_length=500)) -> Response:
+async def generate_audio(text: str = Query(..., min_length=1, max_length=500), current_client: dict = Depends(get_current_client)) -> Response:
     speech_text = sanitize_text(text, max_length=500).strip()
     if not speech_text:
         raise HTTPException(status_code=400, detail="Text is required.")
     try:
-        audio_bytes = await generate_tts_audio_bytes(speech_text)
+        await _ensure_client_access(current_client)
+        audio_bytes = await generate_tts_audio_bytes(current_client["client_id"], speech_text)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except AiUsageLimitReachedError as exc:
+        raise HTTPException(status_code=402, detail=str(exc)) from exc
     except Exception:  # noqa: BLE001
         logger.exception("TTS audio generation failed.")
         raise HTTPException(status_code=503, detail="Audio generation is unavailable right now.") from None
@@ -3121,6 +3333,35 @@ async def super_admin_update_pricing_catalog(
 @app.get("/api/public/pricing-catalog", dependencies=[Depends(rate_limit_request)])
 async def public_pricing_catalog() -> dict:
     return {"item": await get_pricing_catalog()}
+
+
+@app.get("/api/v1/bseb/result", dependencies=[Depends(rate_limit_bseb_result_request)])
+async def get_bseb_result_route(
+    roll_code: str = Query(..., min_length=4, max_length=12),
+    roll_no: str = Query(..., min_length=4, max_length=16),
+) -> dict:
+    safe_roll_code = re.sub(r"\D+", "", str(roll_code or "")).strip()
+    safe_roll_no = re.sub(r"\D+", "", str(roll_no or "")).strip()
+    if not safe_roll_code or not safe_roll_no:
+        raise HTTPException(status_code=400, detail="Roll Code and Roll Number must be numeric.")
+
+    cached_result = await get_bseb_result(safe_roll_code, safe_roll_no)
+    if cached_result:
+        return {
+            "source": "cache",
+            "item": _serialize_cached_bseb_result(cached_result),
+        }
+
+    try:
+        normalized = await _fetch_bseb_result_from_board(safe_roll_code, safe_roll_no)
+    except HTTPException as exc:
+        if exc.status_code == 503 and isinstance(exc.detail, dict):
+            return JSONResponse(content=exc.detail, status_code=503)
+        raise
+    return {
+        "source": "board",
+        "item": normalized,
+    }
 
 
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])
@@ -3909,13 +4150,15 @@ async def get_analytics(current_client: dict = Depends(get_current_client)) -> d
 
 @app.get("/api/client/deepsight/overview", dependencies=[Depends(rate_limit_request)])
 async def get_deepsight_overview(current_client: dict = Depends(get_current_client)) -> dict:
-    await _ensure_client_access(current_client)
-    return await _load_deepsight_overview(current_client["client_id"])
+    billing = await _ensure_client_access(current_client)
+    _ensure_deepsight_live_access(billing)
+    return await _load_deepsight_overview(current_client["client_id"], plan_code=billing.get("plan_code"))
 
 
 @app.post("/api/client/deepsight/audit", dependencies=[Depends(rate_limit_request)])
 async def run_deepsight_audit(payload: DeepSightSeoAuditPayload, current_client: dict = Depends(get_current_client)) -> dict:
-    await _ensure_client_access(current_client)
+    billing = await _ensure_client_access(current_client)
+    _ensure_deepsight_seo_access(billing)
     target_url = _validate_admin_text(payload.url, field_name="Audit URL", max_length=2000) or ""
     if not target_url:
         raise HTTPException(status_code=400, detail="Audit URL is required.")
