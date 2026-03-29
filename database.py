@@ -39,8 +39,10 @@ DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
 TRIAL_DAYS = 7
 PLAN_PRICES = {
     "trial": 0,
-    "pro": 199,
-    "agency": 499,
+    "starter": 199,
+    "basic": 499,
+    "pro": 999,
+    "scale": 1999,
 }
 PDF_MONTHLY_TEXT_LIMIT_DEFAULT = 50
 PDF_MONTHLY_OCR_LIMIT_DEFAULT = 10
@@ -48,12 +50,81 @@ PDF_QUOTA_RESET_DAYS = 30
 PLAN_CODE_ALIASES = {
     "free": "trial",
     "trial": "trial",
-    "monthly": "pro",
+    "starter": "starter",
+    "basic": "basic",
+    "monthly": "basic",
     "pro": "pro",
-    "quarterly": "agency",
-    "half_yearly": "agency",
-    "yearly": "agency",
-    "agency": "agency",
+    "quarterly": "pro",
+    "scale": "scale",
+    "half_yearly": "scale",
+    "yearly": "scale",
+    "agency": "scale",
+}
+
+DEFAULT_PRICING_CATALOG = {
+    "plans": [
+        {
+            "code": "starter",
+            "name": "Starter",
+            "price_inr": 199,
+            "period_label": "/ month",
+            "badge": "",
+            "description": "For first launch and lightweight websites.",
+            "cta_label": "Start Now",
+            "checkout_enabled": True,
+        },
+        {
+            "code": "basic",
+            "name": "Basic",
+            "price_inr": 499,
+            "period_label": "/ month",
+            "badge": "",
+            "description": "For growing websites that need leads plus human visibility.",
+            "cta_label": "Select Plan",
+            "checkout_enabled": True,
+        },
+        {
+            "code": "pro",
+            "name": "Pro",
+            "price_inr": 999,
+            "period_label": "/ month",
+            "badge": "Most Popular",
+            "description": "For serious businesses that want live activity, journey, and better conversion tools.",
+            "cta_label": "Top Choice",
+            "checkout_enabled": True,
+            "highlighted": True,
+        },
+        {
+            "code": "scale",
+            "name": "Scale",
+            "price_inr": 1999,
+            "period_label": "/ month",
+            "badge": "",
+            "description": "For high-volume operations, deeper analytics, and full unlock.",
+            "cta_label": "Upgrade",
+            "checkout_enabled": True,
+        },
+    ],
+    "feature_rows": [
+        {"label": "Traffic", "values": {"starter": "5,000 / month", "basic": "25,000 / month", "pro": "1,00,000 / month", "scale": "5,00,000 / month"}},
+        {"label": "AI Messages", "values": {"starter": "100 messages", "basic": "500 messages", "pro": "2,000 messages", "scale": "5,000 messages"}},
+        {"label": "Leads Capture", "values": {"starter": "Name, Email", "basic": "Name, Email, Phone", "pro": "Full Details + CSV", "scale": "Full Details + CSV"}},
+        {"label": "Live Real-Time View", "values": {"starter": "No", "basic": "No", "pro": "Live Active Users", "scale": "Full Live Pulse + OS Map"}},
+        {"label": "Visitor Journey", "values": {"starter": "No", "basic": "No", "pro": "Live Page Flow", "scale": "Full History Tracking"}},
+        {"label": "Visitor Context (IP, Geo)", "values": {"starter": "No", "basic": "No", "pro": "Yes", "scale": "Yes"}},
+        {"label": "DeepSight & SEO Scanner", "values": {"starter": "3 day history", "basic": "7 day history", "pro": "30 day history + audit", "scale": "90 day history + SEO scanner"}},
+        {"label": "Human Handoff (Live Chat)", "values": {"starter": "AI only", "basic": "Human takeover", "pro": "Priority live chat", "scale": "Multi-agent support"}},
+        {"label": "Knowledge Base", "values": {"starter": "1 website link", "basic": "3 links + 1 PDF", "pro": "10 links + 5 PDFs", "scale": "50 links / PDFs + SOPs"}},
+        {"label": "Webhooks Sync", "values": {"starter": "No", "basic": "No", "pro": "Connected", "scale": "Connected"}},
+        {"label": "CRM Integrations", "values": {"starter": "No", "basic": "No", "pro": "Limited", "scale": "Fully unlocked"}},
+        {"label": "TrendingAI Watermark", "values": {"starter": "Visible", "basic": "Visible", "pro": "Removed", "scale": "Removed + custom theme"}},
+        {"label": "Team Members", "values": {"starter": "1 Admin", "basic": "1 Admin", "pro": "3 Team Members", "scale": "Unlimited Members"}},
+        {"label": "Languages", "values": {"starter": "1 language", "basic": "1 language", "pro": "50+ languages", "scale": "50+ languages"}},
+        {"label": "Auto Popup", "values": {"starter": "No", "basic": "No", "pro": "Smart auto-popup", "scale": "Custom time triggers"}},
+        {"label": "Chat History", "values": {"starter": "7 days", "basic": "30 days", "pro": "6 months", "scale": "Lifetime"}},
+        {"label": "Support", "values": {"starter": "Email", "basic": "Email", "pro": "Priority", "scale": "Manager"}},
+    ],
+    "updated_at": None,
 }
 
 
@@ -124,6 +195,7 @@ def _safe_table_name(table_name: str) -> str:
         "knowledge_activity_logs",
         "analytics_logs",
         "dashboard_audit_logs",
+        "pricing_catalog",
         "business_profile",
         "business_profile_assets",
         "profile_history",
@@ -737,6 +809,16 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS pricing_catalog (
+            catalog_key TEXT PRIMARY KEY,
+            catalog_json TEXT NOT NULL,
+            updated_by TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS analytics_logs (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
@@ -1114,6 +1196,7 @@ async def init_db() -> None:
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_session_created ON analytics_logs(client_id, session_id, created_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_summary_updated_at ON dashboard_summary(updated_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_audit_logs_client_created ON dashboard_audit_logs(client_id, created_at DESC)")
+    await ensure_pricing_catalog()
 
 
 async def create_client(
@@ -1250,11 +1333,75 @@ async def get_client_billing(client_id: str) -> dict[str, Any] | None:
 
 def get_plan_leads_limit(plan_code: str | None) -> int:
     normalized = _normalize_plan_code(plan_code)
-    if normalized == "pro":
+    if normalized == "starter":
+        return 50
+    if normalized == "basic":
         return 150
-    if normalized == "agency":
+    if normalized == "pro":
+        return 500
+    if normalized == "scale":
         return 2000
     return 0
+
+
+def _sanitize_pricing_catalog_text(value: Any, *, max_length: int = 220) -> str:
+    return sanitize_text(value, max_length=max_length) or ""
+
+
+def _normalize_pricing_catalog(payload: dict[str, Any] | None) -> dict[str, Any]:
+    source = payload if isinstance(payload, dict) else {}
+    default_plans = DEFAULT_PRICING_CATALOG["plans"]
+    default_rows = DEFAULT_PRICING_CATALOG["feature_rows"]
+    plan_codes = [str(item["code"]) for item in default_plans]
+
+    incoming_plan_map = {
+        _sanitize_pricing_catalog_text(item.get("code"), max_length=40): item
+        for item in (source.get("plans") if isinstance(source.get("plans"), list) else [])
+        if isinstance(item, dict)
+    }
+    plans: list[dict[str, Any]] = []
+    for default_plan in default_plans:
+        incoming_plan = incoming_plan_map.get(default_plan["code"], {})
+        plans.append(
+            {
+                "code": default_plan["code"],
+                "name": _sanitize_pricing_catalog_text(incoming_plan.get("name") or default_plan["name"], max_length=60) or default_plan["name"],
+                "price_inr": max(0, int(incoming_plan.get("price_inr") or default_plan["price_inr"])),
+                "period_label": _sanitize_pricing_catalog_text(incoming_plan.get("period_label") or default_plan["period_label"], max_length=40) or default_plan["period_label"],
+                "badge": _sanitize_pricing_catalog_text(incoming_plan.get("badge") or default_plan.get("badge"), max_length=60),
+                "description": _sanitize_pricing_catalog_text(incoming_plan.get("description") or default_plan["description"], max_length=220) or default_plan["description"],
+                "cta_label": _sanitize_pricing_catalog_text(incoming_plan.get("cta_label") or default_plan["cta_label"], max_length=60) or default_plan["cta_label"],
+                "checkout_enabled": bool(incoming_plan.get("checkout_enabled", default_plan.get("checkout_enabled", True))),
+                "highlighted": bool(incoming_plan.get("highlighted", default_plan.get("highlighted", False))),
+            }
+        )
+
+    incoming_row_map = {
+        _sanitize_pricing_catalog_text(item.get("label"), max_length=120): item
+        for item in (source.get("feature_rows") if isinstance(source.get("feature_rows"), list) else [])
+        if isinstance(item, dict)
+    }
+    feature_rows: list[dict[str, Any]] = []
+    for default_row in default_rows:
+        incoming_row = incoming_row_map.get(default_row["label"], {})
+        incoming_values = incoming_row.get("values") if isinstance(incoming_row.get("values"), dict) else {}
+        normalized_values = {
+            code: _sanitize_pricing_catalog_text(incoming_values.get(code) or default_row["values"].get(code), max_length=120)
+            or default_row["values"].get(code, "")
+            for code in plan_codes
+        }
+        feature_rows.append(
+            {
+                "label": _sanitize_pricing_catalog_text(incoming_row.get("label") or default_row["label"], max_length=120) or default_row["label"],
+                "values": normalized_values,
+            }
+        )
+
+    return {
+        "plans": plans,
+        "feature_rows": feature_rows,
+        "updated_at": _sanitize_pricing_catalog_text(source.get("updated_at"), max_length=80) or None,
+    }
 
 
 def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
@@ -1756,6 +1903,63 @@ async def revoke_client_auth_sessions(client_id: str, *, revoke_reason: str) -> 
         ),
     )
     return await get_client_by_id(normalized_client_id)
+
+
+async def get_pricing_catalog() -> dict[str, Any]:
+    try:
+        row = await fetch_one("SELECT * FROM pricing_catalog WHERE catalog_key = 'default'", ())
+        if not row:
+            return _normalize_pricing_catalog(DEFAULT_PRICING_CATALOG)
+        raw_json = str(row.get("catalog_json") or "").strip()
+        payload: dict[str, Any] | None = None
+        if raw_json:
+            try:
+                payload = json.loads(raw_json)
+            except (TypeError, ValueError):
+                payload = None
+        catalog = _normalize_pricing_catalog(payload)
+        catalog["updated_at"] = row.get("updated_at") or catalog.get("updated_at")
+        return catalog
+    except Exception:
+        logger.exception("Unable to load pricing catalog from database. Falling back to default catalog.")
+        return _normalize_pricing_catalog(DEFAULT_PRICING_CATALOG)
+
+
+async def ensure_pricing_catalog() -> dict[str, Any]:
+    row = await fetch_one("SELECT catalog_key FROM pricing_catalog WHERE catalog_key = 'default'", ())
+    if row:
+        return await get_pricing_catalog()
+    payload = _normalize_pricing_catalog(DEFAULT_PRICING_CATALOG)
+    await execute(
+        """
+        INSERT INTO pricing_catalog (catalog_key, catalog_json, updated_by)
+        VALUES ('default', ?, ?)
+        """,
+        (
+            json.dumps(payload, ensure_ascii=True),
+            "system",
+        ),
+    )
+    return await get_pricing_catalog()
+
+
+async def update_pricing_catalog(payload: dict[str, Any], *, updated_by: str | None = None) -> dict[str, Any]:
+    normalized = _normalize_pricing_catalog(payload)
+    await execute(
+        """
+        INSERT INTO pricing_catalog (catalog_key, catalog_json, updated_by, updated_at)
+        VALUES ('default', ?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(catalog_key) DO UPDATE SET
+            catalog_json = excluded.catalog_json,
+            updated_by = excluded.updated_by,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            json.dumps(normalized, ensure_ascii=True),
+            _sanitize_pricing_catalog_text(updated_by, max_length=120) or "admin",
+        ),
+    )
+    return await get_pricing_catalog()
 
 
 async def ensure_client_uniqueness_constraints() -> None:

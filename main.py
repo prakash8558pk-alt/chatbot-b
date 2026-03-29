@@ -160,6 +160,7 @@ from database import (
     get_knowledge_chunk,
     get_manual_knowledge_chunk,
     get_order_by_id,
+    get_pricing_catalog,
     get_super_admin_by_id,
     get_whatsapp_account,
     init_db,
@@ -195,6 +196,7 @@ from database import (
     update_client_auth_credentials,
     update_integrations,
     update_lead_crm_fields,
+    update_pricing_catalog,
     update_persona_settings,
     update_widget_settings,
 )
@@ -1968,6 +1970,11 @@ class SuperAdminCredentialPayload(BaseModel):
     password: str | None = None
 
 
+class PricingCatalogPayload(BaseModel):
+    plans: list[dict[str, Any]]
+    feature_rows: list[dict[str, Any]]
+
+
 def _cache_key_client_me(client_id: str) -> str:
     return f"client:{client_id}:me"
 
@@ -3048,6 +3055,12 @@ async def super_admin_clients(current_admin: dict = Depends(get_current_super_ad
     return {"items": await list_all_client_accounts()}
 
 
+@app.get("/api/super-admin/pricing-catalog", dependencies=[Depends(rate_limit_request)])
+async def super_admin_pricing_catalog(current_admin: dict = Depends(get_current_super_admin)) -> dict:
+    _ = current_admin
+    return {"item": await get_pricing_catalog()}
+
+
 @app.post("/api/super-admin/clients/{client_id}/access", dependencies=[Depends(rate_limit_request)])
 async def super_admin_manage_access(
     client_id: str,
@@ -3088,6 +3101,23 @@ async def super_admin_update_account(
         "email": sanitize_text(updated.get("email"), max_length=255),
         "name": sanitize_text(updated.get("name"), max_length=120),
     }
+
+
+@app.put("/api/super-admin/pricing-catalog", dependencies=[Depends(rate_limit_request)])
+async def super_admin_update_pricing_catalog(
+    payload: PricingCatalogPayload,
+    current_admin: dict = Depends(get_current_super_admin),
+) -> dict:
+    updated = await update_pricing_catalog(
+        {"plans": payload.plans, "feature_rows": payload.feature_rows},
+        updated_by=sanitize_text(current_admin.get("email"), max_length=120) or sanitize_text(current_admin.get("id"), max_length=120),
+    )
+    return {"item": updated}
+
+
+@app.get("/api/public/pricing-catalog", dependencies=[Depends(rate_limit_request)])
+async def public_pricing_catalog() -> dict:
+    return {"item": await get_pricing_catalog()}
 
 
 @app.get("/api/auth/me", dependencies=[Depends(rate_limit_request)])

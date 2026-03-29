@@ -1,5 +1,6 @@
 import html
 import ipaddress
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,8 @@ from pathlib import Path
 from fastapi import HTTPException, Request, WebSocket, status
 
 from chat_memory import redis
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_RATE_LIMIT = 120
 AUTH_RATE_LIMIT = 40
@@ -83,14 +86,19 @@ async def _check_rate_limit(identifier: str, limit: int) -> None:
             )
         return
     key = f"ratelimit:{identifier}"
-    count = await redis.incr(key)
-    if int(count) == 1:
-        await redis.expire(key, WINDOW_SECONDS)
-    if int(count) > limit:
-        raise HTTPException(
-            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-            detail=f"Rate limit exceeded. Maximum {limit} requests per minute.",
-        )
+    try:
+        count = await redis.incr(key)
+        if int(count) == 1:
+            await redis.expire(key, WINDOW_SECONDS)
+        if int(count) > limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail=f"Rate limit exceeded. Maximum {limit} requests per minute.",
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Redis rate limit check failed for %s; allowing request to continue.", identifier)
 
 
 async def _get_window_rate_limit_count(identifier: str, *, window_seconds: int) -> int:
