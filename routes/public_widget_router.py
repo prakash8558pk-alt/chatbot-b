@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Reques
 def build_public_widget_router(
     *,
     rate_limit_request,
+    get_site_branding_snapshot,
     get_or_set_json_cache,
     cache_key_widget_config,
     read_cache_long_ttl_seconds: int,
@@ -31,6 +32,10 @@ def build_public_widget_router(
     extract_request_ip,
 ):
     router = APIRouter()
+
+    @router.get("/api/public/site-branding", dependencies=[Depends(rate_limit_request)])
+    async def get_public_site_branding() -> dict:
+        return {"item": await get_site_branding_snapshot()}
 
     def normalize_embed_domain(value: str | None) -> str:
         candidate = (value or "").strip().lower()

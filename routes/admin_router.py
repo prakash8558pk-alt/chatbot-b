@@ -1,6 +1,6 @@
 from typing import Any, Callable
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
 from auth import (
@@ -21,6 +21,7 @@ from database import (
     get_client_by_id,
     get_plan_team_seat_limit,
     get_pricing_catalog,
+    get_site_branding_snapshot,
     get_staff_invite_by_id,
     get_staff_permissions,
     list_all_client_accounts,
@@ -29,6 +30,7 @@ from database import (
     list_users,
     revoke_staff_invite,
     set_client_branding_ban,
+    set_site_branding_snapshot,
     unblock_client_access,
     update_pricing_catalog,
     update_super_admin_credentials,
@@ -91,6 +93,7 @@ def build_admin_router(
     check_plan_entitlement: Callable[..., Any],
     create_settings_audit_entry: Callable[..., Any],
     serialize_staff_invite: Callable[[dict[str, Any]], dict[str, Any]],
+    upload_secure_image: Callable[..., Any],
 ) -> APIRouter:
     router = APIRouter()
 
@@ -115,6 +118,39 @@ def build_admin_router(
     async def super_admin_pricing_catalog(current_admin: dict = Depends(get_current_super_admin)) -> dict:
         _ = current_admin
         return {"item": await get_pricing_catalog()}
+
+    @router.get("/api/super-admin/site-branding", dependencies=[Depends(rate_limit_request)])
+    async def super_admin_site_branding(current_admin: dict = Depends(get_current_super_admin)) -> dict:
+        _ = current_admin
+        return {"item": await get_site_branding_snapshot()}
+
+    @router.put("/api/super-admin/site-branding", dependencies=[Depends(rate_limit_request)])
+    async def super_admin_update_site_branding(
+        display_name: str = Form(default=""),
+        clear_logo: bool = Form(default=False),
+        clear_favicon: bool = Form(default=False),
+        site_logo: UploadFile | None = File(default=None),
+        site_favicon: UploadFile | None = File(default=None),
+        current_admin: dict = Depends(get_current_super_admin),
+    ) -> dict:
+        _ = current_admin
+        current = await get_site_branding_snapshot()
+        next_logo = sanitize_text(current.get("logo_image_url"), max_length=1000) or None
+        next_favicon = sanitize_text(current.get("favicon_image_url"), max_length=1000) or None
+        if clear_logo:
+            next_logo = None
+        elif site_logo is not None:
+            next_logo = await upload_secure_image(site_logo, "global-site", "site-branding")
+        if clear_favicon:
+            next_favicon = None
+        elif site_favicon is not None:
+            next_favicon = await upload_secure_image(site_favicon, "global-site", "site-branding")
+        updated = await set_site_branding_snapshot(
+            display_name=sanitize_text(display_name, max_length=120) or "",
+            logo_image_url=next_logo,
+            favicon_image_url=next_favicon,
+        )
+        return {"item": updated}
 
     @router.post("/api/super-admin/clients/{client_id}/access", dependencies=[Depends(rate_limit_request)])
     async def super_admin_manage_access(

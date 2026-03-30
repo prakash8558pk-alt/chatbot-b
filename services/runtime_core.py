@@ -181,6 +181,7 @@ from database import (
     get_whatsapp_account,
     get_order_by_id,
     get_pricing_catalog,
+    get_site_branding_snapshot,
     get_staff_invite_by_id,
     get_staff_permissions,
     get_super_admin_by_id,
@@ -2902,6 +2903,7 @@ app.include_router(
         check_plan_entitlement=check_plan_entitlement,
         create_settings_audit_entry=_create_settings_audit_entry,
         serialize_staff_invite=_serialize_staff_invite,
+        upload_secure_image=_upload_secure_image,
     )
 )
 app.include_router(
@@ -3232,6 +3234,7 @@ app.include_router(
 app.include_router(
     build_public_widget_router(
         rate_limit_request=rate_limit_request,
+        get_site_branding_snapshot=get_site_branding_snapshot,
         get_or_set_json_cache=_get_or_set_json_cache,
         cache_key_widget_config=_cache_key_widget_config,
         read_cache_long_ttl_seconds=READ_CACHE_LONG_TTL_SECONDS,

@@ -2420,85 +2420,137 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
     lead_count_subquery = "SELECT client_id, COUNT(*) AS total FROM leads GROUP BY client_id"
     if await _table_has_column("leads", "is_active"):
         lead_count_subquery = "SELECT client_id, COUNT(*) AS total FROM leads WHERE is_active = 1 GROUP BY client_id"
-    rows = await fetch_all(
-        """
-        SELECT
-            clients.client_id,
-            clients.name,
-            clients.business_name,
-            clients.phone_number,
-            clients.email,
-            clients.subscription_status,
-            client_billing.plan_code,
-            client_billing.billing_status,
-            client_billing.trial_ends_at,
-            client_billing.current_period_end,
-            client_billing.payment_required,
-            client_billing.access_blocked,
-            client_billing.blocked_reason,
-            client_billing.approved_months,
-            client_billing.last_payment_at,
-            client_billing.is_manual_override,
-            client_billing.custom_limits,
-            client_billing.assigned_discount,
-            client_billing.monthly_text_limit,
-            client_billing.monthly_text_used,
-            client_billing.monthly_ocr_limit,
-            client_billing.monthly_ocr_used,
-            client_billing.quota_reset_date,
-            client_billing.ai_message_count,
-            client_billing.ai_message_reset_date,
-            client_billing.is_branding_banned,
-            client_billing.current_period_start,
-            client_billing.updated_at,
-            latest_payment.cf_order_id AS last_cf_order_id,
-            latest_payment.order_amount AS last_payment_amount,
-            latest_payment.payment_source AS last_payment_source,
-            latest_payment.paid_at AS last_paid_at,
-            latest_login.created_at AS last_staff_login_at,
-            business_profile.brand_display_name,
-            business_profile.logo_image_url,
-            COALESCE(lead_counts.total, 0) AS lead_count,
-            COALESCE(ai_usage.total_tokens, 0) AS ai_tokens_today,
-            COALESCE(ai_usage.prompt_tokens, 0) AS ai_prompt_tokens_today,
-            COALESCE(ai_usage.completion_tokens, 0) AS ai_completion_tokens_today,
-            COALESCE(ai_usage.event_count, 0) AS ai_events_today
-        FROM clients
-        LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
-        LEFT JOIN (
-            SELECT p1.client_id, p1.cf_order_id, p1.order_amount, p1.payment_source, p1.paid_at
-            FROM cashfree_payments p1
-            INNER JOIN (
-                SELECT client_id, MAX(paid_at) AS latest_paid_at
-                FROM cashfree_payments
-                GROUP BY client_id
-            ) p2 ON p2.client_id = p1.client_id AND p2.latest_paid_at = p1.paid_at
-        ) latest_payment ON latest_payment.client_id = clients.client_id
-        LEFT JOIN (
-            SELECT client_id, MAX(created_at) AS created_at
-            FROM staff_login_events
-            GROUP BY client_id
-        ) latest_login ON latest_login.client_id = clients.client_id
-        LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
-        LEFT JOIN (
+    try:
+        rows = await fetch_all(
             """
-        + lead_count_subquery
-        + """
-        ) lead_counts ON lead_counts.client_id = clients.client_id
-        LEFT JOIN (
             SELECT
-                client_id,
-                COUNT(*) AS event_count,
-                COALESCE(SUM(total_tokens), 0) AS total_tokens,
-                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
-                COALESCE(SUM(completion_tokens), 0) AS completion_tokens
-            FROM ai_usage_events
-            WHERE datetime(created_at) >= datetime('now', 'start of day')
-            GROUP BY client_id
-        ) ai_usage ON ai_usage.client_id = clients.client_id
-        ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
-        """
-    )
+                clients.client_id,
+                clients.name,
+                clients.business_name,
+                clients.phone_number,
+                clients.email,
+                clients.subscription_status,
+                client_billing.plan_code,
+                client_billing.billing_status,
+                client_billing.trial_ends_at,
+                client_billing.current_period_end,
+                client_billing.payment_required,
+                client_billing.access_blocked,
+                client_billing.blocked_reason,
+                client_billing.approved_months,
+                client_billing.last_payment_at,
+                client_billing.is_manual_override,
+                client_billing.custom_limits,
+                client_billing.assigned_discount,
+                client_billing.monthly_text_limit,
+                client_billing.monthly_text_used,
+                client_billing.monthly_ocr_limit,
+                client_billing.monthly_ocr_used,
+                client_billing.quota_reset_date,
+                client_billing.ai_message_count,
+                client_billing.ai_message_reset_date,
+                client_billing.is_branding_banned,
+                client_billing.current_period_start,
+                client_billing.updated_at,
+                latest_payment.cf_order_id AS last_cf_order_id,
+                latest_payment.order_amount AS last_payment_amount,
+                latest_payment.payment_source AS last_payment_source,
+                latest_payment.paid_at AS last_paid_at,
+                latest_login.created_at AS last_staff_login_at,
+                business_profile.brand_display_name,
+                business_profile.logo_image_url,
+                COALESCE(lead_counts.total, 0) AS lead_count,
+                COALESCE(ai_usage.total_tokens, 0) AS ai_tokens_today,
+                COALESCE(ai_usage.prompt_tokens, 0) AS ai_prompt_tokens_today,
+                COALESCE(ai_usage.completion_tokens, 0) AS ai_completion_tokens_today,
+                COALESCE(ai_usage.event_count, 0) AS ai_events_today
+            FROM clients
+            LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
+            LEFT JOIN (
+                SELECT p1.client_id, p1.cf_order_id, p1.order_amount, p1.payment_source, p1.paid_at
+                FROM cashfree_payments p1
+                INNER JOIN (
+                    SELECT client_id, MAX(paid_at) AS latest_paid_at
+                    FROM cashfree_payments
+                    GROUP BY client_id
+                ) p2 ON p2.client_id = p1.client_id AND p2.latest_paid_at = p1.paid_at
+            ) latest_payment ON latest_payment.client_id = clients.client_id
+            LEFT JOIN (
+                SELECT client_id, MAX(created_at) AS created_at
+                FROM staff_login_events
+                GROUP BY client_id
+            ) latest_login ON latest_login.client_id = clients.client_id
+            LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
+            LEFT JOIN (
+                """
+            + lead_count_subquery
+            + """
+            ) lead_counts ON lead_counts.client_id = clients.client_id
+            LEFT JOIN (
+                SELECT
+                    client_id,
+                    COUNT(*) AS event_count,
+                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                    COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+                FROM ai_usage_events
+                WHERE datetime(created_at) >= datetime('now', 'start of day')
+                GROUP BY client_id
+            ) ai_usage ON ai_usage.client_id = clients.client_id
+            ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
+            """
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Falling back to simplified super-admin client query: %s", exc)
+        rows = await fetch_all(
+            """
+            SELECT
+                clients.client_id,
+                clients.name,
+                clients.business_name,
+                clients.phone_number,
+                clients.email,
+                clients.subscription_status,
+                client_billing.plan_code,
+                client_billing.billing_status,
+                client_billing.trial_ends_at,
+                client_billing.current_period_end,
+                client_billing.payment_required,
+                client_billing.access_blocked,
+                client_billing.blocked_reason,
+                client_billing.approved_months,
+                client_billing.last_payment_at,
+                client_billing.is_manual_override,
+                client_billing.custom_limits,
+                client_billing.assigned_discount,
+                client_billing.monthly_text_limit,
+                client_billing.monthly_text_used,
+                client_billing.monthly_ocr_limit,
+                client_billing.monthly_ocr_used,
+                client_billing.quota_reset_date,
+                client_billing.ai_message_count,
+                client_billing.ai_message_reset_date,
+                client_billing.is_branding_banned,
+                client_billing.current_period_start,
+                client_billing.updated_at,
+                business_profile.brand_display_name,
+                business_profile.logo_image_url,
+                0 AS lead_count,
+                0 AS ai_tokens_today,
+                0 AS ai_prompt_tokens_today,
+                0 AS ai_completion_tokens_today,
+                0 AS ai_events_today,
+                NULL AS last_cf_order_id,
+                NULL AS last_payment_amount,
+                NULL AS last_payment_source,
+                NULL AS last_paid_at,
+                NULL AS last_staff_login_at
+            FROM clients
+            LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
+            LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
+            ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
+            """
+        )
     items: list[dict[str, Any]] = []
     for row in rows:
         client_id = sanitize_text(row.get("client_id"), max_length=100) or ""
@@ -2821,6 +2873,11 @@ DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
     "GLOBAL_DAILY_AI_TOKEN_LIMIT": max(0, _env_int("GLOBAL_DAILY_AI_TOKEN_LIMIT", 0)),
     "GLOBAL_DAILY_AI_USER_TOKEN_LIMIT": max(0, _env_int("GLOBAL_DAILY_AI_USER_TOKEN_LIMIT", 0)),
 }
+DEFAULT_SITE_BRANDING_SETTINGS: dict[str, str] = {
+    "SITE_BRAND_DISPLAY_NAME": _normalize_text(os.getenv("SITE_BRAND_DISPLAY_NAME"), max_length=120) or "",
+    "SITE_BRAND_LOGO_IMAGE_URL": _normalize_text(os.getenv("SITE_BRAND_LOGO_IMAGE_URL"), max_length=1000) or "",
+    "SITE_BRAND_FAVICON_IMAGE_URL": _normalize_text(os.getenv("SITE_BRAND_FAVICON_IMAGE_URL"), max_length=1000) or "",
+}
 AI_COST_PER_1K_TOKENS_INR = max(0.0, _env_float("AI_COST_PER_1K_TOKENS_INR", 0.12))
 INFRA_COST_PER_CLIENT_MONTHLY_INR = max(0.0, _env_float("INFRA_COST_PER_CLIENT_MONTHLY_INR", 49.0))
 
@@ -2859,6 +2916,31 @@ async def get_runtime_settings_snapshot() -> dict[str, Any]:
         stored = next((row.get("setting_value") for row in rows if str(row.get("setting_key") or "") == key), None)
         snapshot[key] = _coerce_runtime_setting(stored, default)
     return snapshot
+
+
+async def get_site_branding_snapshot() -> dict[str, Any]:
+    rows = await fetch_all("SELECT setting_key, setting_value FROM app_runtime_settings", ())
+    snapshot: dict[str, Any] = {}
+    for key, default in DEFAULT_SITE_BRANDING_SETTINGS.items():
+        stored = next((row.get("setting_value") for row in rows if str(row.get("setting_key") or "") == key), None)
+        snapshot[key] = sanitize_text(stored if stored is not None else default, max_length=1000 if "URL" in key else 120) or ""
+    return {
+        "display_name": sanitize_text(snapshot.get("SITE_BRAND_DISPLAY_NAME"), max_length=120) or "",
+        "logo_image_url": sanitize_text(snapshot.get("SITE_BRAND_LOGO_IMAGE_URL"), max_length=1000) or None,
+        "favicon_image_url": sanitize_text(snapshot.get("SITE_BRAND_FAVICON_IMAGE_URL"), max_length=1000) or None,
+    }
+
+
+async def set_site_branding_snapshot(
+    *,
+    display_name: str | None,
+    logo_image_url: str | None,
+    favicon_image_url: str | None,
+) -> dict[str, Any]:
+    await set_runtime_setting("SITE_BRAND_DISPLAY_NAME", _normalize_text(display_name, max_length=120) or "")
+    await set_runtime_setting("SITE_BRAND_LOGO_IMAGE_URL", _normalize_text(logo_image_url, max_length=1000) or "")
+    await set_runtime_setting("SITE_BRAND_FAVICON_IMAGE_URL", _normalize_text(favicon_image_url, max_length=1000) or "")
+    return await get_site_branding_snapshot()
 
 
 async def log_ai_usage_event(
