@@ -131,8 +131,17 @@ async def _get_plan_config(plan_code: str, *, duration_months: int = 1, billing:
 
 
 def _resolve_public_app_url(request: Request) -> str:
-    origin = request.headers.get("origin") or request.headers.get("referer") or os.getenv("APP_PUBLIC_URL") or os.getenv("FRONTEND_PUBLIC_URL") or ""
-    safe_origin = str(origin or "").rstrip("/")
+    raw_origin = (
+        request.headers.get("x-app-origin")
+        or request.headers.get("origin")
+        or request.headers.get("referer")
+        or os.getenv("APP_PUBLIC_URL")
+        or os.getenv("FRONTEND_PUBLIC_URL")
+        or ""
+    )
+    safe_origin = str(raw_origin or "").rstrip("/")
+    if safe_origin and "://" in safe_origin:
+        safe_origin = safe_origin.split("://", 1)[0] + "://" + safe_origin.split("://", 1)[1].split("/", 1)[0]
     if not safe_origin:
         raise HTTPException(status_code=500, detail="APP_PUBLIC_URL or FRONTEND_PUBLIC_URL is required for payment redirects.")
     return safe_origin
