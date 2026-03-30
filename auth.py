@@ -1042,6 +1042,7 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
         failed_key = _client_failed_email_login_key(email)
         await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
         client = await get_client_by_email(email)
+        staff_user = None
         auth_role = "client"
         staff_user_id: str | None = None
         is_valid = False
