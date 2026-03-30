@@ -1645,7 +1645,7 @@ async def add_security_headers(request: Request, call_next):
 @app.middleware("http")
 async def public_widget_cors(request: Request, call_next):
     if request.url.path.startswith("/api/public/widget/") or request.url.path.startswith("/generate-audio"):
-        origin = _resolve_allowed_origin(request)
+        origin = _resolve_allowed_origin(request, allowed_origins=ALLOWED_ORIGINS)
         headers = {
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Widget-Session-Token",
@@ -1692,7 +1692,7 @@ async def enforce_runtime_maintenance_mode(request: Request, call_next):
 @app.middleware("http")
 async def client_api_cors(request: Request, call_next):
     if request.url.path.startswith("/api/client/"):
-        origin = _resolve_allowed_origin(request)
+        origin = _resolve_allowed_origin(request, allowed_origins=ALLOWED_ORIGINS)
         headers = _cors_headers_for_origin(origin, allow_credentials=True)
         if request.method == "OPTIONS":
             return Response(status_code=204, headers=headers)
