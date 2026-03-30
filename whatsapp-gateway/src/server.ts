@@ -24,20 +24,13 @@ const app = express();
 app.disable("x-powered-by");
 
 function parseAllowedOrigins() {
-  const defaults = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-    "https://trainingai.in",
-    "https://www.trainingai.in",
-    "https://resultfast-backend.onrender.com",
-  ];
   const configured = String(
     process.env.WHATSAPP_CORS_ALLOWED_ORIGINS || process.env.CORS_ALLOWED_ORIGINS || "",
   )
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
-  return Array.from(new Set([...defaults, ...configured]));
+  return Array.from(new Set(configured));
 }
 
 const allowedOrigins = parseAllowedOrigins();

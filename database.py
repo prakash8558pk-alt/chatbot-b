@@ -2,18 +2,19 @@ import json
 import math
 import os
 import re
-import sqlite3
+import secrets
 import uuid
 import asyncio
+import hashlib
 import logging
-from asyncio import Lock, to_thread
+from asyncio import Lock
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlsplit
 
 from env_loader import load_backend_env
 from passlib.context import CryptContext
-from security import sanitize_text
+from security import anonymize_ip_address, sanitize_text, scrub_sensitive_data
 
 try:
     import libsql_client
@@ -23,11 +24,9 @@ except ImportError:
 load_backend_env()
 logger = logging.getLogger(__name__)
 
-LOCAL_DB_PATH = Path(os.getenv("LOCAL_SQLITE_PATH", str(Path(__file__).resolve().parent / "app.db")))
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 REMOTE_DB_TIMEOUT_SECONDS = float(os.getenv("REMOTE_DB_TIMEOUT_SECONDS", "12"))
-LOCAL_SQLITE_ENABLED = os.getenv("LOCAL_SQLITE_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 DB_INIT_LOCK = Lock()
 PDF_QUOTA_LOCKS_GUARD = Lock()
@@ -51,6 +50,16 @@ PDF_MONTHLY_TEXT_LIMIT_DEFAULT = 50
 PDF_MONTHLY_OCR_LIMIT_DEFAULT = 10
 PDF_QUOTA_RESET_DAYS = 30
 AI_MESSAGE_RESET_DAYS = 30
+STAFF_DEFAULT_PERMISSIONS = {
+    "view_analytics": False,
+    "access_knowledge_base": False,
+    "manage_billing": False,
+    "access_live_chat": True,
+    "access_deepsight": False,
+    "access_whatsapp": False,
+    "access_settings": False,
+    "live_chat_only": True,
+}
 PLAN_CODE_ALIASES = {
     "free": "trial",
     "trial": "trial",
@@ -121,13 +130,17 @@ DEFAULT_PRICING_CATALOG = {
         {"label": "Knowledge Base", "values": {"starter": "1 website link", "basic": "3 links + 1 PDF", "pro": "10 links + 5 PDFs", "scale": "50 links / PDFs + SOPs"}},
         {"label": "Webhooks Sync", "values": {"starter": "No", "basic": "No", "pro": "Connected", "scale": "Connected"}},
         {"label": "CRM Integrations", "values": {"starter": "No", "basic": "No", "pro": "Limited", "scale": "Fully unlocked"}},
-        {"label": "TrendingAI Watermark", "values": {"starter": "Visible", "basic": "Visible", "pro": "Removed", "scale": "Removed + custom theme"}},
+        {"label": "TrendingAI Watermark", "values": {"starter": "Visible", "basic": "Visible", "pro": "Visible", "scale": "Removed"}},
         {"label": "Team Members", "values": {"starter": "1 Admin", "basic": "1 Admin", "pro": "3 Team Members", "scale": "Unlimited Members"}},
         {"label": "Languages", "values": {"starter": "1 language", "basic": "1 language", "pro": "50+ languages", "scale": "50+ languages"}},
         {"label": "Auto Popup", "values": {"starter": "No", "basic": "No", "pro": "Smart auto-popup", "scale": "Custom time triggers"}},
         {"label": "Chat History", "values": {"starter": "7 days", "basic": "30 days", "pro": "6 months", "scale": "Lifetime"}},
         {"label": "Support", "values": {"starter": "Email", "basic": "Email", "pro": "Priority", "scale": "Manager"}},
     ],
+    "global_discounts": {
+        "6": {"enabled": False, "type": "percent", "value": 0, "label": ""},
+        "12": {"enabled": False, "type": "percent", "value": 0, "label": ""},
+    },
     "updated_at": None,
 }
 
@@ -173,6 +186,8 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("knowledge_chunks", "archived_at"): "ALTER TABLE knowledge_chunks ADD COLUMN archived_at TEXT",
     ("knowledge_chunks", "chunk_hash"): "ALTER TABLE knowledge_chunks ADD COLUMN chunk_hash TEXT",
     ("business_profile", "owner_user_id"): "ALTER TABLE business_profile ADD COLUMN owner_user_id TEXT",
+    ("business_profile", "brand_display_name"): "ALTER TABLE business_profile ADD COLUMN brand_display_name TEXT",
+    ("business_profile", "favicon_image_url"): "ALTER TABLE business_profile ADD COLUMN favicon_image_url TEXT",
     ("business_profile_assets", "owner_user_id"): "ALTER TABLE business_profile_assets ADD COLUMN owner_user_id TEXT",
     ("profile_history", "owner_user_id"): "ALTER TABLE profile_history ADD COLUMN owner_user_id TEXT",
     ("profile_history", "changed_by_user_id"): "ALTER TABLE profile_history ADD COLUMN changed_by_user_id TEXT",
@@ -185,45 +200,82 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("client_billing", "quota_reset_date"): "ALTER TABLE client_billing ADD COLUMN quota_reset_date TEXT",
     ("client_billing", "ai_message_count"): "ALTER TABLE client_billing ADD COLUMN ai_message_count INTEGER NOT NULL DEFAULT 0",
     ("client_billing", "ai_message_reset_date"): "ALTER TABLE client_billing ADD COLUMN ai_message_reset_date TEXT",
+    ("client_billing", "is_branding_banned"): "ALTER TABLE client_billing ADD COLUMN is_branding_banned INTEGER NOT NULL DEFAULT 0",
+    ("client_billing", "gateway_customer_id"): "ALTER TABLE client_billing ADD COLUMN gateway_customer_id TEXT",
+    ("client_billing", "gateway_subscription_id"): "ALTER TABLE client_billing ADD COLUMN gateway_subscription_id TEXT",
+    ("client_billing", "last_transaction_id"): "ALTER TABLE client_billing ADD COLUMN last_transaction_id TEXT",
+    ("client_billing", "payment_gateway_used"): "ALTER TABLE client_billing ADD COLUMN payment_gateway_used TEXT",
+    ("users", "password_hash"): "ALTER TABLE users ADD COLUMN password_hash TEXT",
+    ("users", "auth_revoked_after"): "ALTER TABLE users ADD COLUMN auth_revoked_after TEXT",
+    ("users", "is_active"): "ALTER TABLE users ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1",
+    ("users", "updated_at"): "ALTER TABLE users ADD COLUMN updated_at TEXT",
+    ("users", "invite_id"): "ALTER TABLE users ADD COLUMN invite_id TEXT",
+    ("users", "permissions"): "ALTER TABLE users ADD COLUMN permissions TEXT",
+    ("users", "last_login_at"): "ALTER TABLE users ADD COLUMN last_login_at TEXT",
+    ("client_billing", "is_manual_override"): "ALTER TABLE client_billing ADD COLUMN is_manual_override INTEGER NOT NULL DEFAULT 0",
+    ("client_billing", "custom_limits"): "ALTER TABLE client_billing ADD COLUMN custom_limits TEXT",
+    ("client_billing", "assigned_discount"): "ALTER TABLE client_billing ADD COLUMN assigned_discount TEXT",
+    ("widget_preferences", "allowed_domains"): "ALTER TABLE widget_preferences ADD COLUMN allowed_domains TEXT",
+    ("widget_preferences", "health_monitor_enabled"): "ALTER TABLE widget_preferences ADD COLUMN health_monitor_enabled INTEGER NOT NULL DEFAULT 0",
+}
+
+SAFE_TABLE_NAMES = {
+    "clients",
+    "leads",
+    "clients_new",
+    "knowledge_sources",
+    "knowledge_chunks",
+    "knowledge_crawl_jobs",
+    "knowledge_summary",
+    "dashboard_summary",
+    "knowledge_activity_logs",
+    "analytics_logs",
+    "dashboard_audit_logs",
+    "system_error_logs",
+    "pricing_catalog",
+    "app_runtime_settings",
+    "business_profile",
+    "business_profile_assets",
+    "profile_history",
+    "widget_preferences",
+    "widget_uploads",
+    "staff_invites",
+    "whatsapp_accounts",
+    "whatsapp_chat_settings",
+    "client_billing",
+    "cashfree_payments",
+    "ai_usage_events",
+    "users",
+    "super_admins",
+    "auth_token_denylist",
+    "auth_refresh_tokens",
+    "auth_failed_attempts",
+    "auth_exchange_codes",
+    "request_rate_limits",
+    "persona_generation_cache",
+    "activity_logs",
+    "settings_audit_logs",
+    "scheduled_tasks",
+    "knowledge_base",
+    "orders",
+    "staff_login_events",
+    "chat_session_assignments",
+    "site_health_events",
+}
+
+TABLE_SCHEMA_INTROSPECTION_QUERIES = {
+    table_name: f"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = '{table_name}'"
+    for table_name in SAFE_TABLE_NAMES
+}
+
+TABLE_COUNT_QUERIES = {
+    table_name: f"SELECT COUNT(*) AS total FROM {table_name}"
+    for table_name in SAFE_TABLE_NAMES
 }
 
 
 def _safe_table_name(table_name: str) -> str:
-    if table_name not in {
-        "clients",
-        "leads",
-        "clients_new",
-        "knowledge_sources",
-        "knowledge_chunks",
-        "knowledge_crawl_jobs",
-        "knowledge_summary",
-        "dashboard_summary",
-        "knowledge_activity_logs",
-        "analytics_logs",
-        "dashboard_audit_logs",
-        "pricing_catalog",
-        "business_profile",
-        "business_profile_assets",
-        "profile_history",
-        "widget_preferences",
-        "widget_uploads",
-        "whatsapp_accounts",
-        "whatsapp_chat_settings",
-        "client_billing",
-        "users",
-        "super_admins",
-        "auth_token_denylist",
-        "auth_refresh_tokens",
-        "auth_failed_attempts",
-        "auth_exchange_codes",
-        "request_rate_limits",
-        "persona_generation_cache",
-        "activity_logs",
-        "settings_audit_logs",
-        "scheduled_tasks",
-        "knowledge_base",
-        "orders",
-    }:
+    if table_name not in SAFE_TABLE_NAMES:
         raise ValueError("Unsupported table name.")
     return table_name
 
@@ -278,11 +330,14 @@ async def _ensure_remote_client():
     async with DB_INIT_LOCK:
         if REMOTE_CLIENT is not None:
             return REMOTE_CLIENT
-        if TURSO_DATABASE_URL and libsql_client is not None:
-            REMOTE_CLIENT = libsql_client.create_client(
-                TURSO_DATABASE_URL,
-                auth_token=TURSO_AUTH_TOKEN or None,
-            )
+        if not TURSO_DATABASE_URL:
+            raise DatabaseExecutionError("TURSO_DATABASE_URL is required. Local SQLite fallback has been removed.")
+        if libsql_client is None:
+            raise DatabaseExecutionError("libsql_client is required to connect to Turso.")
+        REMOTE_CLIENT = libsql_client.create_client(
+            TURSO_DATABASE_URL,
+            auth_token=TURSO_AUTH_TOKEN or None,
+        )
         return REMOTE_CLIENT
 
 
@@ -309,100 +364,62 @@ def _extract_remote_error_message(exc: Exception) -> str:
 
 async def _remote_execute(query: str, params: Sequence[Any] = ()):
     remote_client = await _ensure_remote_client()
-    if remote_client is None:
-        return None
     try:
         return await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
     except Exception as exc:
         error_message = _extract_remote_error_message(exc)
-        logger.exception(
+        logger.error(
             "Remote database query failed. query=%s params=%s error=%s",
             _compact_query(query),
-            list(params),
-            error_message,
+            scrub_sensitive_data(list(params), max_length=1000),
+            scrub_sensitive_data(error_message, max_length=1000),
         )
         raise DatabaseExecutionError(error_message) from exc
 
-def _sqlite_execute(query: str, params: Sequence[Any] = (), fetch: str = "none") -> Any:
-    if not LOCAL_SQLITE_ENABLED:
-        raise DatabaseExecutionError(
-            "Local SQLite fallback is disabled. Configure TURSO_DATABASE_URL/TURSO_AUTH_TOKEN or enable LOCAL_SQLITE_ENABLED for local development."
-        )
-    connection = sqlite3.connect(str(LOCAL_DB_PATH))
-    connection.row_factory = sqlite3.Row
-    try:
-        cursor = connection.execute(query, tuple(params))
-        connection.commit()
-        if fetch == "one":
-            row = cursor.fetchone()
-            return dict(row) if row is not None else None
-        if fetch == "all":
-            rows = cursor.fetchall()
-            return [dict(row) for row in rows]
-        return cursor.lastrowid or 0
-    finally:
-        connection.close()
-
-
 async def fetch_one(query: str, params: Sequence[Any] = ()) -> dict[str, Any] | None:
-    remote_client = await _ensure_remote_client()
-    if remote_client is not None:
-        result = await _remote_execute(query, params)
-        if not result.rows:
-            return None
-        return result.rows[0].asdict()
-    return await to_thread(_sqlite_execute, query, params, "one")
+    result = await _remote_execute(query, params)
+    if not result.rows:
+        return None
+    return result.rows[0].asdict()
 
 
 async def fetch_all(query: str, params: Sequence[Any] = ()) -> list[dict[str, Any]]:
-    remote_client = await _ensure_remote_client()
-    if remote_client is not None:
-        result = await _remote_execute(query, params)
-        return [row.asdict() for row in result.rows]
-    return await to_thread(_sqlite_execute, query, params, "all")
+    result = await _remote_execute(query, params)
+    return [row.asdict() for row in result.rows]
 
 
 async def execute(query: str, params: Sequence[Any] = ()) -> int:
-    remote_client = await _ensure_remote_client()
-    if remote_client is not None:
-        result = await _remote_execute(query, params)
-        return int(result.last_insert_rowid or result.rows_affected or 0)
-    return await to_thread(_sqlite_execute, query, params, "none")
+    result = await _remote_execute(query, params)
+    return int(result.last_insert_rowid or result.rows_affected or 0)
+
+
+async def count_rows_for_table(table_name: str) -> int:
+    safe_table_name = _safe_table_name(table_name)
+    row = await fetch_one(TABLE_COUNT_QUERIES[safe_table_name], ())
+    return int((row or {}).get("total") or 0)
 
 
 async def _get_table_columns(table_name: str) -> set[str]:
     safe_table_name = _safe_table_name(table_name)
-    remote_client = await _ensure_remote_client()
-    if remote_client is not None:
-        try:
-            result = await asyncio.wait_for(remote_client.execute(f"SELECT * FROM {safe_table_name} LIMIT 0"), timeout=REMOTE_DB_TIMEOUT_SECONDS)
-            columns_attr = getattr(result, "columns", None)
-            if isinstance(columns_attr, list) and columns_attr:
-                return {str(column) for column in columns_attr}
-        except Exception:
-            pass
+    row = await fetch_one(TABLE_SCHEMA_INTROSPECTION_QUERIES[safe_table_name], ())
+    create_sql = str((row or {}).get("sql") or "")
+    if not create_sql:
+        return set()
 
-        row = await fetch_one("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (safe_table_name,))
-        create_sql = str((row or {}).get("sql") or "")
-        if not create_sql:
-            return set()
-
-        match = re.search(r"\((.*)\)", create_sql, flags=re.S)
-        body = match.group(1) if match else create_sql
-        columns: set[str] = set()
-        for part in body.split(","):
-            candidate = part.strip()
-            if not candidate:
-                continue
-            upper_candidate = candidate.upper()
-            if upper_candidate.startswith(("PRIMARY ", "FOREIGN ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
-                continue
-            column_match = re.match(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+', candidate)
-            if column_match:
-                columns.add(column_match.group(1))
-        return columns
-    rows = await fetch_all(f"PRAGMA table_info({safe_table_name})")
-    return {str(row.get("name")) for row in rows if row.get("name")}
+    match = re.search(r"\((.*)\)", create_sql, flags=re.S)
+    body = match.group(1) if match else create_sql
+    columns: set[str] = set()
+    for part in body.split(","):
+        candidate = part.strip()
+        if not candidate:
+            continue
+        upper_candidate = candidate.upper()
+        if upper_candidate.startswith(("PRIMARY ", "FOREIGN ", "UNIQUE ", "CHECK ", "CONSTRAINT ")):
+            continue
+        column_match = re.match(r'^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+', candidate)
+        if column_match:
+            columns.add(column_match.group(1))
+    return columns
 
 
 def normalize_phone_number(value: str | None) -> str | None:
@@ -489,6 +506,112 @@ def _parse_datetime(value: str | None) -> datetime | None:
 def _normalize_plan_code(value: str | None) -> str:
     candidate = (value or "").strip().lower()
     return PLAN_CODE_ALIASES.get(candidate, "trial")
+
+
+def _normalize_allowed_domains(value: Any) -> list[str]:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                parsed_value = json.loads(stripped)
+            except Exception:  # noqa: BLE001
+                parsed_value = None
+            if isinstance(parsed_value, list):
+                raw_items = [str(item) for item in parsed_value]
+            else:
+                raw_items = re.split(r"[\n,]+", value)
+        else:
+            raw_items = re.split(r"[\n,]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = [str(item) for item in value]
+    else:
+        raw_items = []
+        parsed_json = None
+        if value:
+            try:
+                parsed_json = json.loads(str(value))
+            except Exception:  # noqa: BLE001
+                parsed_json = None
+        if isinstance(parsed_json, list):
+            raw_items = [str(item) for item in parsed_json]
+    seen: set[str] = set()
+    domains: list[str] = []
+    for item in raw_items:
+        candidate = (item or "").strip().lower()
+        if not candidate:
+            continue
+        if "://" in candidate:
+            try:
+                candidate = (urlsplit(candidate).hostname or "").strip().lower()
+            except ValueError:
+                candidate = ""
+        candidate = candidate.lstrip(".")
+        if candidate.startswith("www."):
+            candidate = candidate[4:]
+        candidate = re.sub(r"[^a-z0-9.\-]", "", candidate)
+        if not candidate or "." not in candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        domains.append(candidate[:255])
+    return domains
+
+
+def _normalize_site_health_url(value: str | None) -> str:
+    candidate = scrub_sensitive_data(value or "", max_length=1200).strip()
+    if not candidate:
+        return ""
+    try:
+        parts = urlsplit(candidate)
+    except ValueError:
+        return ""
+    if parts.scheme not in {"http", "https"}:
+        return ""
+    host = (parts.hostname or "").strip().lower()
+    if not host:
+        return ""
+    path = parts.path or "/"
+    normalized = f"{parts.scheme}://{host}{path}"
+    return normalized[:1000]
+
+
+def _normalize_site_health_path(value: str | None) -> str:
+    safe_url = _normalize_site_health_url(value)
+    if not safe_url:
+        return "/"
+    try:
+        path = urlsplit(safe_url).path or "/"
+    except ValueError:
+        path = "/"
+    return path[:500]
+
+
+def _normalize_site_health_severity(value: str | None) -> str:
+    candidate = sanitize_text(value, max_length=20) or ""
+    lowered = candidate.lower()
+    if lowered in {"critical", "warning", "info"}:
+        return lowered
+    return "warning"
+
+
+def _normalize_site_health_browser(value: str | None) -> str | None:
+    safe = sanitize_text(value, max_length=120) or None
+    return safe
+
+
+def _site_health_fingerprint(*, event_type: str, page_path: str, metric_name: str | None, script_url: str | None, line_number: int | None, message: str | None, browser_name: str | None, device_type: str | None) -> str:
+    basis = "|".join(
+        [
+            event_type or "",
+            page_path or "",
+            metric_name or "",
+            script_url or "",
+            str(line_number or 0),
+            scrub_sensitive_data(message or "", max_length=400),
+            browser_name or "",
+            device_type or "",
+        ]
+    )
+    return hashlib.sha256(basis.encode("utf-8", errors="ignore")).hexdigest()
 
 
 async def _ensure_column(table_name: str, column_name: str) -> None:
@@ -819,10 +942,43 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS system_error_logs (
+            id TEXT PRIMARY KEY,
+            severity TEXT NOT NULL DEFAULT 'critical',
+            error_type TEXT,
+            root_cause TEXT NOT NULL,
+            file_path TEXT,
+            line_number INTEGER,
+            stack_trace TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            request_path TEXT,
+            request_method TEXT,
+            request_id TEXT,
+            actor_scope TEXT,
+            actor_id TEXT,
+            metadata_json TEXT,
+            occurrence_count INTEGER NOT NULL DEFAULT 1,
+            first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            resolved_at TEXT
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS pricing_catalog (
             catalog_key TEXT PRIMARY KEY,
             catalog_json TEXT NOT NULL,
             updated_by TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_runtime_settings (
+            setting_key TEXT PRIMARY KEY,
+            setting_value TEXT NOT NULL,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
         """
@@ -847,27 +1003,6 @@ async def init_db() -> None:
     )
     await execute(
         """
-        CREATE TABLE IF NOT EXISTS bseb_results (
-            id TEXT PRIMARY KEY,
-            roll_code TEXT NOT NULL,
-            roll_no TEXT NOT NULL,
-            student_name TEXT,
-            father_name TEXT,
-            registration_no TEXT,
-            school_name TEXT,
-            result_status TEXT,
-            division TEXT,
-            total_marks INTEGER NOT NULL DEFAULT 0,
-            subjects_json TEXT NOT NULL,
-            raw_response_json TEXT NOT NULL,
-            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-        )
-        """
-    )
-    await execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_bseb_results_roll ON bseb_results(roll_code, roll_no)")
-    await execute(
-        """
         CREATE TABLE IF NOT EXISTS business_profile (
             client_id TEXT PRIMARY KEY,
             owner_user_id TEXT,
@@ -881,6 +1016,8 @@ async def init_db() -> None:
             upi_id TEXT,
             qr_image_url TEXT,
             logo_image_url TEXT,
+            brand_display_name TEXT,
+            favicon_image_url TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -925,6 +1062,8 @@ async def init_db() -> None:
             teaser_title TEXT,
             teaser_text TEXT,
             welcome_mode TEXT NOT NULL DEFAULT 'smart',
+            allowed_domains TEXT,
+            health_monitor_enabled INTEGER NOT NULL DEFAULT 0,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -944,6 +1083,39 @@ async def init_db() -> None:
         )
         """
     )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS site_health_events (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            page_url TEXT NOT NULL,
+            page_path TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            severity TEXT NOT NULL DEFAULT 'warning',
+            metric_name TEXT,
+            metric_value REAL,
+            metric_unit TEXT,
+            browser_name TEXT,
+            device_type TEXT,
+            script_url TEXT,
+            line_number INTEGER,
+            column_number INTEGER,
+            message TEXT,
+            stack_trace TEXT,
+            fingerprint TEXT NOT NULL,
+            anonymized_ip TEXT,
+            metadata_json TEXT,
+            first_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            last_seen_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            occurrence_count INTEGER NOT NULL DEFAULT 1,
+            resolved_at TEXT,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute("CREATE INDEX IF NOT EXISTS idx_site_health_events_client_last_seen ON site_health_events (client_id, last_seen_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_site_health_events_client_page ON site_health_events (client_id, page_path)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_site_health_events_client_fingerprint ON site_health_events (client_id, fingerprint)")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS whatsapp_accounts (
@@ -977,11 +1149,15 @@ async def init_db() -> None:
     await _ensure_column("whatsapp_accounts", "last_error")
     await _ensure_column("whatsapp_accounts", "updated_at")
     await _ensure_column("business_profile", "owner_user_id")
+    await _ensure_column("business_profile", "brand_display_name")
+    await _ensure_column("business_profile", "favicon_image_url")
     await _ensure_column("business_profile_assets", "owner_user_id")
     await _ensure_column("profile_history", "owner_user_id")
     await _ensure_column("profile_history", "changed_by_user_id")
     await _ensure_column("profile_history", "change_reason")
     await _ensure_column("profile_history", "snapshot_json")
+    await _ensure_column("widget_preferences", "allowed_domains")
+    await _ensure_column("widget_preferences", "health_monitor_enabled")
     await execute("UPDATE business_profile SET owner_user_id = client_id WHERE owner_user_id IS NULL OR owner_user_id = ''")
     await execute("UPDATE business_profile_assets SET owner_user_id = client_id WHERE owner_user_id IS NULL OR owner_user_id = ''")
     await execute(
@@ -1001,11 +1177,16 @@ async def init_db() -> None:
             quota_reset_date TEXT,
             ai_message_count INTEGER NOT NULL DEFAULT 0,
             ai_message_reset_date TEXT,
+            is_branding_banned INTEGER NOT NULL DEFAULT 0,
             payment_required INTEGER NOT NULL DEFAULT 0,
             access_blocked INTEGER NOT NULL DEFAULT 0,
             blocked_reason TEXT,
             approved_months INTEGER NOT NULL DEFAULT 0,
             last_payment_at TEXT,
+            gateway_customer_id TEXT,
+            gateway_subscription_id TEXT,
+            last_transaction_id TEXT,
+            payment_gateway_used TEXT,
             updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
         )
@@ -1018,6 +1199,11 @@ async def init_db() -> None:
     await _ensure_column("client_billing", "quota_reset_date")
     await _ensure_column("client_billing", "ai_message_count")
     await _ensure_column("client_billing", "ai_message_reset_date")
+    await _ensure_column("client_billing", "is_branding_banned")
+    await _ensure_column("client_billing", "gateway_customer_id")
+    await _ensure_column("client_billing", "gateway_subscription_id")
+    await _ensure_column("client_billing", "last_transaction_id")
+    await _ensure_column("client_billing", "payment_gateway_used")
     reset_default_iso = _to_iso(_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS))
     ai_reset_default_iso = _to_iso(_utc_now() + timedelta(days=AI_MESSAGE_RESET_DAYS))
     await execute(
@@ -1029,7 +1215,8 @@ async def init_db() -> None:
             monthly_ocr_limit = COALESCE(monthly_ocr_limit, ?),
             monthly_ocr_used = COALESCE(monthly_ocr_used, 0),
             ai_message_count = COALESCE(ai_message_count, 0),
-            ai_message_reset_date = COALESCE(ai_message_reset_date, ?)
+            ai_message_reset_date = COALESCE(ai_message_reset_date, ?),
+            is_branding_banned = COALESCE(is_branding_banned, 0)
         """,
         (reset_default_iso, PDF_MONTHLY_TEXT_LIMIT_DEFAULT, PDF_MONTHLY_OCR_LIMIT_DEFAULT, ai_reset_default_iso),
     )
@@ -1050,14 +1237,89 @@ async def init_db() -> None:
     )
     await execute(
         """
+        CREATE TABLE IF NOT EXISTS ai_usage_events (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            actor_user_id TEXT,
+            provider TEXT NOT NULL,
+            model_name TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            total_tokens INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (actor_user_id) REFERENCES users (id)
+        )
+        """
+    )
+    await execute(
+        """
         CREATE TABLE IF NOT EXISTS users (
             id TEXT PRIMARY KEY,
             client_id TEXT NOT NULL,
             role TEXT NOT NULL,
             name TEXT NOT NULL,
             email TEXT,
+            password_hash TEXT,
+            auth_revoked_after TEXT,
+            is_active INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            invite_id TEXT,
+            permissions TEXT,
+            last_login_at TEXT,
             created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS staff_invites (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            invited_by_user_id TEXT,
+            email TEXT NOT NULL,
+            role TEXT NOT NULL DEFAULT 'staff',
+            invite_token TEXT NOT NULL UNIQUE,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            expires_at TEXT NOT NULL,
+            accepted_at TEXT,
+            revoked_at TEXT,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS staff_login_events (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            user_id TEXT NOT NULL,
+            actor_role TEXT NOT NULL DEFAULT 'staff',
+            email TEXT,
+            ip_address TEXT,
+            user_agent TEXT,
+            created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (user_id) REFERENCES users (id)
+        )
+        """
+    )
+    await execute(
+        """
+        CREATE TABLE IF NOT EXISTS chat_session_assignments (
+            id TEXT PRIMARY KEY,
+            client_id TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            assigned_staff_id TEXT,
+            assigned_staff_name TEXT,
+            assigned_by_actor_id TEXT,
+            assigned_at TEXT,
+            updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(client_id, session_id),
+            FOREIGN KEY (client_id) REFERENCES clients (client_id),
+            FOREIGN KEY (assigned_staff_id) REFERENCES users (id)
         )
         """
     )
@@ -1232,8 +1494,14 @@ async def init_db() -> None:
     await ensure_auth_security_indexes()
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_created ON analytics_logs(client_id, created_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_session_created ON analytics_logs(client_id, session_id, created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_events_created_at ON ai_usage_events(created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_events_client_created_at ON ai_usage_events(client_id, created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_ai_usage_events_actor_created_at ON ai_usage_events(actor_user_id, created_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_summary_updated_at ON dashboard_summary(updated_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_dashboard_audit_logs_client_created ON dashboard_audit_logs(client_id, created_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_system_error_logs_last_seen ON system_error_logs(last_seen_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_system_error_logs_active ON system_error_logs(resolved_at, severity, last_seen_at DESC)")
+    await execute("CREATE INDEX IF NOT EXISTS idx_system_error_logs_fingerprint ON system_error_logs(fingerprint, resolved_at)")
     await ensure_pricing_catalog()
 
 
@@ -1322,22 +1590,46 @@ async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None
             seen.add(cleaned)
             deduped_candidates.append(cleaned)
 
-    conditions: list[str] = []
     params: list[str] = []
     normalized_last_ten = last_ten_digits
-    if "phone_number" in columns:
-        conditions.extend("phone_number = ?" for _ in deduped_candidates)
-        params.extend(deduped_candidates)
-        conditions.append("substr(replace(replace(replace(phone_number, '+', ''), ' ', ''), '-', ''), -10) = ?")
-        params.append(normalized_last_ten)
-    if "phone" in columns:
-        conditions.extend("phone = ?" for _ in deduped_candidates)
-        params.extend(deduped_candidates)
-        conditions.append("substr(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), -10) = ?")
-        params.append(normalized_last_ten)
-    if not conditions:
+    padded_candidates = [*deduped_candidates[:4], "", "", "", ""]
+    padded_candidates = padded_candidates[:4]
+    if "phone_number" in columns and "phone" in columns:
+        params.extend(
+            [
+                *padded_candidates,
+                *padded_candidates,
+                normalized_last_ten,
+                normalized_last_ten,
+            ]
+        )
+        query = """
+        SELECT *
+        FROM clients
+        WHERE phone_number IN (?, ?, ?, ?)
+           OR phone IN (?, ?, ?, ?)
+           OR substr(replace(replace(replace(phone_number, '+', ''), ' ', ''), '-', ''), -10) = ?
+           OR substr(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), -10) = ?
+        """
+    elif "phone_number" in columns:
+        params.extend([*padded_candidates, normalized_last_ten])
+        query = """
+        SELECT *
+        FROM clients
+        WHERE phone_number IN (?, ?, ?, ?)
+           OR substr(replace(replace(replace(phone_number, '+', ''), ' ', ''), '-', ''), -10) = ?
+        """
+    elif "phone" in columns:
+        params.extend([*padded_candidates, normalized_last_ten])
+        query = """
+        SELECT *
+        FROM clients
+        WHERE phone IN (?, ?, ?, ?)
+           OR substr(replace(replace(replace(phone, '+', ''), ' ', ''), '-', ''), -10) = ?
+        """
+    else:
         return None
-    rows = await fetch_all(f"SELECT * FROM clients WHERE {' OR '.join(conditions)}", tuple(params))
+    rows = await fetch_all(query, tuple(params))
     if not rows:
         return None
 
@@ -1416,6 +1708,153 @@ def plan_has_seo_scanner(plan_code: str | None) -> bool:
     return _normalize_plan_code(plan_code) in {"pro", "scale"}
 
 
+def get_plan_website_link_limit(plan_code: str | None) -> int:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized in {"trial", "starter"}:
+        return 1
+    if normalized == "basic":
+        return 3
+    if normalized == "pro":
+        return 10
+    if normalized == "scale":
+        return 50
+    return 0
+
+
+def get_plan_pdf_limit(plan_code: str | None) -> int:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized in {"trial", "starter"}:
+        return 1
+    if normalized == "basic":
+        return 1
+    if normalized == "pro":
+        return 5
+    if normalized == "scale":
+        return 50
+    return 0
+
+
+def get_plan_knowledge_source_limit(plan_code: str | None) -> int:
+    return get_plan_website_link_limit(plan_code)
+
+
+def plan_has_live_chat_takeover(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"basic", "pro", "scale"}
+
+
+def plan_has_crm_integrations(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"pro", "scale"}
+
+
+def get_plan_team_seat_limit(plan_code: str | None) -> int | None:
+    normalized = _normalize_plan_code(plan_code)
+    if normalized in {"trial", "starter"}:
+        return 1
+    if normalized == "basic":
+        return 1
+    if normalized == "pro":
+        return 3
+    if normalized == "scale":
+        return None
+    return 1
+
+
+def plan_allows_custom_brand_name(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"pro", "scale"}
+
+
+def plan_allows_custom_logo(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"pro", "scale"}
+
+
+def plan_allows_custom_favicon(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) == "scale"
+
+
+def plan_requires_trendingai_watermark(plan_code: str | None) -> bool:
+    return _normalize_plan_code(plan_code) in {"trial", "starter", "basic", "pro"}
+
+
+def _normalize_staff_permissions(value: Any) -> dict[str, bool]:
+    parsed: dict[str, Any] = {}
+    if isinstance(value, str) and value.strip():
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, dict):
+                parsed = decoded
+        except (TypeError, ValueError):
+            parsed = {}
+    elif isinstance(value, dict):
+        parsed = value
+    normalized = {key: bool(parsed.get(key, default)) for key, default in STAFF_DEFAULT_PERMISSIONS.items()}
+    if normalized["live_chat_only"]:
+        normalized["access_live_chat"] = True
+    return normalized
+
+
+def get_staff_permissions(value: Any) -> dict[str, bool]:
+    return _normalize_staff_permissions(value)
+
+
+def _normalize_custom_limits(value: Any) -> dict[str, Any]:
+    if isinstance(value, str) and value.strip():
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, dict):
+                value = decoded
+        except (TypeError, ValueError):
+            value = {}
+    if not isinstance(value, dict):
+        return {}
+    normalized: dict[str, Any] = {}
+    for key in (
+        "ai_message_limit",
+        "knowledge_website_limit",
+        "knowledge_pdf_limit",
+        "deepsight_history_days",
+        "team_seat_limit",
+    ):
+        if key in value:
+            try:
+                normalized[key] = max(0, int(value.get(key) or 0))
+            except (TypeError, ValueError):
+                continue
+    for key in (
+        "allow_live_realtime_view",
+        "allow_seo_scanner",
+        "allow_live_chat_takeover",
+        "allow_crm_integrations",
+        "allow_webhooks",
+        "allow_api_integrations",
+        "allow_custom_brand_name",
+        "allow_custom_logo",
+        "allow_custom_favicon",
+    ):
+        if key in value:
+            normalized[key] = bool(value.get(key))
+    return normalized
+
+
+def _normalize_assigned_discount(value: Any) -> dict[str, Any]:
+    if isinstance(value, str) and value.strip():
+        try:
+            decoded = json.loads(value)
+            if isinstance(decoded, dict):
+                value = decoded
+        except (TypeError, ValueError):
+            value = {}
+    if not isinstance(value, dict):
+        return {}
+    normalized: dict[str, Any] = {
+        "enabled": bool(value.get("enabled")),
+        "duration_months": max(1, int(value.get("duration_months") or 1)),
+        "type": "percent" if str(value.get("type") or "").strip().lower() == "percent" else "flat",
+        "value": max(0, int(value.get("value") or 0)),
+        "label": sanitize_text(value.get("label"), max_length=120) or "",
+    }
+    return normalized
+
+
 def _sanitize_pricing_catalog_text(value: Any, *, max_length: int = 220) -> str:
     return sanitize_text(value, max_length=max_length) or ""
 
@@ -1462,6 +1901,8 @@ def _normalize_pricing_catalog(payload: dict[str, Any] | None) -> dict[str, Any]
             or default_row["values"].get(code, "")
             for code in plan_codes
         }
+        if default_row["label"] == "TrendingAI Watermark":
+            normalized_values = dict(default_row["values"])
         feature_rows.append(
             {
                 "label": _sanitize_pricing_catalog_text(incoming_row.get("label") or default_row["label"], max_length=120) or default_row["label"],
@@ -1469,9 +1910,17 @@ def _normalize_pricing_catalog(payload: dict[str, Any] | None) -> dict[str, Any]
             }
         )
 
+    default_global_discounts = DEFAULT_PRICING_CATALOG.get("global_discounts") if isinstance(DEFAULT_PRICING_CATALOG.get("global_discounts"), dict) else {}
+    incoming_global_discounts = source.get("global_discounts") if isinstance(source.get("global_discounts"), dict) else {}
+    normalized_global_discounts: dict[str, dict[str, Any]] = {}
+    for duration_key, fallback in default_global_discounts.items():
+        incoming_discount = incoming_global_discounts.get(duration_key) if isinstance(incoming_global_discounts.get(duration_key), dict) else {}
+        normalized_global_discounts[str(duration_key)] = _normalize_assigned_discount({**fallback, **incoming_discount})
+
     return {
         "plans": plans,
         "feature_rows": feature_rows,
+        "global_discounts": normalized_global_discounts,
         "updated_at": _sanitize_pricing_catalog_text(source.get("updated_at"), max_length=80) or None,
     }
 
@@ -1500,6 +1949,8 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
     if active_until:
         days_remaining = max(0, math.ceil((active_until - now).total_seconds() / 86400))
     normalized_plan_code = _normalize_plan_code((row or {}).get("plan_code"))
+    custom_limits = _normalize_custom_limits((row or {}).get("custom_limits"))
+    assigned_discount = _normalize_assigned_discount((row or {}).get("assigned_discount"))
     return {
         "plan_code": normalized_plan_code,
         "billing_status": billing_status,
@@ -1521,9 +1972,13 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "monthly_ocr_limit": int((row or {}).get("monthly_ocr_limit") or PDF_MONTHLY_OCR_LIMIT_DEFAULT),
         "monthly_ocr_used": int((row or {}).get("monthly_ocr_used") or 0),
         "quota_reset_date": (row or {}).get("quota_reset_date") or _to_iso(now + timedelta(days=PDF_QUOTA_RESET_DAYS)),
-        "ai_message_limit": get_plan_ai_message_limit(normalized_plan_code),
+        "ai_message_limit": int(custom_limits.get("ai_message_limit") or get_plan_ai_message_limit(normalized_plan_code)),
         "ai_message_count": int((row or {}).get("ai_message_count") or 0),
         "ai_message_reset_date": (row or {}).get("ai_message_reset_date") or _to_iso(now + timedelta(days=AI_MESSAGE_RESET_DAYS)),
+        "is_branding_banned": bool((row or {}).get("is_branding_banned") or 0),
+        "is_manual_override": bool((row or {}).get("is_manual_override") or 0),
+        "custom_limits": custom_limits,
+        "assigned_discount": assigned_discount,
     }
 
 
@@ -1855,6 +2310,80 @@ async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dic
     return await sync_client_billing_state(client_id)
 
 
+async def update_client_payment_gateway_state(
+    client_id: str,
+    *,
+    payment_gateway_used: str | None = None,
+    gateway_customer_id: str | None = None,
+    gateway_subscription_id: str | None = None,
+    last_transaction_id: str | None = None,
+) -> dict[str, Any]:
+    await ensure_client_billing(client_id)
+    await execute(
+        """
+        UPDATE client_billing
+        SET payment_gateway_used = COALESCE(?, payment_gateway_used),
+            gateway_customer_id = COALESCE(?, gateway_customer_id),
+            gateway_subscription_id = COALESCE(?, gateway_subscription_id),
+            last_transaction_id = COALESCE(?, last_transaction_id),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            sanitize_text(payment_gateway_used, max_length=40) or None,
+            sanitize_text(gateway_customer_id, max_length=160) or None,
+            sanitize_text(gateway_subscription_id, max_length=160) or None,
+            sanitize_text(last_transaction_id, max_length=160) or None,
+            client_id,
+        ),
+    )
+    return await sync_client_billing_state(client_id)
+
+
+async def apply_client_billing_overrides(
+    client_id: str,
+    *,
+    plan_code: str | None = None,
+    current_period_end: str | None = None,
+    custom_limits: dict[str, Any] | None = None,
+    assigned_discount: dict[str, Any] | None = None,
+    is_manual_override: bool | None = None,
+) -> dict[str, Any]:
+    await ensure_client_billing(client_id)
+    current = await get_client_billing(client_id)
+    effective_plan_code = _normalize_plan_code(plan_code or (current or {}).get("plan_code"))
+    normalized_custom_limits = _normalize_custom_limits(custom_limits if custom_limits is not None else (current or {}).get("custom_limits"))
+    normalized_discount = _normalize_assigned_discount(assigned_discount if assigned_discount is not None else (current or {}).get("assigned_discount"))
+    next_period_end = _normalize_text(current_period_end, max_length=80) or _normalize_text((current or {}).get("current_period_end"), max_length=80)
+    next_override = (
+        1
+        if (is_manual_override if is_manual_override is not None else bool((current or {}).get("is_manual_override")))
+        else 0
+    )
+    await execute(
+        """
+        UPDATE client_billing
+        SET plan_code = ?,
+            current_period_end = ?,
+            custom_limits = ?,
+            assigned_discount = ?,
+            is_manual_override = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            effective_plan_code,
+            next_period_end,
+            json.dumps(normalized_custom_limits, ensure_ascii=True),
+            json.dumps(normalized_discount, ensure_ascii=True),
+            next_override,
+            client_id,
+        ),
+    )
+    await update_subscription_status(client_id, effective_plan_code)
+    return await sync_client_billing_state(client_id)
+
+
 async def block_client_access(client_id: str, reason: str | None) -> dict[str, Any]:
     await ensure_client_billing(client_id)
     await execute(
@@ -1888,6 +2417,9 @@ async def unblock_client_access(client_id: str) -> dict[str, Any]:
 
 
 async def list_all_client_accounts() -> list[dict[str, Any]]:
+    lead_count_subquery = "SELECT client_id, COUNT(*) AS total FROM leads GROUP BY client_id"
+    if await _table_has_column("leads", "is_active"):
+        lead_count_subquery = "SELECT client_id, COUNT(*) AS total FROM leads WHERE is_active = 1 GROUP BY client_id"
     rows = await fetch_all(
         """
         SELECT
@@ -1906,11 +2438,31 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
             client_billing.blocked_reason,
             client_billing.approved_months,
             client_billing.last_payment_at,
+            client_billing.is_manual_override,
+            client_billing.custom_limits,
+            client_billing.assigned_discount,
+            client_billing.monthly_text_limit,
+            client_billing.monthly_text_used,
+            client_billing.monthly_ocr_limit,
+            client_billing.monthly_ocr_used,
+            client_billing.quota_reset_date,
+            client_billing.ai_message_count,
+            client_billing.ai_message_reset_date,
+            client_billing.is_branding_banned,
+            client_billing.current_period_start,
             client_billing.updated_at,
             latest_payment.cf_order_id AS last_cf_order_id,
             latest_payment.order_amount AS last_payment_amount,
             latest_payment.payment_source AS last_payment_source,
-            latest_payment.paid_at AS last_paid_at
+            latest_payment.paid_at AS last_paid_at,
+            latest_login.created_at AS last_staff_login_at,
+            business_profile.brand_display_name,
+            business_profile.logo_image_url,
+            COALESCE(lead_counts.total, 0) AS lead_count,
+            COALESCE(ai_usage.total_tokens, 0) AS ai_tokens_today,
+            COALESCE(ai_usage.prompt_tokens, 0) AS ai_prompt_tokens_today,
+            COALESCE(ai_usage.completion_tokens, 0) AS ai_completion_tokens_today,
+            COALESCE(ai_usage.event_count, 0) AS ai_events_today
         FROM clients
         LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
         LEFT JOIN (
@@ -1922,13 +2474,81 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
                 GROUP BY client_id
             ) p2 ON p2.client_id = p1.client_id AND p2.latest_paid_at = p1.paid_at
         ) latest_payment ON latest_payment.client_id = clients.client_id
+        LEFT JOIN (
+            SELECT client_id, MAX(created_at) AS created_at
+            FROM staff_login_events
+            GROUP BY client_id
+        ) latest_login ON latest_login.client_id = clients.client_id
+        LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
+        LEFT JOIN (
+            """
+        + lead_count_subquery
+        + """
+        ) lead_counts ON lead_counts.client_id = clients.client_id
+        LEFT JOIN (
+            SELECT
+                client_id,
+                COUNT(*) AS event_count,
+                COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+                COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+            FROM ai_usage_events
+            WHERE datetime(created_at) >= datetime('now', 'start of day')
+            GROUP BY client_id
+        ) ai_usage ON ai_usage.client_id = clients.client_id
         ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
         """
     )
     items: list[dict[str, Any]] = []
     for row in rows:
-        billing_snapshot = await get_client_billing_snapshot(row["client_id"])
-        items.append({**row, "billing": billing_snapshot})
+        client_id = sanitize_text(row.get("client_id"), max_length=100) or ""
+        billing_snapshot = _build_billing_snapshot(row)
+        plan_price_inr = float((billing_snapshot or {}).get("plan_price_inr") or row.get("last_payment_amount") or 0)
+        ai_tokens_today = int(row.get("ai_tokens_today") or 0)
+        ai_cost_today_inr = round((ai_tokens_today / 1000.0) * AI_COST_PER_1K_TOKENS_INR, 2)
+        ai_cost_run_rate_monthly_inr = round(ai_cost_today_inr * 30, 2)
+        infra_cost_monthly_inr = round(INFRA_COST_PER_CLIENT_MONTHLY_INR, 2)
+        estimated_monthly_profit_inr = round(plan_price_inr - ai_cost_run_rate_monthly_inr - infra_cost_monthly_inr, 2)
+        ai_message_limit = int((billing_snapshot or {}).get("ai_message_limit") or 0)
+        ai_message_count = int((billing_snapshot or {}).get("ai_message_count") or 0)
+        monthly_message_burn_percent = round((ai_message_count / ai_message_limit) * 100, 2) if ai_message_limit > 0 else 0.0
+        daily_token_limit = int(((billing_snapshot or {}).get("custom_limits") or {}).get("daily_ai_token_limit") or 0)
+        daily_token_burn_percent = round((ai_tokens_today / daily_token_limit) * 100, 2) if daily_token_limit > 0 else None
+        bot_display_name = (
+            sanitize_text(row.get("brand_display_name"), max_length=120)
+            or sanitize_text(row.get("business_name"), max_length=120)
+            or "Bot"
+        )
+        items.append(
+            {
+                **row,
+                "billing": billing_snapshot,
+                "last_staff_login_at": row.get("last_staff_login_at"),
+                "bot_display_name": bot_display_name,
+                "bot_logo_image_url": sanitize_text(row.get("logo_image_url"), max_length=1000) or None,
+                "usage_analytics": {
+                    "lead_count": int(row.get("lead_count") or 0),
+                    "tokens_used_today": ai_tokens_today,
+                    "token_cost_today_inr": ai_cost_today_inr,
+                    "ai_cost_run_rate_monthly_inr": ai_cost_run_rate_monthly_inr,
+                    "plan_revenue_monthly_inr": round(plan_price_inr, 2),
+                    "infra_cost_monthly_inr": infra_cost_monthly_inr,
+                    "estimated_monthly_profit_inr": estimated_monthly_profit_inr,
+                    "loss_making": estimated_monthly_profit_inr < 0,
+                    "monthly_message_burn_percent": monthly_message_burn_percent,
+                    "daily_token_limit": daily_token_limit,
+                    "daily_token_burn_percent": daily_token_burn_percent,
+                    "top_bots": [
+                        {
+                            "name": bot_display_name,
+                            "lead_count": int(row.get("lead_count") or 0),
+                            "tokens_used_today": ai_tokens_today,
+                            "token_cost_today_inr": ai_cost_today_inr,
+                        }
+                    ],
+                },
+            }
+        )
     return items
 
 
@@ -2147,6 +2767,203 @@ async def update_pricing_catalog(payload: dict[str, Any], *, updated_by: str | N
     return await get_pricing_catalog()
 
 
+def _normalize_runtime_setting_value(value: Any) -> str:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=True)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if value is None:
+        return ""
+    return str(value)
+
+
+def _coerce_runtime_setting(raw_value: Any, default: Any = None) -> Any:
+    if raw_value in {None, ""}:
+        return default
+    if isinstance(default, bool):
+        return str(raw_value).strip().lower() in {"1", "true", "yes", "on"}
+    if isinstance(default, int):
+        try:
+            return int(raw_value)
+        except (TypeError, ValueError):
+            return default
+    if isinstance(default, float):
+        try:
+            return float(raw_value)
+        except (TypeError, ValueError):
+            return default
+    if isinstance(default, (dict, list)):
+        try:
+            decoded = json.loads(str(raw_value))
+            return decoded if isinstance(decoded, type(default)) else default
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return default
+    return raw_value
+
+
+def _env_int(name: str, default: int = 0) -> int:
+    try:
+        return int(str(os.getenv(name) or default).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float = 0.0) -> float:
+    try:
+        return float(str(os.getenv(name) or default).strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+DEFAULT_RUNTIME_SETTINGS: dict[str, Any] = {
+    "GLOBAL_AI_STOP": str(os.getenv("GLOBAL_AI_STOP") or "").strip().lower() in {"1", "true", "yes", "on"},
+    "MAINTENANCE_MODE": str(os.getenv("MAINTENANCE_MODE") or "").strip().lower() in {"1", "true", "yes", "on"},
+    "GLOBAL_DAILY_AI_TOKEN_LIMIT": max(0, _env_int("GLOBAL_DAILY_AI_TOKEN_LIMIT", 0)),
+    "GLOBAL_DAILY_AI_USER_TOKEN_LIMIT": max(0, _env_int("GLOBAL_DAILY_AI_USER_TOKEN_LIMIT", 0)),
+}
+AI_COST_PER_1K_TOKENS_INR = max(0.0, _env_float("AI_COST_PER_1K_TOKENS_INR", 0.12))
+INFRA_COST_PER_CLIENT_MONTHLY_INR = max(0.0, _env_float("INFRA_COST_PER_CLIENT_MONTHLY_INR", 49.0))
+
+
+async def get_runtime_setting(setting_key: str, default: Any = None) -> Any:
+    safe_key = sanitize_text(setting_key, max_length=120) or ""
+    if not safe_key:
+        return default
+    row = await fetch_one("SELECT setting_value FROM app_runtime_settings WHERE setting_key = ?", (safe_key,))
+    if not row:
+        return default
+    return _coerce_runtime_setting(row.get("setting_value"), default)
+
+
+async def set_runtime_setting(setting_key: str, value: Any) -> None:
+    safe_key = sanitize_text(setting_key, max_length=120) or ""
+    if not safe_key:
+        raise ValueError("Invalid runtime setting key.")
+    normalized = _normalize_runtime_setting_value(value)
+    await execute(
+        """
+        INSERT INTO app_runtime_settings (setting_key, setting_value, updated_at)
+        VALUES (?, ?, CURRENT_TIMESTAMP)
+        ON CONFLICT(setting_key) DO UPDATE SET
+            setting_value = excluded.setting_value,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (safe_key, normalized),
+    )
+
+
+async def get_runtime_settings_snapshot() -> dict[str, Any]:
+    rows = await fetch_all("SELECT setting_key, setting_value FROM app_runtime_settings", ())
+    snapshot: dict[str, Any] = {}
+    for key, default in DEFAULT_RUNTIME_SETTINGS.items():
+        stored = next((row.get("setting_value") for row in rows if str(row.get("setting_key") or "") == key), None)
+        snapshot[key] = _coerce_runtime_setting(stored, default)
+    return snapshot
+
+
+async def log_ai_usage_event(
+    client_id: str,
+    *,
+    provider: str,
+    model_name: str,
+    total_tokens: int,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    actor_user_id: str | None = None,
+) -> dict[str, Any] | None:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    if not safe_client_id:
+        return None
+    safe_actor_user_id = sanitize_text(actor_user_id, max_length=120) or None
+    usage_id = f"aiuse_{uuid.uuid4().hex}"
+    await execute(
+        """
+        INSERT INTO ai_usage_events (
+            id,
+            client_id,
+            actor_user_id,
+            provider,
+            model_name,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            usage_id,
+            safe_client_id,
+            safe_actor_user_id,
+            sanitize_text(provider, max_length=40) or "openai",
+            sanitize_text(model_name, max_length=120) or "unknown",
+            max(0, int(prompt_tokens or 0)),
+            max(0, int(completion_tokens or 0)),
+            max(0, int(total_tokens or 0)),
+        ),
+    )
+    return await fetch_one("SELECT * FROM ai_usage_events WHERE id = ?", (usage_id,))
+
+
+async def get_ai_usage_summary_today(*, client_id: str | None = None, actor_user_id: str | None = None) -> dict[str, Any]:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    safe_actor_user_id = sanitize_text(actor_user_id, max_length=120) or ""
+    if safe_client_id and safe_actor_user_id:
+        query = """
+        SELECT
+            COUNT(*) AS event_count,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+        FROM ai_usage_events
+        WHERE datetime(created_at) >= datetime('now', 'start of day')
+          AND client_id = ?
+          AND actor_user_id = ?
+        """
+        args: tuple[Any, ...] = (safe_client_id, safe_actor_user_id)
+    elif safe_client_id:
+        query = """
+        SELECT
+            COUNT(*) AS event_count,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+        FROM ai_usage_events
+        WHERE datetime(created_at) >= datetime('now', 'start of day')
+          AND client_id = ?
+        """
+        args = (safe_client_id,)
+    elif safe_actor_user_id:
+        query = """
+        SELECT
+            COUNT(*) AS event_count,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+        FROM ai_usage_events
+        WHERE datetime(created_at) >= datetime('now', 'start of day')
+          AND actor_user_id = ?
+        """
+        args = (safe_actor_user_id,)
+    else:
+        query = """
+        SELECT
+            COUNT(*) AS event_count,
+            COALESCE(SUM(total_tokens), 0) AS total_tokens,
+            COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens,
+            COALESCE(SUM(completion_tokens), 0) AS completion_tokens
+        FROM ai_usage_events
+        WHERE datetime(created_at) >= datetime('now', 'start of day')
+        """
+        args = ()
+    row = await fetch_one(query, args)
+    return {
+        "event_count": int((row or {}).get("event_count") or 0),
+        "total_tokens": int((row or {}).get("total_tokens") or 0),
+        "prompt_tokens": int((row or {}).get("prompt_tokens") or 0),
+        "completion_tokens": int((row or {}).get("completion_tokens") or 0),
+    }
+
+
 async def ensure_client_uniqueness_constraints() -> None:
     statements = [
         """
@@ -2207,6 +3024,40 @@ async def ensure_auth_security_indexes() -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_profile_history_client_owner_created_at
         ON profile_history(client_id, owner_user_id, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_staff_invites_client_status_created_at
+        ON staff_invites(client_id, status, created_at DESC)
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_invites_client_email_active
+        ON staff_invites(client_id, lower(email))
+        WHERE status IN ('pending', 'accepted')
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+        ON users(lower(email))
+        WHERE email IS NOT NULL AND email <> ''
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_users_client_role_created_at
+        ON users(client_id, role, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_staff_login_events_client_created_at
+        ON staff_login_events(client_id, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_staff_login_events_user_created_at
+        ON staff_login_events(user_id, created_at DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_chat_session_assignments_client_session
+        ON chat_session_assignments(client_id, session_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_chat_session_assignments_staff_updated
+        ON chat_session_assignments(assigned_staff_id, updated_at DESC)
         """,
         """
         CREATE INDEX IF NOT EXISTS idx_knowledge_activity_logs_client_created_at
@@ -2560,6 +3411,8 @@ async def update_widget_settings(
     widget_teaser_title: str | None = None,
     widget_teaser_text: str | None = None,
     widget_welcome_mode: str | None = None,
+    widget_allowed_domains: list[str] | str | None = None,
+    health_monitor_enabled: bool | None = None,
 ) -> dict[str, Any] | None:
     await execute(
         """
@@ -2592,11 +3445,31 @@ async def update_widget_settings(
             _normalize_welcome_mode(widget_welcome_mode),
         ),
     )
+    safe_domains = _normalize_allowed_domains(widget_allowed_domains)
+    await execute(
+        """
+        UPDATE widget_preferences
+        SET allowed_domains = ?, health_monitor_enabled = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            json.dumps(safe_domains, ensure_ascii=True),
+            1 if health_monitor_enabled else 0,
+            client_id,
+        ),
+    )
     return await get_client_by_id(client_id)
 
 
 async def get_widget_preferences(client_id: str) -> dict[str, Any] | None:
-    return await fetch_one("SELECT * FROM widget_preferences WHERE client_id = ?", (client_id,))
+    row = await fetch_one("SELECT * FROM widget_preferences WHERE client_id = ?", (client_id,))
+    if not row:
+        return None
+    return {
+        **row,
+        "allowed_domains": _normalize_allowed_domains(row.get("allowed_domains")),
+        "health_monitor_enabled": bool(row.get("health_monitor_enabled")),
+    }
 
 
 async def create_widget_upload(
@@ -2830,30 +3703,32 @@ async def update_super_admin_credentials(admin_id: str, *, email: str, password:
 
 
 async def list_client_leads(client_id: str) -> list[dict[str, Any]]:
-    order_clause = "ORDER BY datetime(created_at) DESC"
-    if await _table_has_column("leads", "updated_at"):
-        order_clause = "ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
-    where_clause = "WHERE client_id = ?"
-    if await _table_has_column("leads", "is_active"):
-        where_clause += " AND is_active = 1"
-    return await fetch_all(
-        f"SELECT * FROM leads {where_clause} {order_clause}",
-        (client_id,),
-    )
+    has_updated_at = await _table_has_column("leads", "updated_at")
+    has_is_active = await _table_has_column("leads", "is_active")
+    if has_updated_at and has_is_active:
+        query = "SELECT * FROM leads WHERE client_id = ? AND is_active = 1 ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
+    elif has_updated_at:
+        query = "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
+    elif has_is_active:
+        query = "SELECT * FROM leads WHERE client_id = ? AND is_active = 1 ORDER BY datetime(created_at) DESC"
+    else:
+        query = "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(created_at) DESC"
+    return await fetch_all(query, (client_id,))
 
 
 async def list_recent_client_leads(client_id: str, limit: int = 4) -> list[dict[str, Any]]:
     safe_limit = min(max(limit, 1), 20)
-    order_clause = "ORDER BY datetime(created_at) DESC"
-    if await _table_has_column("leads", "updated_at"):
-        order_clause = "ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC"
-    where_clause = "WHERE client_id = ?"
-    if await _table_has_column("leads", "is_active"):
-        where_clause += " AND is_active = 1"
-    return await fetch_all(
-        f"SELECT * FROM leads {where_clause} {order_clause} LIMIT ?",
-        (client_id, safe_limit),
-    )
+    has_updated_at = await _table_has_column("leads", "updated_at")
+    has_is_active = await _table_has_column("leads", "is_active")
+    if has_updated_at and has_is_active:
+        query = "SELECT * FROM leads WHERE client_id = ? AND is_active = 1 ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC LIMIT ?"
+    elif has_updated_at:
+        query = "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(updated_at) DESC, datetime(created_at) DESC LIMIT ?"
+    elif has_is_active:
+        query = "SELECT * FROM leads WHERE client_id = ? AND is_active = 1 ORDER BY datetime(created_at) DESC LIMIT ?"
+    else:
+        query = "SELECT * FROM leads WHERE client_id = ? ORDER BY datetime(created_at) DESC LIMIT ?"
+    return await fetch_all(query, (client_id, safe_limit))
 
 
 async def count_client_leads(client_id: str) -> int:
@@ -3090,6 +3965,584 @@ async def create_dashboard_audit_log(
     return await fetch_one("SELECT * FROM dashboard_audit_logs WHERE id = ?", (log_id,))
 
 
+def _parse_system_error_log_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not row:
+        return None
+    parsed = dict(row)
+    try:
+        parsed["metadata"] = json.loads(str(parsed.get("metadata_json") or "{}"))
+    except json.JSONDecodeError:
+        parsed["metadata"] = {}
+    parsed["status"] = "resolved" if parsed.get("resolved_at") else "active"
+    return parsed
+
+
+async def create_system_error_log(
+    *,
+    severity: str,
+    error_type: str | None,
+    root_cause: str,
+    file_path: str | None,
+    line_number: int | None,
+    stack_trace: str,
+    fingerprint: str,
+    request_path: str | None = None,
+    request_method: str | None = None,
+    request_id: str | None = None,
+    actor_scope: str | None = None,
+    actor_id: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    safe_fingerprint = sanitize_text(fingerprint, max_length=255) or ""
+    if not safe_fingerprint:
+        return None
+    existing = await fetch_one(
+        "SELECT * FROM system_error_logs WHERE fingerprint = ? AND resolved_at IS NULL ORDER BY datetime(last_seen_at) DESC LIMIT 1",
+        (safe_fingerprint,),
+    )
+    safe_metadata = scrub_sensitive_data(metadata or {}, max_length=4000)
+    if existing:
+        await execute(
+            """
+            UPDATE system_error_logs
+            SET severity = ?,
+                error_type = ?,
+                root_cause = ?,
+                file_path = ?,
+                line_number = ?,
+                stack_trace = ?,
+                request_path = ?,
+                request_method = ?,
+                request_id = ?,
+                actor_scope = ?,
+                actor_id = ?,
+                metadata_json = ?,
+                occurrence_count = occurrence_count + 1,
+                last_seen_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (
+                sanitize_text(severity, max_length=20) or "critical",
+                sanitize_text(error_type, max_length=120),
+                scrub_sensitive_data(root_cause, max_length=1000),
+                sanitize_text(file_path, max_length=500),
+                int(line_number or 0) or None,
+                scrub_sensitive_data(stack_trace, max_length=12000),
+                sanitize_text(request_path, max_length=255),
+                sanitize_text(request_method, max_length=20),
+                sanitize_text(request_id, max_length=120),
+                sanitize_text(actor_scope, max_length=40),
+                sanitize_text(actor_id, max_length=120),
+                safe_metadata,
+                existing["id"],
+            ),
+        )
+        return _parse_system_error_log_row(await fetch_one("SELECT * FROM system_error_logs WHERE id = ?", (existing["id"],)))
+
+    log_id = f"err_{uuid.uuid4().hex}"
+    await execute(
+        """
+        INSERT INTO system_error_logs (
+            id,
+            severity,
+            error_type,
+            root_cause,
+            file_path,
+            line_number,
+            stack_trace,
+            fingerprint,
+            request_path,
+            request_method,
+            request_id,
+            actor_scope,
+            actor_id,
+            metadata_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            log_id,
+            sanitize_text(severity, max_length=20) or "critical",
+            sanitize_text(error_type, max_length=120),
+            scrub_sensitive_data(root_cause, max_length=1000),
+            sanitize_text(file_path, max_length=500),
+            int(line_number or 0) or None,
+            scrub_sensitive_data(stack_trace, max_length=12000),
+            safe_fingerprint,
+            sanitize_text(request_path, max_length=255),
+            sanitize_text(request_method, max_length=20),
+            sanitize_text(request_id, max_length=120),
+            sanitize_text(actor_scope, max_length=40),
+            sanitize_text(actor_id, max_length=120),
+            safe_metadata,
+        ),
+    )
+    return _parse_system_error_log_row(await fetch_one("SELECT * FROM system_error_logs WHERE id = ?", (log_id,)))
+
+
+async def list_system_error_logs(
+    *,
+    severity: str | None = None,
+    search: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    status: str = "active",
+    page: int = 1,
+    page_size: int = 20,
+) -> dict[str, Any]:
+    where_clauses = ["1 = 1"]
+    params: list[Any] = []
+    if status == "active":
+        where_clauses.append("resolved_at IS NULL")
+    elif status == "resolved":
+        where_clauses.append("resolved_at IS NOT NULL")
+    safe_severity = sanitize_text(severity, max_length=20) or ""
+    if safe_severity:
+        where_clauses.append("lower(severity) = ?")
+        params.append(safe_severity.lower())
+    safe_search = scrub_sensitive_data(search or "", max_length=120).strip()
+    if safe_search:
+        like_value = f"%{safe_search.lower()}%"
+        where_clauses.append("(lower(root_cause) LIKE ? OR lower(file_path) LIKE ? OR lower(stack_trace) LIKE ?)")
+        params.extend([like_value, like_value, like_value])
+    safe_date_from = sanitize_text(date_from, max_length=40) or ""
+    if safe_date_from:
+        where_clauses.append("datetime(last_seen_at) >= datetime(?)")
+        params.append(safe_date_from)
+    safe_date_to = sanitize_text(date_to, max_length=40) or ""
+    if safe_date_to:
+        where_clauses.append("datetime(last_seen_at) <= datetime(?)")
+        params.append(safe_date_to)
+    offset = max(page - 1, 0) * max(page_size, 1)
+    where_sql = " AND ".join(where_clauses)
+    total_row = await fetch_one(f"SELECT COUNT(*) AS total FROM system_error_logs WHERE {where_sql}", tuple(params))
+    rows = await fetch_all(
+        f"""
+        SELECT *
+        FROM system_error_logs
+        WHERE {where_sql}
+        ORDER BY
+            CASE severity
+                WHEN 'critical' THEN 0
+                WHEN 'warning' THEN 1
+                ELSE 2
+            END,
+            datetime(last_seen_at) DESC,
+            id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, max(page_size, 1), offset),
+    )
+    active_row = await fetch_one("SELECT COUNT(*) AS total FROM system_error_logs WHERE resolved_at IS NULL", ())
+    resolved_row = await fetch_one("SELECT COUNT(*) AS total FROM system_error_logs WHERE resolved_at IS NOT NULL", ())
+    total = int((total_row or {}).get("total") or 0)
+    return {
+        "items": [_parse_system_error_log_row(row) for row in rows if row],
+        "total": total,
+        "page": max(page, 1),
+        "page_size": max(page_size, 1),
+        "total_pages": max(math.ceil(total / max(page_size, 1)), 1),
+        "active_count": int((active_row or {}).get("total") or 0),
+        "resolved_count": int((resolved_row or {}).get("total") or 0),
+    }
+
+
+async def resolve_system_error_log(log_id: str) -> dict[str, Any] | None:
+    safe_log_id = sanitize_text(log_id, max_length=120) or ""
+    if not safe_log_id:
+        return None
+    await execute(
+        """
+        UPDATE system_error_logs
+        SET resolved_at = CURRENT_TIMESTAMP
+        WHERE id = ? AND resolved_at IS NULL
+        """,
+        (safe_log_id,),
+    )
+    return _parse_system_error_log_row(await fetch_one("SELECT * FROM system_error_logs WHERE id = ?", (safe_log_id,)))
+
+
+def _parse_site_health_event_row(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not row:
+        return None
+    metadata_raw = row.get("metadata_json")
+    metadata: dict[str, Any] = {}
+    if isinstance(metadata_raw, str) and metadata_raw.strip():
+        try:
+            parsed = json.loads(metadata_raw)
+        except Exception:  # noqa: BLE001
+            parsed = {}
+        if isinstance(parsed, dict):
+            metadata = parsed
+    return {
+        **row,
+        "metric_value": float(row.get("metric_value") or 0) if row.get("metric_value") is not None else None,
+        "line_number": int(row.get("line_number") or 0) or None,
+        "column_number": int(row.get("column_number") or 0) or None,
+        "occurrence_count": int(row.get("occurrence_count") or 0),
+        "metadata": metadata,
+        "is_active": not bool(row.get("resolved_at")),
+    }
+
+
+async def create_or_update_site_health_event(
+    *,
+    client_id: str,
+    page_url: str,
+    event_type: str,
+    severity: str,
+    metric_name: str | None = None,
+    metric_value: float | int | None = None,
+    metric_unit: str | None = None,
+    browser_name: str | None = None,
+    device_type: str | None = None,
+    script_url: str | None = None,
+    line_number: int | None = None,
+    column_number: int | None = None,
+    message: str | None = None,
+    stack_trace: str | None = None,
+    fingerprint: str | None = None,
+    ip_address: str | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    safe_page_url = _normalize_site_health_url(page_url)
+    if not safe_client_id or not safe_page_url:
+        return None
+    safe_page_path = _normalize_site_health_path(safe_page_url)
+    safe_event_type = sanitize_text(event_type, max_length=40) or "js_error"
+    safe_severity = _normalize_site_health_severity(severity)
+    safe_metric_name = sanitize_text(metric_name, max_length=80) or None
+    safe_script_url = _normalize_site_health_url(script_url) if script_url else None
+    safe_message = scrub_sensitive_data(message or "", max_length=2000) or None
+    safe_stack_trace = scrub_sensitive_data(stack_trace or "", max_length=12000) or None
+    safe_browser_name = _normalize_site_health_browser(browser_name)
+    safe_device_type = sanitize_text(device_type, max_length=40) or None
+    safe_fingerprint = sanitize_text(fingerprint, max_length=255) or _site_health_fingerprint(
+        event_type=safe_event_type,
+        page_path=safe_page_path,
+        metric_name=safe_metric_name,
+        script_url=safe_script_url,
+        line_number=int(line_number or 0) or None,
+        message=safe_message,
+        browser_name=safe_browser_name,
+        device_type=safe_device_type,
+    )
+    safe_metadata = scrub_sensitive_data(metadata or {}, max_length=4000)
+    existing = await fetch_one(
+        """
+        SELECT *
+        FROM site_health_events
+        WHERE client_id = ? AND fingerprint = ? AND resolved_at IS NULL
+        ORDER BY datetime(last_seen_at) DESC
+        LIMIT 1
+        """,
+        (safe_client_id, safe_fingerprint),
+    )
+    if existing:
+        await execute(
+            """
+            UPDATE site_health_events
+            SET page_url = ?,
+                page_path = ?,
+                severity = ?,
+                metric_name = ?,
+                metric_value = ?,
+                metric_unit = ?,
+                browser_name = ?,
+                device_type = ?,
+                script_url = ?,
+                line_number = ?,
+                column_number = ?,
+                message = ?,
+                stack_trace = ?,
+                anonymized_ip = ?,
+                metadata_json = ?,
+                occurrence_count = occurrence_count + 1,
+                last_seen_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (
+                safe_page_url,
+                safe_page_path,
+                safe_severity,
+                safe_metric_name,
+                float(metric_value) if metric_value is not None else None,
+                sanitize_text(metric_unit, max_length=20),
+                safe_browser_name,
+                safe_device_type,
+                safe_script_url,
+                int(line_number or 0) or None,
+                int(column_number or 0) or None,
+                safe_message,
+                safe_stack_trace,
+                anonymize_ip_address(ip_address),
+                safe_metadata,
+                existing["id"],
+            ),
+        )
+        return _parse_site_health_event_row(await fetch_one("SELECT * FROM site_health_events WHERE id = ?", (existing["id"],)))
+
+    event_id = f"she_{uuid.uuid4().hex}"
+    await execute(
+        """
+        INSERT INTO site_health_events (
+            id,
+            client_id,
+            page_url,
+            page_path,
+            event_type,
+            severity,
+            metric_name,
+            metric_value,
+            metric_unit,
+            browser_name,
+            device_type,
+            script_url,
+            line_number,
+            column_number,
+            message,
+            stack_trace,
+            fingerprint,
+            anonymized_ip,
+            metadata_json
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event_id,
+            safe_client_id,
+            safe_page_url,
+            safe_page_path,
+            safe_event_type,
+            safe_severity,
+            safe_metric_name,
+            float(metric_value) if metric_value is not None else None,
+            sanitize_text(metric_unit, max_length=20),
+            safe_browser_name,
+            safe_device_type,
+            safe_script_url,
+            int(line_number or 0) or None,
+            int(column_number or 0) or None,
+            safe_message,
+            safe_stack_trace,
+            safe_fingerprint,
+            anonymize_ip_address(ip_address),
+            safe_metadata,
+        ),
+    )
+    return _parse_site_health_event_row(await fetch_one("SELECT * FROM site_health_events WHERE id = ?", (event_id,)))
+
+
+async def list_client_site_health_events(
+    client_id: str,
+    *,
+    page: int = 1,
+    page_size: int = 20,
+    severity: str | None = None,
+    search: str | None = None,
+    page_path: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    where_clauses = ["client_id = ?"]
+    params: list[Any] = [safe_client_id]
+    safe_severity = _normalize_site_health_severity(severity) if severity else ""
+    if safe_severity:
+        where_clauses.append("severity = ?")
+        params.append(safe_severity)
+    safe_search = scrub_sensitive_data(search or "", max_length=120).strip().lower()
+    if safe_search:
+        like_value = f"%{safe_search}%"
+        where_clauses.append("(lower(message) LIKE ? OR lower(script_url) LIKE ? OR lower(page_path) LIKE ? OR lower(stack_trace) LIKE ?)")
+        params.extend([like_value, like_value, like_value, like_value])
+    safe_page_path = sanitize_text(page_path, max_length=500) or ""
+    if safe_page_path:
+        where_clauses.append("page_path = ?")
+        params.append(safe_page_path)
+    safe_date_from = sanitize_text(date_from, max_length=40) or ""
+    if safe_date_from:
+        where_clauses.append("datetime(last_seen_at) >= datetime(?)")
+        params.append(safe_date_from)
+    safe_date_to = sanitize_text(date_to, max_length=40) or ""
+    if safe_date_to:
+        where_clauses.append("datetime(last_seen_at) <= datetime(?)")
+        params.append(safe_date_to)
+    offset = max(page - 1, 0) * max(page_size, 1)
+    where_sql = " AND ".join(where_clauses)
+    total_row = await fetch_one(f"SELECT COUNT(*) AS total FROM site_health_events WHERE {where_sql}", tuple(params))
+    rows = await fetch_all(
+        f"""
+        SELECT *
+        FROM site_health_events
+        WHERE {where_sql}
+        ORDER BY
+            CASE severity
+                WHEN 'critical' THEN 0
+                WHEN 'warning' THEN 1
+                ELSE 2
+            END,
+            datetime(last_seen_at) DESC,
+            id DESC
+        LIMIT ? OFFSET ?
+        """,
+        (*params, max(page_size, 1), offset),
+    )
+    total = int((total_row or {}).get("total") or 0)
+    return {
+        "items": [_parse_site_health_event_row(row) for row in rows if row],
+        "total": total,
+        "page": max(page, 1),
+        "page_size": max(page_size, 1),
+        "total_pages": max(math.ceil(total / max(page_size, 1)), 1),
+    }
+
+
+async def list_client_site_health_pages(client_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    rows = await fetch_all(
+        """
+        SELECT
+            page_path,
+            MAX(page_url) AS page_url,
+            SUM(CASE WHEN event_type IN ('js_error', 'promise_rejection', 'asset_error') THEN occurrence_count ELSE 0 END) AS error_count,
+            SUM(CASE WHEN event_type = 'web_vital' AND severity != 'info' THEN occurrence_count ELSE 0 END) AS speed_issue_count,
+            MAX(last_seen_at) AS last_seen_at
+        FROM site_health_events
+        WHERE client_id = ?
+        GROUP BY page_path
+        ORDER BY (error_count + speed_issue_count) DESC, datetime(last_seen_at) DESC
+        LIMIT ?
+        """,
+        (safe_client_id, min(max(limit, 1), 100)),
+    )
+    return [
+        {
+            "page_path": sanitize_text(row.get("page_path"), max_length=500) or "/",
+            "page_url": sanitize_text(row.get("page_url"), max_length=1000) or "",
+            "error_count": int(row.get("error_count") or 0),
+            "speed_issue_count": int(row.get("speed_issue_count") or 0),
+            "last_seen_at": row.get("last_seen_at"),
+        }
+        for row in rows
+        if row
+    ]
+
+
+async def get_client_site_health_summary(client_id: str) -> dict[str, Any]:
+    safe_client_id = sanitize_text(client_id, max_length=100) or ""
+    totals = await fetch_one(
+        """
+        SELECT
+            COUNT(*) AS total_issues,
+            COUNT(DISTINCT page_path) AS affected_pages,
+            SUM(CASE WHEN severity = 'critical' THEN occurrence_count ELSE 0 END) AS critical_count,
+            SUM(CASE WHEN event_type = 'web_vital' AND severity != 'info' THEN occurrence_count ELSE 0 END) AS speed_issue_count
+        FROM site_health_events
+        WHERE client_id = ?
+        """,
+        (safe_client_id,),
+    )
+    live_rows = await fetch_all(
+        """
+        SELECT *
+        FROM site_health_events
+        WHERE client_id = ? AND datetime(last_seen_at) >= datetime('now', '-30 minutes')
+        ORDER BY
+            CASE severity
+                WHEN 'critical' THEN 0
+                WHEN 'warning' THEN 1
+                ELSE 2
+            END,
+            datetime(last_seen_at) DESC
+        LIMIT 12
+        """,
+        (safe_client_id,),
+    )
+    browser_rows = await fetch_all(
+        """
+        SELECT browser_name, device_type, SUM(occurrence_count) AS total
+        FROM site_health_events
+        WHERE client_id = ? AND datetime(last_seen_at) >= datetime('now', '-24 hours')
+        GROUP BY browser_name, device_type
+        ORDER BY total DESC
+        LIMIT 6
+        """,
+        (safe_client_id,),
+    )
+    lcp_stats = await fetch_one(
+        """
+        SELECT
+            AVG(CASE WHEN datetime(last_seen_at) >= datetime('now', '-24 hours') THEN metric_value END) AS avg_recent_lcp,
+            AVG(CASE WHEN datetime(last_seen_at) < datetime('now', '-24 hours') AND datetime(last_seen_at) >= datetime('now', '-48 hours') THEN metric_value END) AS avg_previous_lcp
+        FROM site_health_events
+        WHERE client_id = ? AND event_type = 'web_vital' AND metric_name = 'LCP'
+        """,
+        (safe_client_id,),
+    )
+    hot_spot = await fetch_one(
+        """
+        SELECT page_path, SUM(occurrence_count) AS total
+        FROM site_health_events
+        WHERE client_id = ? AND datetime(last_seen_at) >= datetime('now', '-24 hours')
+        GROUP BY page_path
+        ORDER BY total DESC, datetime(MAX(last_seen_at)) DESC
+        LIMIT 1
+        """,
+        (safe_client_id,),
+    )
+    recent_lcp = float((lcp_stats or {}).get("avg_recent_lcp") or 0)
+    previous_lcp = float((lcp_stats or {}).get("avg_previous_lcp") or 0)
+    alerts: list[dict[str, Any]] = []
+    if recent_lcp >= 2500:
+        alerts.append(
+            {
+                "type": "speed",
+                "severity": "warning" if recent_lcp < 4000 else "critical",
+                "title": "LCP is trending slow",
+                "body": f"Recent LCP is averaging {round(recent_lcp)}ms across monitored pages.",
+            }
+        )
+    if previous_lcp > 0 and recent_lcp > previous_lcp * 1.2:
+        alerts.append(
+            {
+                "type": "trend",
+                "severity": "warning",
+                "title": "Page load time is increasing",
+                "body": f"Recent LCP is up {round(((recent_lcp - previous_lcp) / previous_lcp) * 100)}% versus the prior 24 hours.",
+            }
+        )
+    if hot_spot and int(hot_spot.get("total") or 0) >= 10:
+        alerts.append(
+            {
+                "type": "errors",
+                "severity": "critical" if int(hot_spot.get("total") or 0) >= 25 else "warning",
+                "title": "One page is attracting most failures",
+                "body": f"{sanitize_text(hot_spot.get('page_path'), max_length=300) or '/'} recorded {int(hot_spot.get('total') or 0)} health events in the last 24 hours.",
+            }
+        )
+    return {
+        "totals": {
+            "total_issues": int((totals or {}).get("total_issues") or 0),
+            "affected_pages": int((totals or {}).get("affected_pages") or 0),
+            "critical_count": int((totals or {}).get("critical_count") or 0),
+            "speed_issue_count": int((totals or {}).get("speed_issue_count") or 0),
+        },
+        "live_issues": [_parse_site_health_event_row(row) for row in live_rows if row],
+        "browser_hotspots": [
+            {
+                "browser_name": sanitize_text(row.get("browser_name"), max_length=120) or "Unknown",
+                "device_type": sanitize_text(row.get("device_type"), max_length=40) or "unknown",
+                "count": int(row.get("total") or 0),
+            }
+            for row in browser_rows
+            if row
+        ],
+        "predictive_alerts": alerts,
+    }
+
+
 async def create_knowledge_activity_log(client_id: str, activity_type: str, source_label: str | None, body: str | None) -> dict[str, Any] | None:
     log_id = str(uuid.uuid4())
     await execute(
@@ -3160,90 +4613,6 @@ async def list_recent_analytics_logs(client_id: str, limit: int = 40, *, history
     )
 
 
-async def get_bseb_result(roll_code: str, roll_no: str) -> dict[str, Any] | None:
-    normalized_roll_code = sanitize_text(roll_code, max_length=32) or ""
-    normalized_roll_no = sanitize_text(roll_no, max_length=32) or ""
-    if not normalized_roll_code or not normalized_roll_no:
-        return None
-    return await fetch_one(
-        """
-        SELECT *
-        FROM bseb_results
-        WHERE roll_code = ? AND roll_no = ?
-        LIMIT 1
-        """,
-        (normalized_roll_code, normalized_roll_no),
-    )
-
-
-async def upsert_bseb_result(
-    *,
-    roll_code: str,
-    roll_no: str,
-    student_name: str | None,
-    father_name: str | None,
-    registration_no: str | None,
-    school_name: str | None,
-    result_status: str | None,
-    division: str | None,
-    total_marks: int,
-    subjects: list[dict[str, Any]],
-    raw_response: dict[str, Any],
-) -> dict[str, Any] | None:
-    normalized_roll_code = sanitize_text(roll_code, max_length=32) or ""
-    normalized_roll_no = sanitize_text(roll_no, max_length=32) or ""
-    if not normalized_roll_code or not normalized_roll_no:
-        raise ValueError("Roll code and roll number are required.")
-
-    payload_id = str(uuid.uuid4())
-    await execute(
-        """
-        INSERT INTO bseb_results (
-            id,
-            roll_code,
-            roll_no,
-            student_name,
-            father_name,
-            registration_no,
-            school_name,
-            result_status,
-            division,
-            total_marks,
-            subjects_json,
-            raw_response_json,
-            updated_at
-        )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(roll_code, roll_no) DO UPDATE SET
-            student_name = excluded.student_name,
-            father_name = excluded.father_name,
-            registration_no = excluded.registration_no,
-            school_name = excluded.school_name,
-            result_status = excluded.result_status,
-            division = excluded.division,
-            total_marks = excluded.total_marks,
-            subjects_json = excluded.subjects_json,
-            raw_response_json = excluded.raw_response_json,
-            updated_at = CURRENT_TIMESTAMP
-        """,
-        (
-            payload_id,
-            normalized_roll_code,
-            normalized_roll_no,
-            sanitize_text(student_name, max_length=180),
-            sanitize_text(father_name, max_length=180),
-            sanitize_text(registration_no, max_length=64),
-            sanitize_text(school_name, max_length=255),
-            sanitize_text(result_status, max_length=80),
-            sanitize_text(division, max_length=80),
-            max(int(total_marks or 0), 0),
-            json.dumps(subjects or [], ensure_ascii=True),
-            json.dumps(raw_response or {}, ensure_ascii=True),
-        ),
-    )
-    return await get_bseb_result(normalized_roll_code, normalized_roll_no)
-
-
 async def prune_knowledge_activity_logs(client_id: str) -> None:
     await execute(
         """
@@ -3286,6 +4655,45 @@ async def list_knowledge_activity_logs(client_id: str, limit: int = 10) -> list[
 
 async def count_knowledge_sources(client_id: str) -> int:
     row = await fetch_one("SELECT COUNT(*) AS total FROM knowledge_sources WHERE client_id = ?", (client_id,))
+    return int(row["total"]) if row and row.get("total") is not None else 0
+
+
+async def count_knowledge_sources_by_type(client_id: str, source_type: str) -> int:
+    normalized_source_type = sanitize_text(source_type, max_length=50) or ""
+    if not normalized_source_type:
+        return 0
+    row = await fetch_one(
+        "SELECT COUNT(*) AS total FROM knowledge_sources WHERE client_id = ? AND source_type = ?",
+        (client_id, normalized_source_type),
+    )
+    return int(row["total"]) if row and row.get("total") is not None else 0
+
+
+async def count_distinct_knowledge_chunk_sources_by_type(client_id: str, source_type: str) -> int:
+    normalized_source_type = sanitize_text(source_type, max_length=50) or ""
+    if not normalized_source_type:
+        return 0
+    row = await fetch_one(
+        """
+        SELECT COUNT(DISTINCT COALESCE(NULLIF(source_url, ''), id)) AS total
+        FROM knowledge_chunks
+        WHERE client_id = ? AND source_type = ?
+        """,
+        (client_id, normalized_source_type),
+    )
+    return int(row["total"]) if row and row.get("total") is not None else 0
+
+
+async def count_pending_knowledge_crawl_jobs(client_id: str) -> int:
+    row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM knowledge_crawl_jobs
+        WHERE client_id = ?
+          AND status IN ('pending', 'processing')
+        """,
+        (client_id,),
+    )
     return int(row["total"]) if row and row.get("total") is not None else 0
 
 
@@ -3939,6 +5347,8 @@ async def upsert_business_profile(
     upi_id: str | None,
     qr_image_url: str | None,
     logo_image_url: str | None,
+    brand_display_name: str | None,
+    favicon_image_url: str | None,
 ) -> dict[str, Any] | None:
     await execute(
         """
@@ -3955,9 +5365,11 @@ async def upsert_business_profile(
             upi_id,
             qr_image_url,
             logo_image_url,
+            brand_display_name,
+            favicon_image_url,
             updated_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
         ON CONFLICT(client_id) DO UPDATE SET
             owner_user_id = excluded.owner_user_id,
             admin_name = excluded.admin_name,
@@ -3970,6 +5382,8 @@ async def upsert_business_profile(
             upi_id = excluded.upi_id,
             qr_image_url = COALESCE(excluded.qr_image_url, business_profile.qr_image_url),
             logo_image_url = COALESCE(excluded.logo_image_url, business_profile.logo_image_url),
+            brand_display_name = COALESCE(excluded.brand_display_name, business_profile.brand_display_name),
+            favicon_image_url = COALESCE(excluded.favicon_image_url, business_profile.favicon_image_url),
             updated_at = CURRENT_TIMESTAMP
         """,
         (
@@ -3985,17 +5399,28 @@ async def upsert_business_profile(
             _normalize_text(upi_id, max_length=120),
             _normalize_text(qr_image_url, max_length=1000),
             _normalize_text(logo_image_url, max_length=1000),
+            _normalize_text(brand_display_name, max_length=120),
+            _normalize_text(favicon_image_url, max_length=1000),
         ),
     )
     return await get_business_profile(client_id, owner_user_id)
 
 
-async def create_user_record(client_id: str, role: str, name: str, email: str | None = None) -> dict[str, Any] | None:
+async def create_user_record(
+    client_id: str,
+    role: str,
+    name: str,
+    email: str | None = None,
+    *,
+    password_hash: str | None = None,
+    invite_id: str | None = None,
+    permissions: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     user_id = str(uuid.uuid4())
     await execute(
         """
-        INSERT INTO users (id, client_id, role, name, email)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO users (id, client_id, role, name, email, password_hash, invite_id, permissions)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             user_id,
@@ -4003,6 +5428,9 @@ async def create_user_record(client_id: str, role: str, name: str, email: str | 
             sanitize_text(role, max_length=30) or "Agent",
             _normalize_name(name),
             _normalize_text(email, max_length=255),
+            _normalize_text(password_hash, max_length=255),
+            _normalize_text(invite_id, max_length=80),
+            json.dumps(_normalize_staff_permissions(permissions), ensure_ascii=True),
         ),
     )
     return await fetch_one("SELECT * FROM users WHERE id = ?", (user_id,))
@@ -4010,9 +5438,402 @@ async def create_user_record(client_id: str, role: str, name: str, email: str | 
 
 async def list_users(client_id: str) -> list[dict[str, Any]]:
     return await fetch_all(
-        "SELECT * FROM users WHERE client_id = ? ORDER BY datetime(created_at) DESC, created_at DESC",
+        "SELECT * FROM users WHERE client_id = ? AND COALESCE(is_active, 1) = 1 ORDER BY datetime(created_at) DESC, created_at DESC",
         (client_id,),
     )
+
+
+async def update_user_permissions(user_id: str, permissions: dict[str, Any]) -> dict[str, Any] | None:
+    safe_user_id = _normalize_text(user_id, max_length=100) or ""
+    await execute(
+        """
+        UPDATE users
+        SET permissions = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (json.dumps(_normalize_staff_permissions(permissions), ensure_ascii=True), safe_user_id),
+    )
+    return await get_user_by_id(safe_user_id)
+
+
+async def touch_user_login(user_id: str) -> dict[str, Any] | None:
+    safe_user_id = _normalize_text(user_id, max_length=100) or ""
+    await execute(
+        """
+        UPDATE users
+        SET last_login_at = CURRENT_TIMESTAMP,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (safe_user_id,),
+    )
+    return await get_user_by_id(safe_user_id)
+
+
+async def get_user_by_id(user_id: str) -> dict[str, Any] | None:
+    safe_user_id = _normalize_text(user_id, max_length=100) or ""
+    if not safe_user_id:
+        return None
+    return await fetch_one("SELECT * FROM users WHERE id = ?", (safe_user_id,))
+
+
+async def get_user_by_email(email: str | None) -> dict[str, Any] | None:
+    safe_email = (_normalize_text(email, max_length=255) or "").strip().lower()
+    if not safe_email:
+        return None
+    return await fetch_one("SELECT * FROM users WHERE lower(email) = ?", (safe_email,))
+
+
+async def record_staff_login_event(
+    client_id: str,
+    user_id: str,
+    *,
+    email: str | None = None,
+    ip_address: str | None = None,
+    user_agent: str | None = None,
+) -> dict[str, Any] | None:
+    event_id = str(uuid.uuid4())
+    await execute(
+        """
+        INSERT INTO staff_login_events (id, client_id, user_id, actor_role, email, ip_address, user_agent)
+        VALUES (?, ?, ?, 'staff', ?, ?, ?)
+        """,
+        (
+            event_id,
+            _normalize_text(client_id, max_length=100) or "",
+            _normalize_text(user_id, max_length=100) or "",
+            _normalize_text(email, max_length=255),
+            _normalize_text(ip_address, max_length=128),
+            _normalize_text(user_agent, max_length=1000),
+        ),
+    )
+    return await fetch_one("SELECT * FROM staff_login_events WHERE id = ?", (event_id,))
+
+
+async def list_staff_login_events(client_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_limit = min(max(limit, 1), 200)
+    return await fetch_all(
+        """
+        SELECT sle.*, u.name AS user_name
+        FROM staff_login_events sle
+        LEFT JOIN users u ON u.id = sle.user_id
+        WHERE sle.client_id = ?
+        ORDER BY datetime(sle.created_at) DESC, sle.created_at DESC
+        LIMIT ?
+        """,
+        (safe_client_id, safe_limit),
+    )
+
+
+async def upsert_chat_session_assignment(
+    client_id: str,
+    session_id: str,
+    *,
+    assigned_staff_id: str | None = None,
+    assigned_staff_name: str | None = None,
+    assigned_by_actor_id: str | None = None,
+) -> dict[str, Any] | None:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_session_id = _normalize_text(session_id, max_length=120) or ""
+    if not safe_client_id or not safe_session_id:
+        return None
+    assignment_id = str(uuid.uuid4())
+    safe_staff_id = _normalize_text(assigned_staff_id, max_length=100)
+    safe_staff_name = _normalize_text(assigned_staff_name, max_length=160)
+    safe_assigned_by = _normalize_text(assigned_by_actor_id, max_length=160)
+    assigned_at = _to_iso(_utc_now()) if safe_staff_id else None
+    await execute(
+        """
+        INSERT INTO chat_session_assignments (
+            id,
+            client_id,
+            session_id,
+            assigned_staff_id,
+            assigned_staff_name,
+            assigned_by_actor_id,
+            assigned_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(client_id, session_id) DO UPDATE SET
+            assigned_staff_id = excluded.assigned_staff_id,
+            assigned_staff_name = excluded.assigned_staff_name,
+            assigned_by_actor_id = excluded.assigned_by_actor_id,
+            assigned_at = excluded.assigned_at,
+            updated_at = CURRENT_TIMESTAMP
+        """,
+        (
+            assignment_id,
+            safe_client_id,
+            safe_session_id,
+            safe_staff_id,
+            safe_staff_name,
+            safe_assigned_by,
+            assigned_at,
+        ),
+    )
+    return await fetch_one(
+        "SELECT * FROM chat_session_assignments WHERE client_id = ? AND session_id = ?",
+        (safe_client_id, safe_session_id),
+    )
+
+
+async def get_chat_session_assignment(client_id: str, session_id: str) -> dict[str, Any] | None:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_session_id = _normalize_text(session_id, max_length=120) or ""
+    if not safe_client_id or not safe_session_id:
+        return None
+    return await fetch_one(
+        "SELECT * FROM chat_session_assignments WHERE client_id = ? AND session_id = ?",
+        (safe_client_id, safe_session_id),
+    )
+
+
+def _normalize_staff_invite_status(value: str | None) -> str:
+    normalized = (sanitize_text(value, max_length=20) or "pending").strip().lower()
+    if normalized not in {"pending", "accepted", "revoked", "expired"}:
+        return "pending"
+    return normalized
+
+
+async def count_staff_invites(client_id: str, statuses: Sequence[str] | None = None) -> int:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    normalized_statuses = [_normalize_staff_invite_status(item) for item in (statuses or []) if item]
+    if normalized_statuses:
+        placeholders = ", ".join("?" for _ in normalized_statuses)
+        row = await fetch_one(
+            f"""
+            SELECT COUNT(*) AS count
+            FROM staff_invites
+            WHERE client_id = ? AND status IN ({placeholders})
+            """,
+            (safe_client_id, *normalized_statuses),
+        )
+    else:
+        row = await fetch_one(
+            """
+            SELECT COUNT(*) AS count
+            FROM staff_invites
+            WHERE client_id = ?
+            """,
+            (safe_client_id,),
+        )
+    return int((row or {}).get("count") or 0)
+
+
+async def expire_staff_invites(client_id: str | None = None) -> int:
+    params: list[Any] = []
+    where_clause = ""
+    if client_id:
+        where_clause = " AND client_id = ?"
+        params.append(_normalize_text(client_id, max_length=100) or "")
+    before_row = await fetch_one(
+        f"""
+        SELECT COUNT(*) AS total
+        FROM staff_invites
+        WHERE status = 'pending'
+          AND datetime(expires_at) <= datetime('now'){where_clause}
+        """,
+        tuple(params),
+    )
+    await execute(
+        f"""
+        UPDATE staff_invites
+        SET status = 'expired'
+        WHERE status = 'pending'
+          AND datetime(expires_at) <= datetime('now'){where_clause}
+        """,
+        tuple(params),
+    )
+    return int((before_row or {}).get("total") or 0)
+
+
+async def count_team_seats_in_use(client_id: str) -> int:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    await expire_staff_invites(safe_client_id)
+    active_staff_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM users
+        WHERE client_id = ?
+          AND lower(role) = 'staff'
+          AND COALESCE(is_active, 1) = 1
+        """,
+        (safe_client_id,),
+    )
+    pending_row = await fetch_one(
+        """
+        SELECT COUNT(*) AS total
+        FROM staff_invites
+        WHERE client_id = ?
+          AND status = 'pending'
+          AND datetime(expires_at) > datetime('now')
+        """,
+        (safe_client_id,),
+    )
+    active_staff = int((active_staff_row or {}).get("total") or 0)
+    pending_invites = int((pending_row or {}).get("total") or 0)
+    return 1 + active_staff + pending_invites
+
+
+async def create_staff_invite(
+    client_id: str,
+    *,
+    invited_by_user_id: str | None,
+    email: str,
+    role: str = "staff",
+    expires_at: str | None = None,
+) -> dict[str, Any] | None:
+    invite_id = str(uuid.uuid4())
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_email = (_normalize_text(email, max_length=255) or "").strip().lower()
+    safe_role = _normalize_text(role, max_length=30) or "staff"
+    invite_token = secrets.token_urlsafe(24)
+    resolved_expires_at = expires_at or _to_iso(_utc_now() + timedelta(days=7))
+    await execute(
+        """
+        INSERT INTO staff_invites (
+            id,
+            client_id,
+            invited_by_user_id,
+            email,
+            role,
+            invite_token,
+            status,
+            expires_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', ?)
+        """,
+        (
+            invite_id,
+            safe_client_id,
+            _normalize_owner_user_id(invited_by_user_id, fallback_client_id=safe_client_id),
+            safe_email,
+            safe_role,
+            invite_token,
+            resolved_expires_at,
+        ),
+    )
+    return await fetch_one("SELECT * FROM staff_invites WHERE id = ?", (invite_id,))
+
+
+async def get_staff_invite_by_id(client_id: str, invite_id: str) -> dict[str, Any] | None:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    safe_invite_id = _normalize_text(invite_id, max_length=100) or ""
+    if not safe_client_id or not safe_invite_id:
+        return None
+    return await fetch_one(
+        "SELECT * FROM staff_invites WHERE client_id = ? AND id = ?",
+        (safe_client_id, safe_invite_id),
+    )
+
+
+async def get_staff_invite_by_token(invite_token: str) -> dict[str, Any] | None:
+    safe_token = _normalize_text(invite_token, max_length=255) or ""
+    if not safe_token:
+        return None
+    return await fetch_one("SELECT * FROM staff_invites WHERE invite_token = ?", (safe_token,))
+
+
+async def revoke_staff_invite(client_id: str, invite_id: str) -> dict[str, Any] | None:
+    invite = await get_staff_invite_by_id(client_id, invite_id)
+    if not invite:
+        return None
+    await execute(
+        """
+        UPDATE staff_invites
+        SET status = 'revoked',
+            revoked_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+          AND id = ?
+          AND status = 'pending'
+        """,
+        (_normalize_text(client_id, max_length=100) or "", _normalize_text(invite_id, max_length=100) or ""),
+    )
+    return await get_staff_invite_by_id(client_id, invite_id)
+
+
+async def accept_staff_invite(
+    invite_token: str,
+    *,
+    name: str,
+    password_hash: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    invite = await get_staff_invite_by_token(invite_token)
+    if not invite:
+        raise ValueError("invalid_invite")
+    await expire_staff_invites(_normalize_text(invite.get("client_id"), max_length=100) or "")
+    invite = await get_staff_invite_by_token(invite_token)
+    if not invite:
+        raise ValueError("invalid_invite")
+    if _normalize_staff_invite_status(invite.get("status")) != "pending":
+        raise ValueError("invite_not_pending")
+    expires_at = _normalize_text(invite.get("expires_at"), max_length=80)
+    if expires_at and datetime.fromisoformat(expires_at.replace("Z", "+00:00")) <= _utc_now():
+        raise ValueError("invite_expired")
+
+    user = await create_user_record(
+        _normalize_text(invite.get("client_id"), max_length=100) or "",
+        sanitize_text(invite.get("role"), max_length=30) or "staff",
+        name,
+        _normalize_text(invite.get("email"), max_length=255),
+        password_hash=password_hash,
+        invite_id=_normalize_text(invite.get("id"), max_length=100),
+    )
+    if not user:
+        raise ValueError("user_create_failed")
+
+    await execute(
+        """
+        UPDATE staff_invites
+        SET status = 'accepted',
+            accepted_at = CURRENT_TIMESTAMP
+        WHERE id = ?
+        """,
+        (_normalize_text(invite.get("id"), max_length=100) or "",),
+    )
+    updated_invite = await get_staff_invite_by_token(invite_token) or invite
+    return user, updated_invite
+
+
+async def list_staff_invites(client_id: str, statuses: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    await expire_staff_invites(safe_client_id)
+    normalized_statuses = [_normalize_staff_invite_status(item) for item in (statuses or []) if item]
+    if normalized_statuses:
+        placeholders = ", ".join("?" for _ in normalized_statuses)
+        return await fetch_all(
+            f"""
+            SELECT *
+            FROM staff_invites
+            WHERE client_id = ? AND status IN ({placeholders})
+            ORDER BY datetime(created_at) DESC, id DESC
+            """,
+            (safe_client_id, *normalized_statuses),
+        )
+    return await fetch_all(
+        """
+        SELECT *
+        FROM staff_invites
+        WHERE client_id = ?
+        ORDER BY datetime(created_at) DESC, id DESC
+        """,
+        (safe_client_id,),
+    )
+
+
+async def set_client_branding_ban(client_id: str, is_branding_banned: bool) -> dict[str, Any]:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    await ensure_client_billing(safe_client_id)
+    await execute(
+        """
+        UPDATE client_billing
+        SET is_branding_banned = ?, updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (1 if is_branding_banned else 0, safe_client_id),
+    )
+    return await get_client_billing_snapshot(safe_client_id)
 
 
 async def create_activity_log(client_id: str, lead_id: str, action_type: str, note: str | None) -> dict[str, Any] | None:

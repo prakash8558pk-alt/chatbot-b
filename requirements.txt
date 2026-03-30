@@ -8,6 +8,7 @@ passlib[bcrypt]
 bcrypt==4.0.1
 openai
 upstash-redis
+redis>=5.0.0
 upstash-vector
 httpx
 cloudinary

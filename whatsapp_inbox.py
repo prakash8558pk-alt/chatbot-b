@@ -3,7 +3,6 @@ from hashlib import sha1
 from datetime import datetime, timezone
 from typing import Any
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
@@ -28,14 +27,18 @@ from chat_memory import (
 from database import get_whatsapp_chat_setting, list_whatsapp_chat_settings, upsert_whatsapp_chat_setting
 from env_loader import load_backend_env
 from security import ensure_safe_text_input, rate_limit_request, sanitize_text
+from services.whatsapp_service import (
+    call_whatsapp_gateway,
+    require_gateway_whatsapp_key,
+    require_internal_whatsapp_key,
+)
 from slowapi_config import limiter as slowapi_limiter
-from whatsapp_crypto import decrypt_whatsapp_payload, encrypt_whatsapp_payload, whatsapp_payload_encryption_enabled
+from whatsapp_crypto import decrypt_whatsapp_payload
 
 load_backend_env()
 
 router = APIRouter()
 
-WHATSAPP_GATEWAY_TIMEOUT_SECONDS = 60
 HUMAN_TAKEOVER_SECONDS = 20 * 60
 
 
@@ -85,113 +88,6 @@ def _sanitize_whatsapp_message(value: str | None, *, field_name: str) -> str:
     return ensure_safe_text_input(raw, field_name=field_name, max_length=4000)
 
 
-def _require_internal_whatsapp_key(request: Request) -> None:
-    expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
-    if not expected:
-        raise HTTPException(status_code=503, detail="WhatsApp internal secret is not configured.")
-    provided = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
-    if provided != expected:
-        raise HTTPException(status_code=403, detail="Invalid internal WhatsApp secret.")
-
-
-def _require_gateway_whatsapp_key(request: Request) -> None:
-    gateway_expected = (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
-    internal_expected = (os.getenv("WHATSAPP_INTERNAL_SECRET") or "").strip()
-    provided_gateway = (request.headers.get("x-gateway-key") or "").strip()
-    provided_internal = (request.headers.get("x-whatsapp-internal-secret") or "").strip()
-
-    if not gateway_expected and not internal_expected:
-        raise HTTPException(status_code=503, detail="WhatsApp gateway secrets are not configured.")
-
-    if gateway_expected and provided_gateway == gateway_expected:
-        return
-    if internal_expected and provided_internal == internal_expected:
-        return
-
-    raise HTTPException(status_code=403, detail="Invalid WhatsApp gateway secret.")
-
-
-def _get_whatsapp_gateway_url() -> str:
-    return (os.getenv("WHATSAPP_GATEWAY_URL") or "http://127.0.0.1:3011").strip().rstrip("/")
-
-
-def _get_whatsapp_gateway_key() -> str:
-    return (os.getenv("WHATSAPP_GATEWAY_KEY") or "").strip()
-
-
-def _format_whatsapp_gateway_error(response: httpx.Response, data: Any) -> str:
-    raw_detail = ""
-    if isinstance(data, dict):
-        raw_detail = str(data.get("error") or data.get("detail") or "").strip()
-    elif data is not None:
-        raw_detail = str(data).strip()
-
-    if not raw_detail:
-        raw_detail = (response.text or "").strip()
-
-    raw_preview = raw_detail[:400].lower()
-    if response.status_code in {502, 503, 504} or raw_preview.startswith("<!doctype html") or "<html" in raw_preview:
-        return "WhatsApp gateway is temporarily unavailable on Render. Please wait a minute and refresh."
-
-    return sanitize_text(raw_detail, max_length=300) or "WhatsApp gateway request failed."
-
-
-def _normalize_gateway_http_exception(exc: HTTPException) -> HTTPException:
-    detail = str(exc.detail or "").strip()
-    lowered = detail.lower()
-
-    if exc.status_code >= 500 and "not connected yet" in lowered:
-        return HTTPException(
-            status_code=409,
-            detail="WhatsApp is disconnected right now. Reconnect WhatsApp from the status panel, then send the message again.",
-        )
-
-    if exc.status_code >= 500 and "valid whatsapp phone number is required" in lowered:
-        return HTTPException(status_code=400, detail="A valid WhatsApp phone number is required.")
-
-    return exc
-
-
-async def _call_whatsapp_gateway(
-    method: str,
-    path: str,
-    *,
-    params: dict[str, Any] | None = None,
-    json_body: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    url = f"{_get_whatsapp_gateway_url()}{path}"
-    headers: dict[str, str] = {}
-    gateway_key = _get_whatsapp_gateway_key()
-    if not gateway_key:
-        raise HTTPException(
-            status_code=503,
-            detail="WHATSAPP_GATEWAY_KEY is missing on the backend. Secure gateway calls are blocked until it is configured.",
-        )
-    headers["x-gateway-key"] = gateway_key
-
-    try:
-        async with httpx.AsyncClient(timeout=WHATSAPP_GATEWAY_TIMEOUT_SECONDS) as client:
-            payload = encrypt_whatsapp_payload(json_body)
-            if json_body is not None and whatsapp_payload_encryption_enabled():
-                headers["x-whatsapp-payload-encrypted"] = "1"
-            response = await client.request(method, url, params=params, json=payload, headers=headers)
-    except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="WhatsApp gateway is not reachable. Deploy the WhatsApp gateway service and set WHATSAPP_GATEWAY_URL correctly.",
-        ) from exc
-
-    try:
-        data = response.json() if response.content else {}
-    except ValueError:
-        data = {"error": _format_whatsapp_gateway_error(response, response.text or "")}
-    if response.status_code >= 400:
-        raise _normalize_gateway_http_exception(
-            HTTPException(status_code=response.status_code, detail=_format_whatsapp_gateway_error(response, data))
-        )
-    return data if isinstance(data, dict) else {}
-
-
 def _serialize_message(item: dict[str, Any]) -> dict[str, Any]:
     direction = sanitize_text(item.get("direction"), max_length=20) or "incoming"
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
@@ -209,7 +105,7 @@ def _serialize_message(item: dict[str, Any]) -> dict[str, Any]:
 
 async def _trigger_whatsapp_typing(client_id: str, phone_number: str, duration_ms: int = 30000) -> None:
     try:
-        await _call_whatsapp_gateway(
+        await call_whatsapp_gateway(
             "POST",
             "/api/whatsapp/typing",
             json_body={
@@ -379,7 +275,7 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
             await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
             return {"status": "stored_only", "reason": "empty_ai_reply", "message_id": message_id}
 
-        gateway_result = await _call_whatsapp_gateway(
+        gateway_result = await call_whatsapp_gateway(
             "POST",
             "/api/whatsapp/manual-send",
             json_body={
@@ -512,7 +408,7 @@ async def send_client_whatsapp_manual_message(
         raise HTTPException(status_code=400, detail="Phone number is required.")
 
     safe_message = _sanitize_whatsapp_message(payload.message, field_name="WhatsApp manual message")
-    gateway_result = await _call_whatsapp_gateway(
+    gateway_result = await call_whatsapp_gateway(
         "POST",
         "/api/whatsapp/manual-send",
         json_body={
@@ -596,7 +492,7 @@ async def update_client_whatsapp_bot_mode(
 @router.post("/api/internal/whatsapp/incoming", dependencies=[Depends(rate_limit_request)])
 @slowapi_limiter.limit("240/minute")
 async def receive_internal_whatsapp_incoming(request: Request) -> dict:
-    _require_internal_whatsapp_key(request)
+    require_internal_whatsapp_key(request)
     payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_incoming_whatsapp_message(payload)
 
@@ -604,7 +500,7 @@ async def receive_internal_whatsapp_incoming(request: Request) -> dict:
 @router.post("/api/internal/whatsapp/chat-preview", dependencies=[Depends(rate_limit_request)])
 @slowapi_limiter.limit("360/minute")
 async def receive_internal_whatsapp_chat_preview(request: Request) -> dict:
-    _require_internal_whatsapp_key(request)
+    require_internal_whatsapp_key(request)
     payload = WhatsAppChatPreviewPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_whatsapp_chat_preview(payload)
 
@@ -629,5 +525,5 @@ async def receive_whatsapp_webhook(request: Request) -> dict:
         },
         flush=True,
     )
-    _require_gateway_whatsapp_key(request)
+    require_gateway_whatsapp_key(request)
     return await _handle_incoming_whatsapp_message(payload)

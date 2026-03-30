@@ -1,4 +1,5 @@
 import html
+import json
 import ipaddress
 import logging
 import os
@@ -10,10 +11,11 @@ from pathlib import Path
 from fastapi import HTTPException, Request, WebSocket, status
 
 from chat_memory import redis
+from redis_state import decrement_counter, increment_counter
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_RATE_LIMIT = 120
+DEFAULT_RATE_LIMIT = 100
 AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 120
 DASHBOARD_OVERVIEW_RATE_LIMIT = 30
@@ -35,11 +37,11 @@ CLIENT_WHATSAPP_SEND_RATE_LIMIT = 24
 CLIENT_WHATSAPP_BOT_MODE_RATE_LIMIT = 30
 INTERNAL_WHATSAPP_WEBHOOK_RATE_LIMIT = 240
 INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT = 360
-WIDGET_CONFIG_RATE_LIMIT = 120
+WIDGET_CONFIG_RATE_LIMIT = 100
 WIDGET_HISTORY_RATE_LIMIT = 90
 WIDGET_UPLOAD_RATE_LIMIT = 12
+WIDGET_HEALTH_RATE_LIMIT = 120
 ANALYTICS_PING_RATE_LIMIT = 360
-BSEB_RESULT_RATE_LIMIT = 5
 WEBSOCKET_IP_RATE_LIMIT = 120
 WEBSOCKET_SESSION_RATE_LIMIT = 10
 WEBSOCKET_FINGERPRINT_RATE_LIMIT = 20
@@ -73,6 +75,19 @@ PERSONA_GENERATION_HOURLY_LIMIT = 1
 PERSONA_GENERATION_LIMIT_MESSAGE = "Daily limit reached or Please wait an hour. Upgrade to Pro for unlimited scans."
 BUSINESS_PROFILE_IMAGE_UPLOAD_HOURLY_LIMIT = 5
 BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE = "Image upload limit reached. You can upload up to 5 images per hour."
+SENSITIVE_KEY_VALUE_PATTERNS = [
+    re.compile(r'(?i)("?(?:password|pass|pwd)"?\s*[:=]\s*)"[^"]*"'),
+    re.compile(r"(?i)('?(?:password|pass|pwd)'?\s*[:=]\s*)'[^']*'"),
+    re.compile(r"(?i)\b(?:password|pass|pwd)\s*=\s*[^\s,&]+"),
+    re.compile(r'(?i)("?(?:api[_-]?key|secret|token|authorization|jwt|access[_-]?token|refresh[_-]?token|card_number|cvv|cvc)"?\s*[:=]\s*)"[^"]*"'),
+    re.compile(r"(?i)('?(?:api[_-]?key|secret|token|authorization|jwt|access[_-]?token|refresh[_-]?token|card_number|cvv|cvc)'?\s*[:=]\s*)'[^']*'"),
+    re.compile(r"(?i)\b(?:api[_-]?key|secret|token|authorization|jwt|access[_-]?token|refresh[_-]?token|card_number|cvv|cvc)\s*=\s*[^\s,&]+"),
+]
+EMAIL_SCRUBBER = re.compile(r"(?i)\b[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}\b")
+BEARER_TOKEN_SCRUBBER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+=*")
+JWT_SCRUBBER = re.compile(r"\beyJ[A-Za-z0-9_\-=]+?\.[A-Za-z0-9_\-=]+(?:\.[A-Za-z0-9_\-=]+)?\b")
+CARD_SCRUBBER = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
+API_KEY_SCRUBBER = re.compile(r"\b(?:sk|rk|pk|cf_test|cf_live|AIza)[A-Za-z0-9_\-]{8,}\b")
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -88,9 +103,7 @@ async def _check_rate_limit(identifier: str, limit: int) -> None:
         return
     key = f"ratelimit:{identifier}"
     try:
-        count = await redis.incr(key)
-        if int(count) == 1:
-            await redis.expire(key, WINDOW_SECONDS)
+        count = await increment_counter(redis, key, ttl_seconds=WINDOW_SECONDS)
         if int(count) > limit:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
@@ -133,9 +146,7 @@ async def _consume_window_rate_limit(identifier: str, *, window_seconds: int) ->
 
         return int(await increment_rate_limit_counter(identifier, window_seconds=window_seconds))
     key = f"ratelimit:{identifier}:{window_seconds}"
-    count = await redis.incr(key)
-    if int(count) == 1:
-        await redis.expire(key, window_seconds)
+    count = await increment_counter(redis, key, ttl_seconds=window_seconds)
     return int(count)
 
 
@@ -161,11 +172,6 @@ async def rate_limit_business_profile_image_upload(request: Request, *, client_i
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE)
     for _ in range(max(1, count)):
         await _consume_window_rate_limit(identifier, window_seconds=60 * 60)
-
-
-async def rate_limit_bseb_result_request(request: Request) -> None:
-    client_host = request.client.host if request.client else "unknown"
-    await _check_rate_limit(f"api-bseb-result:{client_host}", BSEB_RESULT_RATE_LIMIT)
 
 
 async def rate_limit_request(request: Request) -> None:
@@ -206,6 +212,9 @@ async def rate_limit_request(request: Request) -> None:
         return
     if path.startswith("/api/public/widget/") and path.endswith("/history"):
         await _check_rate_limit(f"api-widget-history:{client_host}", WIDGET_HISTORY_RATE_LIMIT)
+        return
+    if path.startswith("/api/public/widget/") and path.endswith("/health-events"):
+        await _check_rate_limit(f"api-widget-health:{client_host}", WIDGET_HEALTH_RATE_LIMIT)
         return
     if path.startswith("/api/public/widget/"):
         await _check_rate_limit(f"api-widget-config:{client_host}", WIDGET_CONFIG_RATE_LIMIT)
@@ -266,6 +275,44 @@ async def rate_limit_request(request: Request) -> None:
     await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
 
 
+def scrub_sensitive_data(value: object, *, max_length: int | None = 20000) -> str:
+    if isinstance(value, str):
+        text = value
+    else:
+        try:
+            text = json.dumps(value, default=str, ensure_ascii=True)
+        except Exception:  # noqa: BLE001
+            text = str(value)
+    text = CONTROL_CHARS.sub("", text)
+    for pattern in SENSITIVE_KEY_VALUE_PATTERNS:
+        text = pattern.sub(lambda match: f"{match.group(1)}[redacted]", text)
+    text = EMAIL_SCRUBBER.sub("[redacted-email]", text)
+    text = BEARER_TOKEN_SCRUBBER.sub("Bearer [redacted-token]", text)
+    text = JWT_SCRUBBER.sub("[redacted-jwt]", text)
+    text = API_KEY_SCRUBBER.sub("[redacted-secret]", text)
+    text = CARD_SCRUBBER.sub("[redacted-card]", text)
+    if max_length is not None and len(text) > max_length:
+        text = f"{text[:max_length]}...[truncated]"
+    return text
+
+
+def anonymize_ip_address(value: str | None) -> str | None:
+    candidate = sanitize_text(value, max_length=128) or ""
+    if not candidate:
+        return None
+    try:
+        address = ipaddress.ip_address(candidate)
+    except ValueError:
+        return None
+    if address.version == 4:
+        octets = candidate.split(".")
+        if len(octets) == 4:
+            return ".".join([octets[0], octets[1], octets[2], "0"])
+        return None
+    network = ipaddress.ip_network(f"{address}/64", strict=False)
+    return str(network.network_address)
+
+
 async def rate_limit_session(session_id: str, source: str | None = None) -> None:
     scope = source or "session"
     await _check_rate_limit(f"chat:{scope}:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
@@ -309,10 +356,9 @@ async def reserve_websocket_slot(scope: str, identifier: str, limit: int) -> boo
     if redis is None:
         return True
     key = f"ws-active:{scope}:{identifier}"
-    count = await redis.incr(key)
-    await redis.expire(key, WEBSOCKET_CONNECTION_TTL_SECONDS)
+    count = await increment_counter(redis, key, ttl_seconds=WEBSOCKET_CONNECTION_TTL_SECONDS)
     if int(count) > limit:
-        await redis.decr(key)
+        await decrement_counter(redis, key, ttl_seconds=WEBSOCKET_CONNECTION_TTL_SECONDS)
         return False
     return True
 
@@ -322,7 +368,7 @@ async def release_websocket_slot(scope: str, identifier: str) -> None:
         return
     key = f"ws-active:{scope}:{identifier}"
     try:
-        next_count = await redis.decr(key)
+        next_count = await decrement_counter(redis, key, ttl_seconds=WEBSOCKET_CONNECTION_TTL_SECONDS)
     except Exception:  # noqa: BLE001
         return
     if int(next_count) <= 0:

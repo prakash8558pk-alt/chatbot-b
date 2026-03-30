@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 from datetime import datetime, timezone
@@ -6,6 +7,7 @@ from typing import Any
 from upstash_redis.asyncio import Redis
 
 from env_loader import load_backend_env
+from redis_state import add_set_members, decrement_counter, expire_keys, hset_many as redis_hset_many, increment_counter, push_list_items, set_string
 
 load_backend_env()
 
@@ -22,6 +24,7 @@ SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
+STAFF_PRESENCE_TTL_SECONDS = 90
 WHATSAPP_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 7
 WHATSAPP_MAX_MESSAGES = 20
 WHATSAPP_PROCESSING_TTL_SECONDS = 60 * 3
@@ -49,6 +52,18 @@ def _session_connection_count_key(session_id: str) -> str:
 
 def _memory_key(session_id: str) -> str:
     return f"chat:{session_id}:memory"
+
+
+def _online_staff_key(client_id: str) -> str:
+    return f"client:{client_id}:online_staff"
+
+
+def _online_staff_meta_key(client_id: str, staff_user_id: str) -> str:
+    return f"client:{client_id}:staff:{staff_user_id}:meta"
+
+
+def _online_staff_conn_key(client_id: str, staff_user_id: str) -> str:
+    return f"client:{client_id}:staff:{staff_user_id}:connections"
 
 
 def _contact_memory_key(client_id: str, phone_number: str) -> str:
@@ -185,18 +200,31 @@ def _parse_visitor_journey(raw_value: Any) -> list[dict[str, str]]:
 async def _hset_many(key: str, values: dict[str, Any]) -> None:
     if redis is None:
         return
-    for field, value in values.items():
-        await redis.hset(key, values={field: "" if value is None else str(value)})
+    await redis_hset_many(redis, key, values)
 
 
 async def _touch_session_ttl(session_id: str) -> None:
     if redis is None:
         return
-    await redis.expire(_messages_key(session_id), SESSION_HISTORY_TTL_SECONDS)
-    await redis.expire(_meta_key(session_id), SESSION_HISTORY_TTL_SECONDS)
-    await redis.expire(_memory_key(session_id), SESSION_HISTORY_TTL_SECONDS)
-    await redis.expire(_human_mode_key(session_id), SESSION_HISTORY_TTL_SECONDS)
-    await redis.expire(_session_connection_count_key(session_id), SESSION_HISTORY_TTL_SECONDS)
+    await expire_keys(
+        redis,
+        (_messages_key(session_id), SESSION_HISTORY_TTL_SECONDS),
+        (_meta_key(session_id), SESSION_HISTORY_TTL_SECONDS),
+        (_memory_key(session_id), SESSION_HISTORY_TTL_SECONDS),
+        (_human_mode_key(session_id), SESSION_HISTORY_TTL_SECONDS),
+        (_session_connection_count_key(session_id), SESSION_HISTORY_TTL_SECONDS),
+    )
+
+
+async def _touch_online_staff_ttl(client_id: str, staff_user_id: str) -> None:
+    if redis is None or not client_id or not staff_user_id:
+        return
+    await expire_keys(
+        redis,
+        (_online_staff_key(client_id), STAFF_PRESENCE_TTL_SECONDS),
+        (_online_staff_meta_key(client_id, staff_user_id), STAFF_PRESENCE_TTL_SECONDS),
+        (_online_staff_conn_key(client_id, staff_user_id), STAFF_PRESENCE_TTL_SECONDS),
+    )
 
 
 async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
@@ -221,8 +249,13 @@ async def append_message(
         return
     created_at = datetime.now(timezone.utc).isoformat()
     payload = json.dumps({"role": role, "content": content, "metadata": metadata or {}, "created_at": created_at}, ensure_ascii=True)
-    await redis.rpush(_messages_key(session_id), payload)
-    await redis.ltrim(_messages_key(session_id), -MAX_MESSAGES, -1)
+    await push_list_items(
+        redis,
+        _messages_key(session_id),
+        [payload],
+        ttl_seconds=SESSION_HISTORY_TTL_SECONDS,
+        max_length=MAX_MESSAGES,
+    )
     await _hset_many(
         _meta_key(session_id),
         {
@@ -254,7 +287,7 @@ async def update_session_memory(
         payload["intent_summary"] = intent_summary
     await _hset_many(_memory_key(session_id), payload)
     await _hset_many(_meta_key(session_id), {key: value for key, value in payload.items() if key != "updated_at"})
-    await redis.expire(_memory_key(session_id), SESSION_MEMORY_TTL_SECONDS)
+    await expire_keys(redis, (_memory_key(session_id), SESSION_MEMORY_TTL_SECONDS))
     await _touch_session_ttl(session_id)
 
 
@@ -283,8 +316,7 @@ async def update_contact_memory(
     if intent_summary:
         payload["intent_summary"] = intent_summary
     key = _contact_memory_key(client_id, phone_number)
-    await _hset_many(key, payload)
-    await redis.expire(key, CONTACT_MEMORY_TTL_SECONDS)
+    await redis_hset_many(redis, key, payload, ttl_seconds=CONTACT_MEMORY_TTL_SECONDS)
 
 
 async def get_contact_memory(client_id: str, phone_number: str | None) -> dict[str, Any]:
@@ -315,8 +347,7 @@ async def update_ip_memory(
     if intent_summary:
         payload["intent_summary"] = intent_summary
     key = _ip_memory_key(client_id, client_ip)
-    await _hset_many(key, payload)
-    await redis.expire(key, IP_MEMORY_TTL_SECONDS)
+    await redis_hset_many(redis, key, payload, ttl_seconds=IP_MEMORY_TTL_SECONDS)
 
 
 async def get_ip_memory(client_id: str, client_ip: str | None) -> dict[str, Any]:
@@ -394,6 +425,10 @@ async def _build_session_summary(client_id: str, session_id: str) -> dict[str, A
 
     normalized["session_id"] = session_id
     normalized["visitor_journey"] = _parse_visitor_journey(normalized.get("visitor_journey"))
+    normalized["assigned_staff_id"] = _sanitize_journey_value(normalized.get("assigned_staff_id"), max_length=120) or ""
+    normalized["assigned_staff_name"] = _sanitize_journey_value(normalized.get("assigned_staff_name"), max_length=160) or ""
+    normalized["assigned_staff_actor_id"] = _sanitize_journey_value(normalized.get("assigned_staff_actor_id"), max_length=160) or ""
+    normalized["assigned_at"] = _sanitize_journey_value(normalized.get("assigned_at"), max_length=80) or ""
     ai_pause_active = _is_future_iso_datetime(normalized.get("ai_paused_until"))
     normalized["human_mode"] = _truthy_flag(normalized.get("human_mode")) or ai_pause_active
     started_at_dt = _parse_iso_datetime(normalized.get("started_at"))
@@ -441,8 +476,12 @@ async def register_active_session(
     preserved_human_mode = existing_metadata.get("human_mode")
     if preserved_human_mode in {None, ""}:
         preserved_human_mode = "1" if _is_future_iso_datetime(existing_metadata.get("ai_paused_until")) else "0"
-    await redis.sadd(_sessions_key(client_id), session_id)
-    connection_count = await redis.incr(_session_connection_count_key(session_id))
+    await add_set_members(redis, _sessions_key(client_id), [session_id], ttl_seconds=SESSION_HISTORY_TTL_SECONDS)
+    connection_count = await increment_counter(
+        redis,
+        _session_connection_count_key(session_id),
+        ttl_seconds=SESSION_HISTORY_TTL_SECONDS,
+    )
     await _hset_many(
         _meta_key(session_id),
         {
@@ -469,7 +508,11 @@ async def unregister_active_session(client_id: str, session_id: str) -> bool:
         return True
     remaining_connections = 0
     try:
-        remaining_connections = int(await redis.decr(_session_connection_count_key(session_id)) or 0)
+        remaining_connections = await decrement_counter(
+            redis,
+            _session_connection_count_key(session_id),
+            ttl_seconds=SESSION_HISTORY_TTL_SECONDS,
+        )
     except Exception:
         remaining_connections = 0
     if remaining_connections > 0:
@@ -499,12 +542,15 @@ async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
     if redis is None:
         return []
     session_ids = await redis.smembers(_sessions_key(client_id))
-    sessions: list[dict[str, Any]] = []
+    normalized_session_ids: list[str] = []
     for raw_session_id in session_ids or []:
         session_id = _normalize_value(raw_session_id)
-        if not isinstance(session_id, str):
+        if not isinstance(session_id, str) or not session_id:
             continue
-        sessions.append(await _build_session_summary(client_id, session_id))
+        normalized_session_ids.append(session_id)
+    if not normalized_session_ids:
+        return []
+    sessions = await asyncio.gather(*[_build_session_summary(client_id, session_id) for session_id in normalized_session_ids])
     sessions.sort(key=lambda item: str(item.get("last_seen") or ""), reverse=True)
     return sessions
 
@@ -519,7 +565,7 @@ async def count_active_sessions(client_id: str) -> int:
 async def set_human_mode(session_id: str, enabled: bool) -> None:
     if redis is None:
         return
-    await redis.set(_human_mode_key(session_id), "1" if enabled else "0")
+    await set_string(redis, _human_mode_key(session_id), "1" if enabled else "0", ttl_seconds=SESSION_HISTORY_TTL_SECONDS)
     payload = {"last_seen": datetime.now(timezone.utc).isoformat(), "human_mode": "1" if enabled else "0"}
     if enabled:
         payload["human_mode_last_active_at"] = datetime.now(timezone.utc).isoformat()
@@ -577,6 +623,42 @@ async def set_handover_request(session_id: str, requested: bool, reason: str | N
     await _touch_session_ttl(session_id)
 
 
+async def set_assigned_staff(
+    session_id: str,
+    staff_user_id: str | None,
+    staff_name: str | None = None,
+    *,
+    actor_id: str | None = None,
+) -> None:
+    if redis is None:
+        return
+    safe_staff_user_id = _sanitize_journey_value(staff_user_id, max_length=120)
+    safe_staff_name = _sanitize_journey_value(staff_name, max_length=160)
+    safe_actor_id = _sanitize_journey_value(actor_id, max_length=160)
+    payload = {
+        "assigned_staff_id": safe_staff_user_id,
+        "assigned_staff_name": safe_staff_name,
+        "assigned_staff_actor_id": safe_actor_id,
+        "assigned_at": datetime.now(timezone.utc).isoformat() if safe_staff_user_id else "",
+        "last_seen": datetime.now(timezone.utc).isoformat(),
+    }
+    await _hset_many(_meta_key(session_id), payload)
+    await _touch_session_ttl(session_id)
+
+
+async def get_assigned_staff(session_id: str) -> dict[str, str]:
+    if redis is None:
+        return {}
+    metadata = await redis.hgetall(_meta_key(session_id))
+    normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+    return {
+        "staff_user_id": _sanitize_journey_value(normalized.get("assigned_staff_id"), max_length=120),
+        "staff_name": _sanitize_journey_value(normalized.get("assigned_staff_name"), max_length=160),
+        "actor_id": _sanitize_journey_value(normalized.get("assigned_staff_actor_id"), max_length=160),
+        "assigned_at": _sanitize_journey_value(normalized.get("assigned_at"), max_length=80),
+    }
+
+
 async def claim_human_owner(session_id: str, actor_id: str, actor_label: str | None = None) -> None:
     if redis is None or not actor_id:
         return
@@ -605,6 +687,100 @@ async def release_human_owner(session_id: str) -> None:
         },
     )
     await _touch_session_ttl(session_id)
+
+
+async def mark_staff_online(client_id: str, staff_user_id: str, staff_name: str | None = None, *, role: str = "staff") -> None:
+    if redis is None or not client_id or not staff_user_id:
+        return
+    connection_count = await increment_counter(
+        redis,
+        _online_staff_conn_key(client_id, staff_user_id),
+        ttl_seconds=STAFF_PRESENCE_TTL_SECONDS,
+    )
+    await add_set_members(redis, _online_staff_key(client_id), [staff_user_id], ttl_seconds=STAFF_PRESENCE_TTL_SECONDS)
+    await _hset_many(
+        _online_staff_meta_key(client_id, staff_user_id),
+        {
+            "staff_user_id": staff_user_id,
+            "staff_name": staff_name or "",
+            "role": role,
+            "connection_count": int(connection_count or 1),
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    await _touch_online_staff_ttl(client_id, staff_user_id)
+
+
+async def mark_staff_activity(client_id: str, staff_user_id: str) -> None:
+    if redis is None or not client_id or not staff_user_id:
+        return
+    await _hset_many(
+        _online_staff_meta_key(client_id, staff_user_id),
+        {"last_seen": datetime.now(timezone.utc).isoformat()},
+    )
+    await _touch_online_staff_ttl(client_id, staff_user_id)
+
+
+async def mark_staff_offline(client_id: str, staff_user_id: str) -> None:
+    if redis is None or not client_id or not staff_user_id:
+        return
+    remaining_connections = 0
+    try:
+        remaining_connections = await decrement_counter(
+            redis,
+            _online_staff_conn_key(client_id, staff_user_id),
+            ttl_seconds=STAFF_PRESENCE_TTL_SECONDS,
+        )
+    except Exception:
+        remaining_connections = 0
+    if remaining_connections > 0:
+        await _hset_many(
+            _online_staff_meta_key(client_id, staff_user_id),
+            {
+                "connection_count": remaining_connections,
+                "last_seen": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        await _touch_online_staff_ttl(client_id, staff_user_id)
+        return
+    await redis.delete(_online_staff_conn_key(client_id, staff_user_id))
+    await redis.delete(_online_staff_meta_key(client_id, staff_user_id))
+    await redis.srem(_online_staff_key(client_id), staff_user_id)
+    await expire_keys(redis, (_online_staff_key(client_id), STAFF_PRESENCE_TTL_SECONDS))
+
+
+async def list_online_staff(client_id: str) -> list[dict[str, Any]]:
+    if redis is None or not client_id:
+        return []
+    staff_ids = await redis.smembers(_online_staff_key(client_id))
+    normalized_staff_ids: list[str] = []
+    for raw_staff_id in staff_ids or []:
+        staff_user_id = _normalize_value(raw_staff_id)
+        if not isinstance(staff_user_id, str) or not staff_user_id:
+            continue
+        normalized_staff_ids.append(staff_user_id)
+    if not normalized_staff_ids:
+        return []
+    metadata_payloads = await asyncio.gather(
+        *[redis.hgetall(_online_staff_meta_key(client_id, staff_user_id)) for staff_user_id in normalized_staff_ids]
+    )
+    items: list[dict[str, Any]] = []
+    for staff_user_id, metadata in zip(normalized_staff_ids, metadata_payloads):
+        normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
+        connection_count = int(normalized.get("connection_count") or 0)
+        if connection_count <= 0:
+            continue
+        items.append(
+            {
+                "staff_user_id": staff_user_id,
+                "staff_name": _sanitize_journey_value(normalized.get("staff_name"), max_length=160) or "",
+                "role": _sanitize_journey_value(normalized.get("role"), max_length=40) or "staff",
+                "connection_count": connection_count,
+                "last_seen": _sanitize_journey_value(normalized.get("last_seen"), max_length=80) or "",
+            }
+        )
+    items.sort(key=lambda item: (item.get("connection_count") or 0, item.get("last_seen") or "", item.get("staff_name") or ""))
+    return items
 
 
 async def set_ai_pause(session_id: str, paused_until: str | None, *, actor_label: str | None = None) -> None:
@@ -676,11 +852,14 @@ async def _touch_whatsapp_ttl(client_id: str, phone_number: str) -> None:
     if redis is None:
         return
     safe_phone = _wa_phone_key(phone_number)
-    await redis.expire(_wa_chats_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS)
-    await redis.expire(_wa_chats_cache_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS)
-    await redis.expire(_wa_messages_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
-    await redis.expire(_wa_meta_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
-    await redis.expire(_wa_bot_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
+    await expire_keys(
+        redis,
+        (_wa_chats_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS),
+        (_wa_chats_cache_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS),
+        (_wa_messages_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS),
+        (_wa_meta_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS),
+        (_wa_bot_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS),
+    )
 
 
 async def claim_whatsapp_incoming_processing(client_id: str, phone_number: str, message_id: str | None) -> str:
@@ -746,7 +925,12 @@ async def _set_whatsapp_chats_cache(client_id: str, items: list[dict[str, Any]])
     if redis is None:
         return
     sorted_items = sorted(items, key=lambda item: str(item.get("last_seen") or ""), reverse=True)
-    await redis.setex(_wa_chats_cache_key(client_id), WHATSAPP_HISTORY_TTL_SECONDS, json.dumps(sorted_items, ensure_ascii=True))
+    await set_string(
+        redis,
+        _wa_chats_cache_key(client_id),
+        json.dumps(sorted_items, ensure_ascii=True),
+        ttl_seconds=WHATSAPP_HISTORY_TTL_SECONDS,
+    )
 
 
 def _normalize_whatsapp_chat_item(item: dict[str, Any]) -> dict[str, Any]:
@@ -847,9 +1031,14 @@ async def append_whatsapp_message(
     }
     messages_key = _wa_messages_key(client_id, safe_phone)
     meta_key = _wa_meta_key(client_id, safe_phone)
-    await redis.sadd(_wa_chats_key(client_id), safe_phone)
-    await redis.rpush(messages_key, json.dumps(item, ensure_ascii=True))
-    await redis.ltrim(messages_key, -WHATSAPP_MAX_MESSAGES, -1)
+    await add_set_members(redis, _wa_chats_key(client_id), [safe_phone], ttl_seconds=WHATSAPP_HISTORY_TTL_SECONDS)
+    await push_list_items(
+        redis,
+        messages_key,
+        [json.dumps(item, ensure_ascii=True)],
+        ttl_seconds=WHATSAPP_HISTORY_TTL_SECONDS,
+        max_length=WHATSAPP_MAX_MESSAGES,
+    )
 
     existing_unread = await redis.hget(meta_key, "unread_count")
     unread_count = int(_normalize_value(existing_unread) or "0")
@@ -931,7 +1120,7 @@ async def upsert_whatsapp_chat(
 
     safe_phone = _wa_phone_key(phone_number)
     meta_key = _wa_meta_key(client_id, safe_phone)
-    await redis.sadd(_wa_chats_key(client_id), safe_phone)
+    await add_set_members(redis, _wa_chats_key(client_id), [safe_phone], ttl_seconds=WHATSAPP_HISTORY_TTL_SECONDS)
 
     existing_unread = await redis.hget(meta_key, "unread_count")
     unread_count = int(_normalize_value(existing_unread) or "0")
@@ -1005,8 +1194,7 @@ async def set_whatsapp_bot_mode(client_id: str, phone_number: str, enabled: bool
     if redis is None:
         return
     safe_phone = _wa_phone_key(phone_number)
-    await redis.set(_wa_bot_key(client_id, safe_phone), "1" if enabled else "0")
-    await redis.expire(_wa_bot_key(client_id, safe_phone), WHATSAPP_HISTORY_TTL_SECONDS)
+    await set_string(redis, _wa_bot_key(client_id, safe_phone), "1" if enabled else "0", ttl_seconds=WHATSAPP_HISTORY_TTL_SECONDS)
     await _hset_many(
         _wa_meta_key(client_id, safe_phone),
         {

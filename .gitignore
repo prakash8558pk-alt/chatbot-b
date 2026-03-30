@@ -1,4 +1,8 @@
 .env
+.env.local
+.env.frontend
+.env.backend
+.env.*.local
 .venv/
 .tmp/
 __pycache__/

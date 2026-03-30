@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import ipaddress
 import logging
+import os
 import re
 import socket
 from collections import deque
@@ -17,6 +18,7 @@ from security import BLOCKED_OUTBOUND_HOSTS, BLOCKED_OUTBOUND_SUFFIXES, cleanse_
 from vector_store import chunk_text, upsert_knowledge_records
 
 logger = logging.getLogger(__name__)
+SECURE_CRAWLER_USER_AGENT = os.getenv("SECURE_CRAWLER_USER_AGENT", "Mozilla/5.0 (compatible; AIPlatformCrawler/1.0)")
 
 URL_RE = re.compile(r"^https?://", re.IGNORECASE)
 MAX_PAGES_PER_SCAN = 50
@@ -256,7 +258,7 @@ async def scrape_website_to_knowledge_secure(client_id: str, url: str) -> dict[s
         timeout=timeout,
         follow_redirects=True,
         headers={
-            "User-Agent": "TrainingAI-SecureCrawler/4.0 (+https://trainingai.in)",
+            "User-Agent": SECURE_CRAWLER_USER_AGENT,
             "Accept-Language": "en-IN,en;q=0.9",
         },
     ) as http_client:

@@ -7,6 +7,7 @@ from typing import Any
 
 from chat_memory import redis
 from env_loader import load_backend_env
+from redis_state import decrement_counter, increment_counter, push_list_items
 
 load_backend_env()
 logger = logging.getLogger(__name__)
@@ -17,6 +18,7 @@ KNOWLEDGE_CRAWL_WORKER_COUNT = max(1, int(os.getenv("KNOWLEDGE_CRAWL_WORKER_COUN
 KNOWLEDGE_CRAWL_CONCURRENCY_LIMIT = max(1, int(os.getenv("KNOWLEDGE_CRAWL_CONCURRENCY_LIMIT", "5")))
 KNOWLEDGE_CRAWL_IDLE_SLEEP_SECONDS = float(os.getenv("KNOWLEDGE_CRAWL_IDLE_SLEEP_SECONDS", "1.0"))
 KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS = int(os.getenv("KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS", "900"))
+KNOWLEDGE_CRAWL_QUEUE_TTL_SECONDS = int(os.getenv("KNOWLEDGE_CRAWL_QUEUE_TTL_SECONDS", "3600"))
 KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED = os.getenv("KNOWLEDGE_CRAWL_INLINE_WORKER_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
 
 _knowledge_crawl_workers: list[asyncio.Task[None]] = []
@@ -61,7 +63,12 @@ async def enqueue_knowledge_crawl_job(payload: dict[str, Any]) -> bool:
     if not job_payload["job_id"] or not job_payload["client_id"] or not job_payload["source_url"]:
         return False
     try:
-        await redis_client.rpush(KNOWLEDGE_CRAWL_QUEUE_KEY, json.dumps(job_payload, ensure_ascii=True))
+        await push_list_items(
+            redis_client,
+            KNOWLEDGE_CRAWL_QUEUE_KEY,
+            [json.dumps(job_payload, ensure_ascii=True)],
+            ttl_seconds=KNOWLEDGE_CRAWL_QUEUE_TTL_SECONDS,
+        )
         return True
     except Exception as exc:  # noqa: BLE001
         _disable_redis("Knowledge crawl enqueue failed.", exc)
@@ -73,10 +80,17 @@ async def _acquire_active_slot() -> bool:
     if redis_client is None:
         return False
     try:
-        count = await redis_client.incr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
-        await redis_client.expire(KNOWLEDGE_CRAWL_ACTIVE_KEY, KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS)
+        count = await increment_counter(
+            redis_client,
+            KNOWLEDGE_CRAWL_ACTIVE_KEY,
+            ttl_seconds=KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS,
+        )
         if int(count) > KNOWLEDGE_CRAWL_CONCURRENCY_LIMIT:
-            await redis_client.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+            await decrement_counter(
+                redis_client,
+                KNOWLEDGE_CRAWL_ACTIVE_KEY,
+                ttl_seconds=KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS,
+            )
             return False
         return True
     except Exception as exc:  # noqa: BLE001
@@ -89,7 +103,11 @@ async def _release_active_slot() -> None:
     if redis_client is None:
         return
     try:
-        next_count = await redis_client.decr(KNOWLEDGE_CRAWL_ACTIVE_KEY)
+        next_count = await decrement_counter(
+            redis_client,
+            KNOWLEDGE_CRAWL_ACTIVE_KEY,
+            ttl_seconds=KNOWLEDGE_CRAWL_ACTIVE_TTL_SECONDS,
+        )
     except Exception:  # noqa: BLE001
         return
     if int(next_count) <= 0:

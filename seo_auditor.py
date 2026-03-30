@@ -18,6 +18,7 @@ from security import sanitize_text
 
 SEO_AUDITOR_TIMEOUT_SECONDS = 10
 SEO_FIX_MODEL = os.getenv("SEO_FIX_MODEL", "gpt-4o-mini")
+SEO_AUDITOR_USER_AGENT = os.getenv("SEO_AUDITOR_USER_AGENT", "Mozilla/5.0 (compatible; AIPlatformSEOAuditor/1.0)")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 BLOCKED_AUDITOR_HOSTS = {
     "localhost",
@@ -129,7 +130,7 @@ async def audit_seo_url(url: str) -> dict[str, Any]:
     async with httpx.AsyncClient(timeout=SEO_AUDITOR_TIMEOUT_SECONDS, follow_redirects=True) as client:
         response = await client.get(
             normalized_url,
-            headers={"User-Agent": "TrainingAI-DeepSight/1.0 (+https://trainingai.in)"},
+            headers={"User-Agent": SEO_AUDITOR_USER_AGENT},
         )
         response.raise_for_status()
     html = response.text or ""

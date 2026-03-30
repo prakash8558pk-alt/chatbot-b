@@ -23,6 +23,10 @@ from vector_store import embed_knowledge
 load_backend_env()
 
 openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("OPENAI_API_KEY") else None
+PLATFORM_CANONICAL_DOMAIN = (os.getenv("PLATFORM_CANONICAL_DOMAIN") or "").strip().lower()
+PLATFORM_BRAND_NAME = (os.getenv("PLATFORM_BRAND_NAME") or "Platform").strip()
+SCRAPER_USER_AGENT = os.getenv("SCRAPER_USER_AGENT", "Mozilla/5.0 (compatible; AIPlatformCrawler/1.0)")
+PERSONA_BUILDER_USER_AGENT = os.getenv("PERSONA_BUILDER_USER_AGENT", "Mozilla/5.0 (compatible; AIPersonaBuilder/1.0)")
 DEEP_SCAN_PAGE_LIMIT = 4
 DEEP_SCAN_TIMEOUT_SECONDS = 15.0
 DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = 6.0
@@ -1334,7 +1338,7 @@ async def scrape_website_to_knowledge(client_id: str, url: str) -> dict:
             timeout=25.0,
             follow_redirects=True,
             headers={
-                "User-Agent": "TrainingAI-Crawler/1.0 (+https://trainingai.in)",
+            "User-Agent": SCRAPER_USER_AGENT,
                 "Accept-Language": "en-IN,en;q=0.9",
             },
         ) as http_client:
@@ -2258,9 +2262,9 @@ async def _persona_generate_ai_overlay(brand_name: str, final_domain: str, combi
     if openai_client is None:
         return {}
     training_hint = ""
-    if final_domain == "trainingai.in":
+    if PLATFORM_CANONICAL_DOMAIN and final_domain == PLATFORM_CANONICAL_DOMAIN:
         training_hint = (
-            "TrainingAI.in is an AI chatbot and lead-conversion platform. Make the instructions explicitly position the assistant as the official TrainingAI.in assistant, include sales and lead-conversion solution awareness, and keep the CTA demo-oriented."
+            f"{PLATFORM_BRAND_NAME} is an AI chatbot and lead-conversion platform. Make the instructions explicitly position the assistant as the official {PLATFORM_BRAND_NAME} assistant, include sales and lead-conversion solution awareness, and keep the CTA demo-oriented."
         )
     try:
         completion = await openai_client.chat.completions.create(
@@ -2313,7 +2317,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             timeout=DEEP_SCAN_REQUEST_TIMEOUT_SECONDS,
             follow_redirects=True,
             headers={
-                "User-Agent": "TrainingAI-PersonaBuilder/3.0 (+https://trainingai.in)",
+            "User-Agent": PERSONA_BUILDER_USER_AGENT,
                 "Accept-Language": "en-IN,en;q=0.9",
             },
         ) as http_client:
@@ -2399,11 +2403,11 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                 except asyncio.TimeoutError:
                     ai_overlay = {}
             structured_persona = _persona_merge_structure(base_structure, ai_overlay) if ai_overlay else base_structure
-            if final_domain == "trainingai.in":
+            if PLATFORM_CANONICAL_DOMAIN and final_domain == PLATFORM_CANONICAL_DOMAIN:
                 structured_persona["official_identity_role"] = _persona_normalize_lines(
                     [
-                        "You are the official assistant for TrainingAI.in.",
-                        "Represent TrainingAI.in as an AI chatbot and lead-conversion platform for modern businesses.",
+                        f"You are the official assistant for {PLATFORM_BRAND_NAME}.",
+                        f"Represent {PLATFORM_BRAND_NAME} as an AI chatbot and lead-conversion platform for modern businesses.",
                     ] + list(structured_persona.get("official_identity_role", [])),
                     limit=12,
                 )
@@ -2699,7 +2703,7 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             timeout=DEEP_SCAN_REQUEST_TIMEOUT_SECONDS,
             follow_redirects=True,
             headers={
-                "User-Agent": "TrainingAI-PersonaBuilder/4.0 (+https://trainingai.in)",
+            "User-Agent": PERSONA_BUILDER_USER_AGENT,
                 "Accept-Language": "en-IN,en;q=0.9",
             },
         ) as http_client:

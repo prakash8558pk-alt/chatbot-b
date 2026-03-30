@@ -4,12 +4,21 @@ import logging
 import os
 import re
 import uuid
+import math
 from asyncio import gather
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 
 from openai import AsyncOpenAI
 
+from ai_runtime import (
+    AiDailyTokenLimitReachedError,
+    AiSystemMaintenanceError,
+    ensure_ai_request_allowed,
+    estimate_request_tokens,
+    estimate_text_tokens,
+    record_ai_usage,
+)
 from chat_memory import (
     append_message,
     delete_cache_values,
@@ -30,12 +39,23 @@ from chat_memory import (
     update_session_memory,
 )
 from crm_integration import enqueue_crm_lead
-from database import cancel_order, create_order, get_business_profile, get_client_by_id, get_lead_by_session, get_order_by_id, list_orders_by_phone, save_lead
+from database import (
+    cancel_order,
+    create_order,
+    get_business_profile,
+    get_client_ai_message_snapshot,
+    get_client_by_id,
+    get_lead_by_session,
+    get_order_by_id,
+    increment_ai_message_count,
+    list_orders_by_phone,
+    save_lead,
+)
 from database import list_recent_widget_uploads
 from env_loader import load_backend_env
 from security import sanitize_text
 from telegram import send_telegram_message
-from vector_store import query_knowledge
+from vector_store import create_embedding, query_knowledge
 
 load_backend_env()
 
@@ -47,11 +67,15 @@ openai_client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY")) if os.getenv("O
 PUBLIC_BACKEND_URL = (
     os.getenv("PUBLIC_BACKEND_URL")
     or os.getenv("RENDER_EXTERNAL_URL")
-    or "https://resultfast-backend.onrender.com"
+    or os.getenv("BACKEND_PUBLIC_URL")
+    or ""
 ).rstrip("/")
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_TTL_SECONDS = 600
 FAST_REPLY_CACHE_TTL_SECONDS = 600
+SEMANTIC_REPLY_CACHE_TTL_SECONDS = 60 * 60 * 6
+SEMANTIC_REPLY_CACHE_MAX_ITEMS = 12
+SEMANTIC_REPLY_SIMILARITY_THRESHOLD = float(os.getenv("SEMANTIC_REPLY_SIMILARITY_THRESHOLD", "0.93"))
 KNOWLEDGE_TIMEOUT_SECONDS = 8
 AI_TIMEOUT_SECONDS = 20
 TTS_TIMEOUT_SECONDS = 20
@@ -153,6 +177,120 @@ def _reply_cache_key(client_id: str, page_url: str | None, user_message: str) ->
 def _knowledge_cache_key(client_id: str, user_message: str) -> str:
     message_key = sanitize_text(user_message, max_length=240).lower()
     return f"knowledge-cache:{client_id}:{message_key}"
+
+
+def _semantic_reply_cache_key(client_id: str, page_url: str | None) -> str:
+    page_key = sanitize_text(page_url or "global", max_length=180).lower()
+    return f"semantic-reply-cache:{client_id}:{page_key}"
+
+
+def _normalize_semantic_question(user_message: str) -> str:
+    lowered = sanitize_text(user_message, max_length=320).lower()
+    lowered = re.sub(r"\s+", " ", lowered).strip()
+    lowered = re.sub(r"[^\w\u0900-\u097F\s]+", " ", lowered)
+    lowered = re.sub(r"\s+", " ", lowered).strip()
+    return lowered[:320]
+
+
+def _round_embedding(values: list[float], *, precision: int = 5) -> list[float]:
+    return [round(float(value), precision) for value in values]
+
+
+def _cosine_similarity(vector_a: list[float], vector_b: list[float]) -> float:
+    if not vector_a or not vector_b or len(vector_a) != len(vector_b):
+        return 0.0
+    dot_product = 0.0
+    norm_a = 0.0
+    norm_b = 0.0
+    for left, right in zip(vector_a, vector_b):
+        left_value = float(left)
+        right_value = float(right)
+        dot_product += left_value * right_value
+        norm_a += left_value * left_value
+        norm_b += right_value * right_value
+    if norm_a <= 0 or norm_b <= 0:
+        return 0.0
+    return dot_product / (math.sqrt(norm_a) * math.sqrt(norm_b))
+
+
+async def _get_semantic_reply_cache_entry(
+    client_id: str,
+    page_url: str | None,
+    user_message: str,
+) -> str | None:
+    normalized_question = _normalize_semantic_question(user_message)
+    if not normalized_question or not _is_fast_path_candidate(normalized_question):
+        return None
+    cached_entries = await get_json_cache(_semantic_reply_cache_key(client_id, page_url))
+    if not isinstance(cached_entries, list) or not cached_entries:
+        return None
+    try:
+        query_embedding = await create_embedding(normalized_question)
+    except Exception:
+        logger.exception("Semantic reply cache embedding failed for client %s.", client_id)
+        return None
+
+    best_reply = None
+    best_score = 0.0
+    for entry in cached_entries:
+        if not isinstance(entry, dict):
+            continue
+        answer = sanitize_text(entry.get("answer"), max_length=2200)
+        embedding = entry.get("embedding")
+        if not answer or not isinstance(embedding, list):
+            continue
+        try:
+            score = _cosine_similarity(query_embedding, embedding)
+        except Exception:
+            continue
+        if score >= SEMANTIC_REPLY_SIMILARITY_THRESHOLD and score > best_score:
+            best_score = score
+            best_reply = answer
+    if best_reply:
+        logger.info("Semantic cache hit client=%s score=%.4f", client_id, best_score)
+    return best_reply
+
+
+async def _store_semantic_reply_cache_entry(
+    client_id: str,
+    page_url: str | None,
+    user_message: str,
+    reply: str,
+) -> None:
+    normalized_question = _normalize_semantic_question(user_message)
+    safe_reply = sanitize_text(reply, max_length=2200)
+    if not normalized_question or not safe_reply or not _is_fast_path_candidate(normalized_question):
+        return
+    try:
+        embedding = _round_embedding(await create_embedding(normalized_question))
+    except Exception:
+        logger.exception("Semantic reply cache store embedding failed for client %s.", client_id)
+        return
+
+    cache_key = _semantic_reply_cache_key(client_id, page_url)
+    existing_entries = await get_json_cache(cache_key)
+    next_entries = existing_entries if isinstance(existing_entries, list) else []
+    next_entries = [entry for entry in next_entries if isinstance(entry, dict)]
+    next_entries.insert(
+        0,
+        {
+            "question": normalized_question,
+            "answer": safe_reply,
+            "embedding": embedding,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        },
+    )
+    deduped_entries: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+    for entry in next_entries:
+        question = sanitize_text(entry.get("question"), max_length=320).lower()
+        if not question or question in seen_questions:
+            continue
+        seen_questions.add(question)
+        deduped_entries.append(entry)
+        if len(deduped_entries) >= SEMANTIC_REPLY_CACHE_MAX_ITEMS:
+            break
+    await set_json_cache(cache_key, deduped_entries, SEMANTIC_REPLY_CACHE_TTL_SECONDS)
 
 
 def _classify_intent(message: str) -> str:
@@ -594,7 +732,61 @@ async def _capture_lead_if_available(
 async def _create_chat_completion(**kwargs):
     if openai_client is None:
         raise RuntimeError("OpenAI client is not configured.")
-    return await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
+    client_id = sanitize_text(kwargs.pop("client_id", None), max_length=100) or ""
+    model_name = sanitize_text(kwargs.get("model"), max_length=120) or "gpt-4o-mini"
+    response = await asyncio.wait_for(openai_client.chat.completions.create(**kwargs), timeout=AI_TIMEOUT_SECONDS)
+    if client_id:
+        usage = _extract_usage_totals(response)
+        if usage["total_tokens"] > 0:
+            await record_ai_usage(
+                client_id,
+                model_name=model_name,
+                total_tokens=usage["total_tokens"],
+                prompt_tokens=usage["prompt_tokens"],
+                completion_tokens=usage["completion_tokens"],
+            )
+    return response
+
+
+class AiUsageLimitReachedError(RuntimeError):
+    pass
+
+
+def _extract_usage_totals(response: Any) -> dict[str, int]:
+    usage = getattr(response, "usage", None)
+    if usage is None and isinstance(response, dict):
+        usage = response.get("usage")
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or (usage.get("prompt_tokens", 0) if isinstance(usage, dict) else 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or (usage.get("completion_tokens", 0) if isinstance(usage, dict) else 0) or 0)
+    total_tokens = int(getattr(usage, "total_tokens", 0) or (usage.get("total_tokens", 0) if isinstance(usage, dict) else 0) or 0)
+    if total_tokens <= 0:
+        total_tokens = max(0, prompt_tokens) + max(0, completion_tokens)
+    return {
+        "prompt_tokens": max(0, prompt_tokens),
+        "completion_tokens": max(0, completion_tokens),
+        "total_tokens": max(0, total_tokens),
+    }
+
+
+async def _enforce_ai_usage_limit(client_id: str) -> dict[str, Any]:
+    snapshot = await get_client_ai_message_snapshot(client_id)
+    remaining = int(snapshot.get("ai_message_remaining") or 0)
+    if remaining <= 0:
+        plan_code = sanitize_text(snapshot.get("plan_code"), max_length=40) or "trial"
+        limit_value = int(snapshot.get("ai_message_limit") or 0)
+        raise AiUsageLimitReachedError(
+            f"AI message limit reached for the {plan_code.upper()} plan ({limit_value} / month). Please upgrade to continue."
+        )
+    return snapshot
+
+
+async def _consume_ai_usage(client_id: str) -> dict[str, Any]:
+    return await increment_ai_message_count(client_id, amount=1)
+
+
+async def _enforce_ai_access(client_id: str, *, estimated_tokens: int = 0) -> dict[str, Any]:
+    await ensure_ai_request_allowed(client_id, estimated_tokens=estimated_tokens)
+    return await _enforce_ai_usage_limit(client_id)
 
 
 def _utc_now_iso() -> str:
@@ -642,6 +834,7 @@ async def _emit_reply_stream(reply: str, emit_stream: StreamEmitter | None, *, s
 
 async def _stream_primary_completion(
     *,
+    client_id: str,
     model: str,
     messages: list[dict[str, Any]],
     temperature: float,
@@ -649,6 +842,7 @@ async def _stream_primary_completion(
 ) -> tuple[str, str]:
     if openai_client is None:
         raise RuntimeError("OpenAI client is not configured.")
+    await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens(messages))
 
     stream_id = f"assistant-stream:{uuid.uuid4()}"
 
@@ -659,10 +853,15 @@ async def _stream_primary_completion(
             messages=messages,
             temperature=temperature,
             stream=True,
+            stream_options={"include_usage": True},
         )
         collected: list[str] = []
         pending = ""
+        usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
         async for chunk in response_stream:
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage is not None:
+                usage_totals = _extract_usage_totals({"usage": chunk_usage})
             choice = chunk.choices[0] if getattr(chunk, "choices", None) else None
             delta = getattr(getattr(choice, "delta", None), "content", None) if choice else None
             if not delta:
@@ -675,6 +874,15 @@ async def _stream_primary_completion(
         if pending:
             await emit_stream({"type": "assistant_stream_chunk", "streamId": stream_id, "delta": pending})
         reply_text = "".join(collected).strip()
+        if usage_totals["total_tokens"] > 0:
+            await record_ai_usage(
+                client_id,
+                model_name=model,
+                total_tokens=usage_totals["total_tokens"],
+                prompt_tokens=usage_totals["prompt_tokens"],
+                completion_tokens=usage_totals["completion_tokens"],
+            )
+        await _consume_ai_usage(client_id)
         await emit_stream({"type": "assistant_stream_end", "streamId": stream_id, "content": reply_text, "createdAt": _utc_now_iso()})
         return reply_text
 
@@ -682,12 +890,13 @@ async def _stream_primary_completion(
     return reply, stream_id
 
 
-async def generate_tts_audio_bytes(text: str) -> bytes:
+async def generate_tts_audio_bytes(client_id: str, text: str) -> bytes:
     sanitized_text = sanitize_text(text, max_length=500).strip()
     if not sanitized_text:
         raise ValueError("No speech text provided.")
     if openai_client is None:
         raise RuntimeError("OpenAI client is not configured.")
+    await _enforce_ai_access(client_id, estimated_tokens=estimate_text_tokens(sanitized_text))
 
     response = await asyncio.wait_for(
         openai_client.audio.speech.create(
@@ -699,18 +908,31 @@ async def generate_tts_audio_bytes(text: str) -> bytes:
         ),
         timeout=TTS_TIMEOUT_SECONDS,
     )
+    await _consume_ai_usage(client_id)
     return bytes(response.content)
 
 
 async def _fallback_chat_reply(
+    client_id: str,
     client: dict[str, Any],
     user_message: str,
     current_page: str | None,
 ) -> str | None:
     try:
+        await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens([
+            {
+                "role": "system",
+                "content": (
+                    f"You are the AI assistant for {client.get('business_name') or 'the business'}. "
+                    "Reply naturally, briefly, and like a real human support person. Keep it short. Do not use tools."
+                ),
+            },
+            {"role": "user", "content": f"Page: {current_page or 'unknown'}\nVisitor: {user_message}"},
+        ]))
         completion = await _create_chat_completion(
             model="gpt-4o-mini",
             temperature=0.2,
+            client_id=client_id,
             messages=[
                 {
                     "role": "system",
@@ -728,6 +950,9 @@ async def _fallback_chat_reply(
                 },
             ],
         )
+        await _consume_ai_usage(client_id)
+    except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+        return str(exc)
     except Exception:  # noqa: BLE001
         logger.exception("Fallback AI completion failed.")
         return None
@@ -735,15 +960,17 @@ async def _fallback_chat_reply(
     return (completion.choices[0].message.content or "").strip() or None
 
 
-async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, Any] | None:
+async def _extract_lead_with_tool(client_id: str, history: list[dict[str, Any]]) -> dict[str, Any] | None:
     if openai_client is None:
         return None
 
     transcript = "\n".join(f"{item['role']}: {item['content']}" for item in history[-10:])
     try:
+        await _enforce_ai_access(client_id, estimated_tokens=estimate_text_tokens(transcript))
         completion = await _create_chat_completion(
             model="gpt-4o-mini",
             temperature=0,
+            client_id=client_id,
             messages=[
                 {
                     "role": "system",
@@ -758,6 +985,9 @@ async def _extract_lead_with_tool(history: list[dict[str, Any]]) -> dict[str, An
             tools=[LEAD_TOOL],
             tool_choice={"type": "function", "function": {"name": "capture_lead"}},
         )
+        await _consume_ai_usage(client_id)
+    except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError):
+        return None
     except asyncio.TimeoutError:
         logger.warning("Lead extraction tool call timed out.")
         return None
@@ -800,10 +1030,10 @@ async def _background_lead_enrichment(
     session_id: str,
     current_page: str | None,
     client_ip: str | None,
-) -> None:
+    ) -> None:
     try:
         updated_history = await get_recent_messages(session_id)
-        extracted = await _extract_lead_with_tool(updated_history)
+        extracted = await _extract_lead_with_tool(client_id, updated_history)
         if extracted:
             await _capture_lead_if_available(
                 client,
@@ -1045,6 +1275,18 @@ async def generate_ai_reply(
             await _emit_reply_stream(cached_reply, emit_stream)
             await append_message(session_id, "assistant", cached_reply, {"status": "cached-fast-reply"})
             return {"reply": cached_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
+        semantic_cached_reply = await _get_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message)
+        if semantic_cached_reply:
+            await _emit_reply_stream(semantic_cached_reply, emit_stream)
+            await append_message(session_id, "assistant", semantic_cached_reply, {"status": "cached-semantic-reply"})
+            await set_cache_value(reply_cache_key, semantic_cached_reply, FAST_REPLY_CACHE_TTL_SECONDS)
+            return {
+                "reply": semantic_cached_reply,
+                "lead_captured": False,
+                "handover_requested": bool(handover_reason),
+                "handover_reason": handover_reason,
+                "streamed": bool(emit_stream),
+            }
 
     commerce_result = await _handle_commerce_flow(client, session_id, sanitized_user_message, current_page, merged_memory, recent_uploads)
     if commerce_result is not None:
@@ -1079,6 +1321,7 @@ async def generate_ai_reply(
     if emit_stream is not None and not use_lead_tools:
         try:
             reply, _ = await _stream_primary_completion(
+                client_id=client_id,
                 model="gpt-4o-mini",
                 messages=messages,
                 temperature=0.25,
@@ -1086,15 +1329,20 @@ async def generate_ai_reply(
             )
         except asyncio.TimeoutError:
             logger.warning("Primary AI stream timed out for client %s session %s.", client_id, session_id)
-            fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+            fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
             if not fallback_reply:
                 fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
             await _emit_reply_stream(fallback_reply, emit_stream)
             await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
             return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": True}
+        except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+            limit_reply = str(exc)
+            await _emit_reply_stream(limit_reply, emit_stream)
+            await append_message(session_id, "assistant", limit_reply, {"status": "ai-limit-reached"})
+            return {"reply": limit_reply, "lead_captured": False, "handover_requested": False, "handover_reason": None, "streamed": True}
         except Exception:  # noqa: BLE001
             logger.exception("Primary AI stream failed for client %s session %s.", client_id, session_id)
-            fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+            fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
             if not fallback_reply:
                 fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
             await _emit_reply_stream(fallback_reply, emit_stream)
@@ -1108,6 +1356,7 @@ async def generate_ai_reply(
         await append_message(session_id, "assistant", reply)
         if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
             await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
+            await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply)
         if not _lead_is_complete(merged_memory.get("visitor_name"), merged_memory.get("visitor_phone"), merged_memory.get("intent_summary")) and _looks_like_lead_signal(sanitized_user_message):
             asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
         return {
@@ -1126,18 +1375,26 @@ async def generate_ai_reply(
         }
         if use_lead_tools:
             completion_kwargs["tools"] = [LEAD_TOOL]
+        await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens(messages))
+        completion_kwargs["client_id"] = client_id
         first_completion = await _create_chat_completion(**completion_kwargs)
+        await _consume_ai_usage(client_id)
     except asyncio.TimeoutError:
         logger.warning("Primary AI completion timed out for client %s session %s.", client_id, session_id)
-        fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+        fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
         await _emit_reply_stream(fallback_reply, emit_stream)
         await append_message(session_id, "assistant", fallback_reply, {"status": "completion-timeout"})
         return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
+    except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+        limit_reply = str(exc)
+        await _emit_reply_stream(limit_reply, emit_stream)
+        await append_message(session_id, "assistant", limit_reply, {"status": "ai-limit-reached"})
+        return {"reply": limit_reply, "lead_captured": False, "handover_requested": False, "handover_reason": None, "streamed": bool(emit_stream)}
     except Exception:  # noqa: BLE001
         logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
-        fallback_reply = await _fallback_chat_reply(client, sanitized_user_message, current_page)
+        fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
         await _emit_reply_stream(fallback_reply, emit_stream)
@@ -1190,15 +1447,20 @@ async def generate_ai_reply(
             )
 
         try:
+            await _enforce_ai_usage_limit(client_id)
             final_completion = await _create_chat_completion(
                 model="gpt-4o-mini",
                 messages=messages,
                 temperature=0.2,
+                client_id=client_id,
             )
+            await _consume_ai_usage(client_id)
             reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
         except asyncio.TimeoutError:
             logger.warning("Final AI completion timed out for client %s session %s.", client_id, session_id)
             reply = (assistant_message.content or "").strip()
+        except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+            reply = str(exc)
         except Exception:  # noqa: BLE001
             logger.exception("Final AI completion failed for client %s session %s.", client_id, session_id)
             reply = (assistant_message.content or "").strip()
@@ -1215,6 +1477,7 @@ async def generate_ai_reply(
     await append_message(session_id, "assistant", reply)
     if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
         await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
+        await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply)
     if not lead_captured and _looks_like_lead_signal(sanitized_user_message):
         asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
 
@@ -1241,6 +1504,15 @@ async def generate_persona_preview(
         return "This assistant is not configured yet."
     if openai_client is None:
         return "Preview unavailable because OPENAI_API_KEY is not configured."
+    try:
+        await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens([
+            {"role": "system", "content": compiled_system_prompt},
+            {"role": "user", "content": sanitized_user_message},
+        ]))
+    except AiUsageLimitReachedError as exc:
+        return str(exc)
+    except (AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+        return str(exc)
 
     preview_client = {
         **client,
@@ -1259,12 +1531,14 @@ async def generate_persona_preview(
         [],
         "Respond in the most useful language for the visitor.",
     )
-    completion = await openai_client.chat.completions.create(
+    completion = await _create_chat_completion(
         model="gpt-4o-mini",
         temperature=0.5,
+        client_id=client_id,
         messages=[
             {"role": "system", "content": compiled_system_prompt},
             {"role": "user", "content": sanitized_user_message},
         ],
     )
+    await _consume_ai_usage(client_id)
     return sanitize_text(completion.choices[0].message.content or "", max_length=4000) or "No preview reply generated."

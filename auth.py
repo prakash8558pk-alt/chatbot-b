@@ -14,8 +14,10 @@ from passlib.context import CryptContext
 from pydantic import BaseModel
 
 from chat_memory import redis
+from redis_state import increment_counter
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
+    accept_staff_invite,
     add_token_to_denylist,
     clear_auth_failed_attempts,
     complete_client_auth_setup,
@@ -28,15 +30,21 @@ from database import (
     get_client_by_id,
     get_client_by_phone_number,
     get_refresh_token_record,
+    get_staff_invite_by_token,
+    get_staff_permissions,
+    get_user_by_email,
+    get_user_by_id,
     get_super_admin_by_email,
     get_super_admin_by_id,
     is_token_denied,
     mark_refresh_token_used,
     normalize_phone_number,
+    record_staff_login_event,
     record_auth_failed_attempt,
     revoke_client_auth_sessions,
     revoke_refresh_token_family,
     store_refresh_token,
+    touch_user_login,
     update_client_auth_credentials,
     verify_super_admin_password,
 )
@@ -115,6 +123,7 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
     client_id: str
     business_name: str
+    auth_role: str = "client"
 
 
 class SuperAdminLoginPayload(BaseModel):
@@ -202,9 +211,7 @@ async def _record_failed_auth_attempt(key: str) -> None:
             max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
         )
         return
-    count = await redis.incr(key)
-    if int(count) == 1:
-        await redis.expire(key, FAILED_AUTH_WINDOW_SECONDS)
+    await increment_counter(redis, key, ttl_seconds=FAILED_AUTH_WINDOW_SECONDS)
 
 
 async def _clear_failed_auth_attempts(key: str) -> None:
@@ -310,28 +317,43 @@ def _encode_client_token(
     client_id: str,
     token_type: str,
     expires_at: datetime,
+    auth_role: str = "client",
+    staff_user_id: str | None = None,
     jti: str | None = None,
     family_id: str | None = None,
 ) -> str:
+    safe_auth_role = "staff" if auth_role == "staff" and staff_user_id else "client"
     payload: dict[str, Any] = {
-        "sub": client_id,
-        "role": "client",
+        "sub": staff_user_id if safe_auth_role == "staff" else client_id,
+        "role": safe_auth_role,
+        "client_id": client_id,
         "token_type": token_type,
         "exp": expires_at,
         "iat": datetime.now(timezone.utc),
         "jti": jti or str(uuid.uuid4()),
     }
+    if safe_auth_role == "staff" and staff_user_id:
+        payload["staff_user_id"] = staff_user_id
     if family_id:
         payload["family_id"] = family_id
     return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
 
 
-def create_access_token(client_id: str, *, expires_at: datetime | None = None, jti: str | None = None) -> str:
+def create_access_token(
+    client_id: str,
+    *,
+    expires_at: datetime | None = None,
+    jti: str | None = None,
+    auth_role: str = "client",
+    staff_user_id: str | None = None,
+) -> str:
     resolved_expires_at = expires_at or _jwt_expiry(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     return _encode_client_token(
         client_id=client_id,
         token_type="access",
         expires_at=resolved_expires_at,
+        auth_role=auth_role,
+        staff_user_id=staff_user_id,
         jti=jti,
     )
 
@@ -342,12 +364,16 @@ def create_refresh_token(
     family_id: str | None = None,
     expires_at: datetime | None = None,
     jti: str | None = None,
+    auth_role: str = "client",
+    staff_user_id: str | None = None,
     ) -> str:
     resolved_expires_at = expires_at or _jwt_expiry(days=REFRESH_TOKEN_EXPIRE_DAYS)
     return _encode_client_token(
         client_id=client_id,
         token_type="refresh",
         expires_at=resolved_expires_at,
+        auth_role=auth_role,
+        staff_user_id=staff_user_id,
         jti=jti,
         family_id=family_id or str(uuid.uuid4()),
     )
@@ -372,17 +398,30 @@ def _is_auth_timestamp_revoked(token_issued_at: datetime | None, auth_revoked_af
     return token_issued_at <= revoked_at
 
 
-async def issue_client_tokens(client_id: str, *, refresh_family_id: str | None = None) -> dict[str, str]:
+async def issue_client_tokens(
+    client_id: str,
+    *,
+    refresh_family_id: str | None = None,
+    auth_role: str = "client",
+    staff_user_id: str | None = None,
+) -> dict[str, str]:
     access_expires_at = _jwt_expiry(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
     refresh_expires_at = _jwt_expiry(days=REFRESH_TOKEN_EXPIRE_DAYS)
     refresh_jti = str(uuid.uuid4())
     refresh_family = refresh_family_id or str(uuid.uuid4())
-    access_token = create_access_token(client_id, expires_at=access_expires_at)
+    access_token = create_access_token(
+        client_id,
+        expires_at=access_expires_at,
+        auth_role=auth_role,
+        staff_user_id=staff_user_id,
+    )
     refresh_token = create_refresh_token(
         client_id,
         family_id=refresh_family,
         expires_at=refresh_expires_at,
         jti=refresh_jti,
+        auth_role=auth_role,
+        staff_user_id=staff_user_id,
     )
     await store_refresh_token(
         jti=refresh_jti,
@@ -498,12 +537,17 @@ async def decode_access_token(token: str) -> dict[str, Any]:
     )
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        client_id = payload.get("sub")
+        token_role = str(payload.get("role") or "client").strip().lower()
+        subject_id = str(payload.get("sub") or "").strip()
+        client_id = str(payload.get("client_id") or subject_id).strip()
+        staff_user_id = str(payload.get("staff_user_id") or subject_id if token_role == "staff" else "").strip()
         jti = str(payload.get("jti") or "").strip()
         token_type = str(payload.get("token_type") or "access").strip().lower()
         token_issued_at = _parse_token_datetime(payload.get("iat"))
         token_expires_at = _parse_token_datetime(payload.get("exp"))
-        if payload.get("role") not in {None, "client"} or not client_id or token_type != "access" or not jti:
+        if token_role not in {"client", "staff"} or not client_id or token_type != "access" or not jti:
+            raise credentials_error
+        if token_role == "staff" and not staff_user_id:
             raise credentials_error
     except JWTError as exc:
         raise credentials_error from exc
@@ -518,7 +562,19 @@ async def decode_access_token(token: str) -> dict[str, Any]:
             if token_expires_at is not None:
                 await add_token_to_denylist(jti, token_type="access", client_id=str(client_id), expires_at=token_expires_at)
             raise credentials_error
-        return cached_client
+        if token_role == "staff":
+            staff_user = await get_user_by_id(staff_user_id)
+            if not staff_user or not int(staff_user.get("is_active") or 0):
+                raise credentials_error
+            return {
+                **cached_client,
+                "auth_role": "staff",
+                "staff_user_id": staff_user.get("id"),
+                "staff_name": staff_user.get("name"),
+                "staff_email": staff_user.get("email"),
+                "staff_permissions": get_staff_permissions(staff_user.get("permissions")),
+            }
+        return {**cached_client, "auth_role": "client"}
 
     client = await get_client_by_id(str(client_id))
     if not client:
@@ -529,7 +585,19 @@ async def decode_access_token(token: str) -> dict[str, Any]:
         raise credentials_error
     await ensure_client_billing(str(client_id))
     await set_json_cache(cache_key, client, AUTH_CACHE_TTL_SECONDS)
-    return client
+    if token_role == "staff":
+        staff_user = await get_user_by_id(staff_user_id)
+        if not staff_user or not int(staff_user.get("is_active") or 0):
+            raise credentials_error
+        return {
+            **client,
+            "auth_role": "staff",
+            "staff_user_id": staff_user.get("id"),
+            "staff_name": staff_user.get("name"),
+            "staff_email": staff_user.get("email"),
+            "staff_permissions": get_staff_permissions(staff_user.get("permissions")),
+        }
+    return {**client, "auth_role": "client"}
 
 
 def decode_refresh_token(token: str) -> dict[str, Any]:
@@ -539,16 +607,23 @@ def decode_refresh_token(token: str) -> dict[str, Any]:
     )
     try:
         payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        client_id = str(payload.get("sub") or "").strip()
+        token_role = str(payload.get("role") or "client").strip().lower()
+        subject_id = str(payload.get("sub") or "").strip()
+        client_id = str(payload.get("client_id") or subject_id).strip()
+        staff_user_id = str(payload.get("staff_user_id") or subject_id if token_role == "staff" else "").strip()
         jti = str(payload.get("jti") or "").strip()
         family_id = str(payload.get("family_id") or "").strip()
         token_type = str(payload.get("token_type") or "").strip().lower()
-        if payload.get("role") != "client" or not client_id or token_type != "refresh" or not jti or not family_id:
+        if token_role not in {"client", "staff"} or not client_id or token_type != "refresh" or not jti or not family_id:
+            raise credentials_error
+        if token_role == "staff" and not staff_user_id:
             raise credentials_error
         return {
             "client_id": client_id,
             "jti": jti,
             "family_id": family_id,
+            "auth_role": token_role,
+            "staff_user_id": staff_user_id or None,
             "exp": payload.get("exp"),
             "iat": payload.get("iat"),
         }
@@ -826,6 +901,10 @@ async def refresh_client_session(refresh_token: str) -> dict[str, str]:
     client = await get_client_by_id(payload["client_id"])
     if not client:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Client account no longer exists.")
+    if payload.get("auth_role") == "staff":
+        staff_user = await get_user_by_id(str(payload.get("staff_user_id") or ""))
+        if not staff_user or not int(staff_user.get("is_active") or 0):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Staff account is no longer active.")
     if _is_auth_timestamp_revoked(_parse_token_datetime(payload.get("iat")), str(client.get("auth_revoked_after") or "")):
         await revoke_refresh_token_family(payload["family_id"], revoke_reason="credentials_updated")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token is no longer valid.")
@@ -840,7 +919,12 @@ async def refresh_client_session(refresh_token: str) -> dict[str, str]:
         await revoke_refresh_token_family(payload["family_id"], revoke_reason="expired_or_reused")
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Refresh token has expired.")
 
-    tokens = await issue_client_tokens(payload["client_id"], refresh_family_id=payload["family_id"])
+    tokens = await issue_client_tokens(
+        payload["client_id"],
+        refresh_family_id=payload["family_id"],
+        auth_role=str(payload.get("auth_role") or "client"),
+        staff_user_id=str(payload.get("staff_user_id") or "") or None,
+    )
     next_refresh_payload = decode_refresh_token(tokens["refresh_token"])
     await mark_refresh_token_used(
         current_jti,
@@ -860,6 +944,7 @@ async def refresh_client_session(refresh_token: str) -> dict[str, str]:
         "refresh_token": tokens["refresh_token"],
         "client_id": client["client_id"],
         "business_name": client["business_name"],
+        "auth_role": str(payload.get("auth_role") or "client"),
     }
 
 
@@ -870,7 +955,7 @@ async def logout_client(access_token: str | None = None, refresh_token: str | No
             payload = jwt.decode(access_token, JWT_SECRET, algorithms=[JWT_ALGORITHM], options={"verify_exp": False})
             access_jti = str(payload.get("jti") or "").strip()
             access_exp = payload.get("exp")
-            client_id = str(payload.get("sub") or "").strip() or None
+            client_id = str(payload.get("client_id") or payload.get("sub") or "").strip() or None
             if access_jti and access_exp:
                 expires_at = datetime.fromtimestamp(float(access_exp), tz=timezone.utc)
                 await add_token_to_denylist(access_jti, token_type="access", client_id=client_id, expires_at=expires_at)
@@ -946,23 +1031,39 @@ async def exchange_google_code(*, code: str, callback_uri: str) -> dict[str, Any
     }
 
 
-async def login_client(payload: LoginPayload) -> dict[str, str]:
+async def login_client(payload: LoginPayload, *, ip_address: str | None = None, user_agent: str | None = None) -> dict[str, str]:
     email_candidate = (payload.email or "").strip()
     phone_candidate = (payload.phone_number or "").strip()
+    auth_role = "client"
+    staff_user_id: str | None = None
 
     if email_candidate:
         email = _validate_email(payload.email)
         failed_key = _client_failed_email_login_key(email)
         await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
         client = await get_client_by_email(email)
+        auth_role = "client"
+        staff_user_id: str | None = None
         is_valid = False
         upgraded_password_hash: str | None = None
         if client:
             is_valid, upgraded_password_hash = _verify_password(payload.password or "", client.get("password_hash"))
+            if not is_valid:
+                client = None
+            if not client:
+                staff_user = await get_user_by_email(email)
+            if staff_user and int(staff_user.get("is_active") or 0):
+                is_valid, _ = _verify_password(payload.password or "", staff_user.get("password_hash"))
+                if is_valid:
+                    parent_client = await get_client_by_id(str(staff_user.get("client_id") or ""))
+                    if parent_client:
+                        client = parent_client
+                        auth_role = "staff"
+                        staff_user_id = str(staff_user.get("id") or "")
         if not client or not is_valid:
             await _record_failed_auth_attempt(failed_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
-        if upgraded_password_hash:
+        if auth_role == "client" and upgraded_password_hash:
             client = await update_client_auth_credentials(client["client_id"], password_hash=upgraded_password_hash) or client
         phone_number = client.get("phone_number")
     elif phone_candidate:
@@ -1017,12 +1118,67 @@ async def login_client(payload: LoginPayload) -> dict[str, str]:
     normalized_phone = normalize_phone_number(phone_number)
     if normalized_phone:
         await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
-    tokens = await issue_client_tokens(client["client_id"])
+    if auth_role == "staff" and staff_user_id:
+        await touch_user_login(staff_user_id)
+        await record_staff_login_event(
+            client["client_id"],
+            staff_user_id,
+            email=email_candidate or None,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        )
+    tokens = await issue_client_tokens(client["client_id"], auth_role=auth_role, staff_user_id=staff_user_id)
     return {
         "access_token": tokens["access_token"],
         "refresh_token": tokens["refresh_token"],
         "client_id": client["client_id"],
         "business_name": client["business_name"],
+        "auth_role": auth_role,
+    }
+
+
+async def accept_staff_invite_token(*, invite_token: str, name: str, password: str) -> dict[str, str]:
+    normalized_name = (name or "").strip()
+    if len(normalized_name) < 2:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
+    invite = await get_staff_invite_by_token(invite_token)
+    if not invite:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite is invalid or no longer available.")
+    invite_email = _validate_email(str((invite or {}).get("email") or ""))
+    if await get_client_by_email(invite_email):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already used by another account.")
+    if await get_user_by_email(invite_email):
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already used by a staff account.")
+    password_hash = _hash_password(password)
+    try:
+        user, _invite = await accept_staff_invite(invite_token, name=normalized_name, password_hash=password_hash)
+    except Exception as exc:  # noqa: BLE001
+        if "unique" in str(exc).lower():
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This email is already in use.") from exc
+        raise
+    except ValueError as exc:
+        code = str(exc)
+        if code == "invite_expired":
+            raise HTTPException(status_code=status.HTTP_410_GONE, detail="Invite link has expired.") from exc
+        if code in {"invite_not_pending", "invalid_invite"}:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Invite is invalid or no longer available.") from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unable to accept invite.") from exc
+    client = await get_client_by_id(str(user.get("client_id") or ""))
+    if not client:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workspace not found.")
+    await ensure_client_billing(client["client_id"])
+    await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
+    tokens = await issue_client_tokens(
+        client["client_id"],
+        auth_role="staff",
+        staff_user_id=str(user.get("id") or ""),
+    )
+    return {
+        "access_token": tokens["access_token"],
+        "refresh_token": tokens["refresh_token"],
+        "client_id": client["client_id"],
+        "business_name": client["business_name"],
+        "auth_role": "staff",
     }
 
 

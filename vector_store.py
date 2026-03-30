@@ -6,6 +6,7 @@ from typing import Any
 from openai import AsyncOpenAI
 from upstash_vector import AsyncIndex
 
+from ai_runtime import ensure_ai_request_allowed, estimate_text_tokens, record_ai_usage
 from database import create_knowledge_chunks
 from env_loader import load_backend_env
 
@@ -48,13 +49,27 @@ def chunk_text(text: str, chunk_size: int = 450, overlap: int = 80) -> list[str]
     return [chunk for chunk in chunks if chunk]
 
 
-async def create_embedding(text: str) -> list[float]:
+async def create_embedding(text: str, *, client_id: str | None = None) -> list[float]:
     if openai_client is None:
         raise RuntimeError("OPENAI_API_KEY is not configured.")
+    if client_id:
+        await ensure_ai_request_allowed(client_id, estimated_tokens=estimate_text_tokens(text))
     response = await openai_client.embeddings.create(
         model="text-embedding-3-small",
         input=text,
     )
+    usage = getattr(response, "usage", None)
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    total_tokens = int(getattr(usage, "total_tokens", 0) or prompt_tokens)
+    if total_tokens > 0 and client_id:
+        await record_ai_usage(
+            client_id,
+            provider="openai",
+            model_name="text-embedding-3-small",
+            total_tokens=total_tokens,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=0,
+        )
     return response.data[0].embedding
 
 
@@ -109,7 +124,7 @@ async def upsert_knowledge_records(chunks: list[dict[str, Any]]) -> int:
         chunk_text = str(chunk.get("chunk_text") or "").strip()
         if not chunk_text:
             continue
-        embedding = await create_embedding(chunk_text)
+        embedding = await create_embedding(chunk_text, client_id=str(chunk.get("client_id") or ""))
         vectors.append(
             {
                 "id": chunk["id"],
@@ -129,7 +144,7 @@ async def update_knowledge_record(chunk: dict[str, Any]) -> bool:
     chunk_text = str(chunk.get("chunk_text") or "").strip()
     if not chunk_text:
         return False
-    embedding = await create_embedding(chunk_text)
+    embedding = await create_embedding(chunk_text, client_id=str(chunk.get("client_id") or ""))
     return await vector_index.update(
         id=chunk["id"],
         vector=embedding,
@@ -211,7 +226,7 @@ async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list
     if vector_index is None or openai_client is None or not question.strip():
         return []
 
-    embedding = await create_embedding(question)
+    embedding = await create_embedding(question, client_id=client_id)
     sop_results = await vector_index.query(
         vector=embedding,
         top_k=max(top_k, 6),
@@ -252,3 +267,20 @@ async def close_vector_resources() -> None:
     if vector_index is not None and hasattr(vector_index, "_client"):
         await vector_index._client.aclose()
     return None
+
+
+async def get_vector_health() -> dict[str, Any]:
+    if vector_index is None:
+        return {"configured": False, "healthy": False, "detail": "Vector index is not configured."}
+    try:
+        info = await vector_index.info()
+        return {
+            "configured": True,
+            "healthy": True,
+            "detail": "ok",
+            "index_size": getattr(info, "vector_count", None) if info is not None else None,
+            "raw": info.__dict__ if hasattr(info, "__dict__") else str(info),
+        }
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Vector health check failed.")
+        return {"configured": True, "healthy": False, "detail": str(exc)}

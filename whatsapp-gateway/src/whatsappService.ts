@@ -1,13 +1,13 @@
-import fs from "node:fs/promises";
-import path from "node:path";
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 
 import makeWASocket, {
+  BufferJSON,
   Browsers,
   DisconnectReason,
   fetchLatestBaileysVersion,
+  initAuthCreds,
   makeCacheableSignalKeyStore,
-  useMultiFileAuthState,
+  proto,
   type WASocket,
 } from "@whiskeysockets/baileys";
 import { Queue, Worker } from "bullmq";
@@ -67,12 +67,7 @@ const gatewayLogger = pino({
 
 const sessions = new Map<string, GatewayState>();
 let socketServer: Server | null = null;
-const SESSION_ROOT =
-  process.env.WHATSAPP_SESSION_DIR ||
-  (process.env.RENDER
-    ? path.join("/opt/render/project/src", ".session-store", "whatsapp")
-    : path.join(process.cwd(), ".session-store", "whatsapp"));
-const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const BACKEND_BASE_URL = (process.env.WHATSAPP_BACKEND_BASE_URL || "").replace(/\/$/, "");
 const INTERNAL_SECRET = (process.env.WHATSAPP_INTERNAL_SECRET || "").trim();
 const GATEWAY_KEY = (process.env.WHATSAPP_GATEWAY_KEY || "").trim();
 const SOCKET_SECRET =
@@ -107,6 +102,12 @@ const workerConnection =
 const outboundQueue = queueConnection
   ? new Queue<OutboundJob>(outboundQueueName, { connection: queueConnection })
   : null;
+const authStateConnection =
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+    ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
+    : null;
+const WHATSAPP_AUTH_LOCK_TTL_MS = Number(process.env.WHATSAPP_AUTH_LOCK_TTL_MS || 120000);
+const WHATSAPP_RUNTIME_TTL_SECONDS = Number(process.env.WHATSAPP_RUNTIME_TTL_SECONDS || 300);
 
 function encryptionEnabled() {
   return Boolean(PAYLOAD_ENCRYPTION_SECRET);
@@ -264,27 +265,183 @@ function extractMessageText(message: any) {
     .trim();
 }
 
-async function ensureDir(dirPath: string) {
-  await fs.mkdir(dirPath, { recursive: true });
+function ensureBackendBaseUrl() {
+  if (!BACKEND_BASE_URL) {
+    throw new Error("WHATSAPP_BACKEND_BASE_URL is required");
+  }
 }
 
-async function getSessionDir(clientId: string) {
+function authCredsKey(clientId: string) {
   const safeClientId = sanitizeClientId(clientId);
   if (!safeClientId) {
     throw new Error("Invalid clientId");
   }
-  const dir = path.join(SESSION_ROOT, safeClientId);
-  await ensureDir(dir);
-  return dir;
+  return `wa:auth:${safeClientId}:creds`;
+}
+
+function authKeysPrefix(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  if (!safeClientId) {
+    throw new Error("Invalid clientId");
+  }
+  return `wa:auth:${safeClientId}:keys`;
+}
+
+function authLockKey(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  if (!safeClientId) {
+    throw new Error("Invalid clientId");
+  }
+  return `wa:auth:${safeClientId}:lock`;
+}
+
+function runtimeStateKey(clientId: string) {
+  const safeClientId = sanitizeClientId(clientId);
+  if (!safeClientId) {
+    throw new Error("Invalid clientId");
+  }
+  return `wa:runtime:${safeClientId}`;
+}
+
+function buildRuntimeSnapshot(state: GatewayState) {
+  return {
+    clientId: state.clientId,
+    status: state.connected ? "connected" : state.qrCodeDataUrl ? "qr_ready" : state.lastError ? "error" : "disconnected",
+    connected: state.connected,
+    connectedPhone: state.phone,
+    ownNumber: state.ownNumber,
+    qrAvailable: Boolean(state.qrCodeDataUrl),
+    lastQrAt: state.lastQrAt ? new Date(state.lastQrAt).toISOString() : null,
+    lastError: state.lastError,
+    updatedAt: new Date().toISOString(),
+    runtimeNode: process.env.RENDER_INSTANCE_ID || process.env.RAILWAY_REPLICA_ID || process.env.HOSTNAME || "unknown",
+  };
+}
+
+async function syncRuntimeStateToRedis(state: GatewayState) {
+  if (!authStateConnection) {
+    return;
+  }
+  try {
+    await authStateConnection.set(
+      runtimeStateKey(state.clientId),
+      JSON.stringify(buildRuntimeSnapshot(state)),
+      "EX",
+      WHATSAPP_RUNTIME_TTL_SECONDS,
+    );
+  } catch (error) {
+    gatewayLogger.warn({ clientId: state.clientId, error }, "Unable to mirror WhatsApp runtime state in Redis");
+  }
+}
+
+async function acquireAuthLock(clientId: string) {
+  if (!authStateConnection) {
+    return null;
+  }
+  const token = randomBytes(12).toString("hex");
+  const key = authLockKey(clientId);
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < WHATSAPP_AUTH_LOCK_TTL_MS) {
+    const acquired = await authStateConnection.set(key, token, "PX", WHATSAPP_AUTH_LOCK_TTL_MS, "NX");
+    if (acquired === "OK") {
+      return { key, token };
+    }
+    await delay(400);
+  }
+  throw new Error("WhatsApp auth is already being initialized on another node. Please retry.");
+}
+
+async function releaseAuthLock(lock: { key: string; token: string } | null) {
+  if (!authStateConnection || !lock) {
+    return;
+  }
+  const currentToken = await authStateConnection.get(lock.key);
+  if (currentToken === lock.token) {
+    await authStateConnection.del(lock.key);
+  }
+}
+
+function serializeAuthState(value: unknown) {
+  return JSON.stringify(value, BufferJSON.replacer);
+}
+
+function deserializeAuthState<T>(value: string | null): T | null {
+  if (!value) {
+    return null;
+  }
+  return JSON.parse(value, BufferJSON.reviver) as T;
 }
 
 async function clearSessionDir(clientId: string) {
+  if (!authStateConnection) {
+    return;
+  }
   const safeClientId = sanitizeClientId(clientId);
   if (!safeClientId) {
     return;
   }
-  const dir = path.join(SESSION_ROOT, safeClientId);
-  await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  const keys = [`wa:auth:${safeClientId}:creds`];
+  let cursor = "0";
+  do {
+    const [nextCursor, foundKeys] = await authStateConnection.scan(cursor, "MATCH", `${authKeysPrefix(clientId)}:*`, "COUNT", 200);
+    cursor = String(nextCursor || "0");
+    if (Array.isArray(foundKeys) && foundKeys.length) {
+      keys.push(...foundKeys);
+    }
+  } while (cursor !== "0");
+  if (keys.length > 0) {
+    await authStateConnection.del(...Array.from(new Set(keys)));
+  }
+}
+
+async function useRedisAuthState(clientId: string) {
+  if (!authStateConnection) {
+    throw new Error("WHATSAPP_QUEUE_REDIS_URL or REDIS_URL is required for stateless WhatsApp auth state");
+  }
+
+  const credsKey = authCredsKey(clientId);
+  const keyPrefix = authKeysPrefix(clientId);
+  const storedCreds = deserializeAuthState<any>(await authStateConnection.get(credsKey));
+  const creds = storedCreds || initAuthCreds();
+
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type: string, ids: string[]) => {
+          const values: Record<string, any> = {};
+          for (const id of ids) {
+            const key = `${keyPrefix}:${type}:${id}`;
+            const storedValue = deserializeAuthState<any>(await authStateConnection.get(key));
+            if (type === "app-state-sync-key" && storedValue) {
+              values[id] = proto.Message.AppStateSyncKeyData.fromObject(storedValue);
+            } else {
+              values[id] = storedValue;
+            }
+          }
+          return values;
+        },
+        set: async (data: Record<string, Record<string, any>>) => {
+          const pipeline = authStateConnection.multi();
+          for (const category of Object.keys(data)) {
+            for (const id of Object.keys(data[category] || {})) {
+              const value = data[category]?.[id];
+              const key = `${keyPrefix}:${category}:${id}`;
+              if (value) {
+                pipeline.set(key, serializeAuthState(value));
+              } else {
+                pipeline.del(key);
+              }
+            }
+          }
+          await pipeline.exec();
+        },
+      },
+    },
+    saveCreds: async () => {
+      await authStateConnection.set(credsKey, serializeAuthState(creds));
+    },
+  };
 }
 
 function clientRoom(clientId: string) {
@@ -360,6 +517,7 @@ async function resetStateSession(state: GatewayState, options?: { removeSession?
 }
 
 async function syncStatusToBackend(state: GatewayState) {
+  await syncRuntimeStateToRedis(state);
   if (!INTERNAL_SECRET && !GATEWAY_KEY) {
     return;
   }
@@ -603,6 +761,7 @@ async function forwardIncomingMessage(
   createdAt?: string | null,
   isHistory = false,
 ) {
+  ensureBackendBaseUrl();
   const payload = encryptPayload({
     client_id: clientId,
     phone_number: phoneNumber,
@@ -655,6 +814,7 @@ async function forwardChatPreview(
   if (!INTERNAL_SECRET) {
     return;
   }
+  ensureBackendBaseUrl();
 
   try {
     await fetch(`${BACKEND_BASE_URL}/api/internal/whatsapp/chat-preview`, {
@@ -959,58 +1119,63 @@ export function attachSocketServer(io: Server) {
 }
 
 export async function initializeWhatsApp(clientId: string, ownNumber?: string, options?: InitializeOptions) {
-  const state = getOrCreateState(clientId);
-  state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
-
-  if (options?.forceNewSession) {
-    await resetStateSession(state, { removeSession: true });
-    state.lastError = null;
-    await syncStatusToBackend(state);
-    emitStatus(state);
-  }
-
-  if (state.socket) {
-    return state;
-  }
-
-  if (state.bootPromise) {
-    await state.bootPromise;
-    return state;
-  }
-
-  state.bootPromise = (async () => {
-    const sessionDir = await getSessionDir(clientId);
-    const { state: authState, saveCreds } = await useMultiFileAuthState(sessionDir);
-    const { version } = await fetchLatestBaileysVersion();
-
-    const socket = makeWASocket({
-      version,
-      browser: Browsers.windows("TrainingAI B2B AI Growth System"),
-      auth: {
-        creds: authState.creds,
-        keys: makeCacheableSignalKeyStore(authState.keys, gatewayLogger),
-      },
-      printQRInTerminal: false,
-      markOnlineOnConnect: false,
-      syncFullHistory: true,
-      logger: gatewayLogger,
-      defaultQueryTimeoutMs: 60_000,
-      connectTimeoutMs: 60_000,
-      keepAliveIntervalMs: 25_000,
-    });
-
-    state.socket = socket;
-    registerSocketHandlers(state, socket);
-    socket.ev.on("creds.update", saveCreds);
-  })();
-
+  const authLock = await acquireAuthLock(clientId);
   try {
-    await state.bootPromise;
-  } finally {
-    state.bootPromise = null;
-  }
+    const state = getOrCreateState(clientId);
+    state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
 
-  return state;
+    if (options?.forceNewSession) {
+      await resetStateSession(state, { removeSession: true });
+      state.lastError = null;
+      await syncStatusToBackend(state);
+      emitStatus(state);
+    }
+
+    if (state.socket) {
+      return state;
+    }
+
+    if (state.bootPromise) {
+      await state.bootPromise;
+      return state;
+    }
+
+    state.bootPromise = (async () => {
+      const { state: authState, saveCreds } = await useRedisAuthState(clientId);
+      const { version } = await fetchLatestBaileysVersion();
+
+      const socket = makeWASocket({
+        version,
+        browser: Browsers.windows("TrainingAI B2B AI Growth System"),
+        auth: {
+          creds: authState.creds,
+          keys: makeCacheableSignalKeyStore(authState.keys, gatewayLogger),
+        },
+        printQRInTerminal: false,
+        markOnlineOnConnect: false,
+        syncFullHistory: true,
+        logger: gatewayLogger,
+        defaultQueryTimeoutMs: 60_000,
+        connectTimeoutMs: 60_000,
+        keepAliveIntervalMs: 25_000,
+      });
+
+      state.socket = socket;
+      registerSocketHandlers(state, socket);
+      socket.ev.on("creds.update", saveCreds);
+      await saveCreds();
+    })();
+
+    try {
+      await state.bootPromise;
+    } finally {
+      state.bootPromise = null;
+    }
+
+    return state;
+  } finally {
+    await releaseAuthLock(authLock);
+  }
 }
 
 export async function getWhatsAppQrState(clientId: string) {

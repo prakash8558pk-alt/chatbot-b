@@ -9,6 +9,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from chat_memory import redis
+from redis_state import add_sorted_members, hset_many, push_list_items, set_string
 from security import sanitize_text
 
 from database import bulk_insert_analytics_logs
@@ -19,6 +20,8 @@ ANALYTICS_QUEUE_KEY = "deepsight:live_traffic_queue"
 ANALYTICS_LAST_FLUSH_KEY = "deepsight:last_flush_at"
 ACTIVE_USER_WINDOW_SECONDS = 60 * 5
 SESSION_META_TTL_SECONDS = 60 * 60
+ANALYTICS_QUEUE_TTL_SECONDS = 60 * 30
+ANALYTICS_LAST_FLUSH_TTL_SECONDS = 60 * 60 * 24
 QUEUE_FLUSH_BATCH_SIZE = 500
 DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS = max(5, int(os.getenv("DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS", "10")))
 DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED = os.getenv("DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
@@ -87,7 +90,12 @@ async def enqueue_analytics_ping(payload: dict[str, Any]) -> None:
         _MEMORY_QUEUE.append(serialized)
         return
     try:
-        await redis_client.rpush(ANALYTICS_QUEUE_KEY, serialized)
+        await push_list_items(
+            redis_client,
+            ANALYTICS_QUEUE_KEY,
+            [serialized],
+            ttl_seconds=ANALYTICS_QUEUE_TTL_SECONDS,
+        )
     except Exception as exc:  # noqa: BLE001
         _disable_redis("Analytics enqueue failed.", exc)
         _MEMORY_QUEUE.append(serialized)
@@ -110,11 +118,11 @@ async def register_active_visitor(
     active_key = _active_key(client_id)
     session_key = _session_meta_key(client_id, session_id)
     try:
-        await redis_client.zadd(active_key, {session_id: now_ts})
-        await redis_client.expire(active_key, ACTIVE_USER_WINDOW_SECONDS + 120)
-        await redis_client.hset(
+        await add_sorted_members(redis_client, active_key, {session_id: now_ts}, ttl_seconds=ACTIVE_USER_WINDOW_SECONDS + 120)
+        await hset_many(
+            redis_client,
             session_key,
-            values={
+            {
                 "client_id": client_id,
                 "session_id": session_id,
                 "ip_address": ip_address,
@@ -125,8 +133,8 @@ async def register_active_visitor(
                 "page_title": page_title,
                 "last_seen": datetime.now(timezone.utc).isoformat(),
             },
+            ttl_seconds=SESSION_META_TTL_SECONDS,
         )
-        await redis_client.expire(session_key, SESSION_META_TTL_SECONDS)
     except Exception as exc:  # noqa: BLE001
         _disable_redis("Active visitor registration failed.", exc)
 
@@ -189,7 +197,12 @@ async def flush_analytics_queue() -> dict[str, Any]:
         inserted = await bulk_insert_analytics_logs(rows)
     if redis_client is not None and not _REDIS_DISABLED:
         try:
-            await redis_client.set(ANALYTICS_LAST_FLUSH_KEY, datetime.now(timezone.utc).isoformat())
+            await set_string(
+                redis_client,
+                ANALYTICS_LAST_FLUSH_KEY,
+                datetime.now(timezone.utc).isoformat(),
+                ttl_seconds=ANALYTICS_LAST_FLUSH_TTL_SECONDS,
+            )
             queue_depth = int(await redis_client.llen(ANALYTICS_QUEUE_KEY) or 0)
         except Exception as exc:  # noqa: BLE001
             _disable_redis("Analytics queue post-flush bookkeeping failed.", exc)

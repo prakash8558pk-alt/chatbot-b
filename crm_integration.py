@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import HTTPException
 
+from database import plan_has_crm_integrations
 from security import ensure_safe_outbound_webhook_url
 
 
@@ -25,6 +26,8 @@ def _utc_now_iso() -> str:
 
 
 def _build_safe_destinations(client: dict) -> list[str]:
+    if not plan_has_crm_integrations(client.get("subscription_status")):
+        return []
     destinations: list[tuple[str, str]] = []
     webhook_url = (client.get("crm_webhook_url") or "").strip()
     sheets_url = (client.get("google_sheets_webhook_url") or "").strip()
