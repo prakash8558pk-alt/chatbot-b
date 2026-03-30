@@ -1529,14 +1529,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.add_middleware(GZipMiddleware, minimum_size=1000)
-app.include_router(payment_router)
-app.include_router(
-    build_messaging_router(
-        invalidate_client_read_caches=_invalidate_client_read_caches,
-        validate_admin_text=_validate_admin_text,
-        generate_ai_reply=generate_ai_reply,
-    )
-)
 
 
 
@@ -1857,6 +1849,16 @@ async def _invalidate_client_read_caches(
         keys.append(_cache_key_widget_config(client_id))
     await delete_cache_values(keys)
     await invalidate_client_auth_cache(client_id, phone_number)
+
+
+app.include_router(payment_router)
+app.include_router(
+    build_messaging_router(
+        invalidate_client_read_caches=_invalidate_client_read_caches,
+        validate_admin_text=_validate_admin_text,
+        generate_ai_reply=generate_ai_reply,
+    )
+)
 
 
 def _sanitize_internal_sop_text(value: str | None, *, field_name: str, max_length: int) -> str:
