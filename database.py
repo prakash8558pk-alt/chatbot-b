@@ -2611,6 +2611,7 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
         ai_cost_run_rate_monthly_inr = round(ai_cost_today_inr * 30, 2)
         infra_cost_monthly_inr = round(INFRA_COST_PER_CLIENT_MONTHLY_INR, 2)
         estimated_monthly_profit_inr = round(plan_price_inr - ai_cost_run_rate_monthly_inr - infra_cost_monthly_inr, 2)
+        is_paid_plan = plan_price_inr > 0
         ai_message_limit = int((billing_snapshot or {}).get("ai_message_limit") or 0)
         ai_message_count = int((billing_snapshot or {}).get("ai_message_count") or 0)
         monthly_message_burn_percent = round((ai_message_count / ai_message_limit) * 100, 2) if ai_message_limit > 0 else 0.0
@@ -2636,7 +2637,7 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
                     "plan_revenue_monthly_inr": round(plan_price_inr, 2),
                     "infra_cost_monthly_inr": infra_cost_monthly_inr,
                     "estimated_monthly_profit_inr": estimated_monthly_profit_inr,
-                    "loss_making": estimated_monthly_profit_inr < 0,
+                    "loss_making": is_paid_plan and estimated_monthly_profit_inr < 0,
                     "monthly_message_burn_percent": monthly_message_burn_percent,
                     "daily_token_limit": daily_token_limit,
                     "daily_token_burn_percent": daily_token_burn_percent,
