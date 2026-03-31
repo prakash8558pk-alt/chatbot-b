@@ -2502,55 +2502,105 @@ async def list_all_client_accounts() -> list[dict[str, Any]]:
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Falling back to simplified super-admin client query: %s", exc)
-        rows = await fetch_all(
-            """
-            SELECT
-                clients.client_id,
-                clients.name,
-                clients.business_name,
-                clients.phone_number,
-                clients.email,
-                clients.subscription_status,
-                client_billing.plan_code,
-                client_billing.billing_status,
-                client_billing.trial_ends_at,
-                client_billing.current_period_end,
-                client_billing.payment_required,
-                client_billing.access_blocked,
-                client_billing.blocked_reason,
-                client_billing.approved_months,
-                client_billing.last_payment_at,
-                client_billing.is_manual_override,
-                client_billing.custom_limits,
-                client_billing.assigned_discount,
-                client_billing.monthly_text_limit,
-                client_billing.monthly_text_used,
-                client_billing.monthly_ocr_limit,
-                client_billing.monthly_ocr_used,
-                client_billing.quota_reset_date,
-                client_billing.ai_message_count,
-                client_billing.ai_message_reset_date,
-                client_billing.is_branding_banned,
-                client_billing.current_period_start,
-                client_billing.updated_at,
-                business_profile.brand_display_name,
-                business_profile.logo_image_url,
-                0 AS lead_count,
-                0 AS ai_tokens_today,
-                0 AS ai_prompt_tokens_today,
-                0 AS ai_completion_tokens_today,
-                0 AS ai_events_today,
-                NULL AS last_cf_order_id,
-                NULL AS last_payment_amount,
-                NULL AS last_payment_source,
-                NULL AS last_paid_at,
-                NULL AS last_staff_login_at
-            FROM clients
-            LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
-            LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
-            ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
-            """
-        )
+        try:
+            rows = await fetch_all(
+                """
+                SELECT
+                    clients.client_id,
+                    clients.name,
+                    clients.business_name,
+                    clients.phone_number,
+                    clients.email,
+                    clients.subscription_status,
+                    client_billing.plan_code,
+                    client_billing.billing_status,
+                    client_billing.trial_ends_at,
+                    client_billing.current_period_end,
+                    client_billing.payment_required,
+                    client_billing.access_blocked,
+                    client_billing.blocked_reason,
+                    client_billing.approved_months,
+                    client_billing.last_payment_at,
+                    client_billing.is_manual_override,
+                    client_billing.custom_limits,
+                    client_billing.assigned_discount,
+                    client_billing.monthly_text_limit,
+                    client_billing.monthly_text_used,
+                    client_billing.monthly_ocr_limit,
+                    client_billing.monthly_ocr_used,
+                    client_billing.quota_reset_date,
+                    client_billing.ai_message_count,
+                    client_billing.ai_message_reset_date,
+                    client_billing.is_branding_banned,
+                    client_billing.current_period_start,
+                    client_billing.updated_at,
+                    business_profile.brand_display_name,
+                    business_profile.logo_image_url,
+                    0 AS lead_count,
+                    0 AS ai_tokens_today,
+                    0 AS ai_prompt_tokens_today,
+                    0 AS ai_completion_tokens_today,
+                    0 AS ai_events_today,
+                    NULL AS last_cf_order_id,
+                    NULL AS last_payment_amount,
+                    NULL AS last_payment_source,
+                    NULL AS last_paid_at,
+                    NULL AS last_staff_login_at
+                FROM clients
+                LEFT JOIN client_billing ON client_billing.client_id = clients.client_id
+                LEFT JOIN business_profile ON business_profile.client_id = clients.client_id
+                ORDER BY datetime(client_billing.updated_at) DESC, clients.business_name ASC
+                """
+            )
+        except Exception as fallback_exc:  # noqa: BLE001
+            logger.exception("Falling back to minimal super-admin client query: %s", fallback_exc)
+            rows = await fetch_all(
+                """
+                SELECT
+                    clients.client_id,
+                    clients.name,
+                    clients.business_name,
+                    clients.phone_number,
+                    clients.email,
+                    clients.subscription_status,
+                    NULL AS plan_code,
+                    NULL AS billing_status,
+                    NULL AS trial_ends_at,
+                    NULL AS current_period_end,
+                    0 AS payment_required,
+                    0 AS access_blocked,
+                    NULL AS blocked_reason,
+                    NULL AS approved_months,
+                    NULL AS last_payment_at,
+                    0 AS is_manual_override,
+                    NULL AS custom_limits,
+                    NULL AS assigned_discount,
+                    0 AS monthly_text_limit,
+                    0 AS monthly_text_used,
+                    0 AS monthly_ocr_limit,
+                    0 AS monthly_ocr_used,
+                    NULL AS quota_reset_date,
+                    0 AS ai_message_count,
+                    NULL AS ai_message_reset_date,
+                    0 AS is_branding_banned,
+                    NULL AS current_period_start,
+                    NULL AS updated_at,
+                    NULL AS brand_display_name,
+                    NULL AS logo_image_url,
+                    0 AS lead_count,
+                    0 AS ai_tokens_today,
+                    0 AS ai_prompt_tokens_today,
+                    0 AS ai_completion_tokens_today,
+                    0 AS ai_events_today,
+                    NULL AS last_cf_order_id,
+                    NULL AS last_payment_amount,
+                    NULL AS last_payment_source,
+                    NULL AS last_paid_at,
+                    NULL AS last_staff_login_at
+                FROM clients
+                ORDER BY clients.business_name ASC, clients.name ASC
+                """
+            )
     items: list[dict[str, Any]] = []
     for row in rows:
         client_id = sanitize_text(row.get("client_id"), max_length=100) or ""
