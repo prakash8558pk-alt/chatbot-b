@@ -1,0 +1,5 @@
+node_modules
+.local
+.env.local
+.tmp-shared-check.mts
+npm-debug.log

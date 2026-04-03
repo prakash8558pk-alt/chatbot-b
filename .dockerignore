@@ -6,3 +6,6 @@ __pycache__
 app.db
 .codex-*.log
 whatsapp-gateway/node_modules
+whatsapp-gateway/.local
+whatsapp-gateway/.env.local
+whatsapp-gateway/.tmp-shared-check.mts
