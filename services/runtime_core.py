@@ -549,6 +549,7 @@ async def _resolve_client_branding(
 ) -> dict[str, Any]:
     billing_snapshot = billing or await get_client_billing_snapshot(client["client_id"])
     profile_row = profile or await get_business_profile(client["client_id"]) or {}
+    site_branding = await get_site_branding_snapshot()
     plan_code = sanitize_text(billing_snapshot.get("plan_code"), max_length=40) or "trial"
     branding_banned = bool(billing_snapshot.get("is_branding_banned"))
     custom_name_allowed = not branding_banned and plan_allows_custom_brand_name(plan_code)
@@ -560,10 +561,16 @@ async def _resolve_client_branding(
     if branding_banned:
         display_name = DEFAULT_WIDGET_BRAND_NAME
 
+    site_logo_image_url = sanitize_text(site_branding.get("logo_image_url"), max_length=1000) or None
+    site_favicon_image_url = sanitize_text(site_branding.get("favicon_image_url"), max_length=1000) or None
     logo_image_url = sanitize_text(profile_row.get("logo_image_url"), max_length=1000) if custom_logo_allowed else None
     favicon_image_url = sanitize_text(profile_row.get("favicon_image_url"), max_length=1000) if custom_favicon_allowed else None
+    if not logo_image_url:
+        logo_image_url = site_logo_image_url
     if not favicon_image_url and custom_favicon_allowed:
         favicon_image_url = logo_image_url
+    if not favicon_image_url:
+        favicon_image_url = site_favicon_image_url or logo_image_url
 
     watermark_required = branding_banned or plan_requires_trendingai_watermark(plan_code)
     return {

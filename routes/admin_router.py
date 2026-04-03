@@ -159,6 +159,19 @@ def build_admin_router(
             logo_image_url=next_logo,
             favicon_image_url=next_favicon,
         )
+        try:
+            clients = await list_all_client_accounts()
+            for item in clients:
+                safe_client_id = sanitize_text(item.get("client_id"), max_length=100) or ""
+                if not safe_client_id:
+                    continue
+                await invalidate_client_read_caches(
+                    safe_client_id,
+                    phone_number=sanitize_text(item.get("phone_number"), max_length=40) or None,
+                    include_widget=True,
+                )
+        except Exception:
+            pass
         return {"item": updated}
 
     @router.post("/api/super-admin/clients/{client_id}/access", dependencies=[Depends(rate_limit_request)])
