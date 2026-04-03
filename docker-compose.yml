@@ -1,0 +1,60 @@
+services:
+  backend:
+    build:
+      context: .
+    env_file:
+      - ./.env
+    environment:
+      ENVIRONMENT: development
+      APP_ENV: development
+      NODE_ENV: development
+      LOCAL_SQLITE_ENABLED: "true"
+      LOCAL_REDIS_ENABLED: "true"
+      LOCAL_SQLITE_PATH: /app/.local/trainingai.dev.sqlite3
+      WHATSAPP_GATEWAY_URL: http://whatsapp-gateway:3011
+      WHATSAPP_CONTROL_PLANE_URL: http://whatsapp-gateway:3011
+      WHATSAPP_MESSAGING_URL: http://whatsapp-gateway:3011
+    ports:
+      - "8000:8000"
+    volumes:
+      - backend_local_state:/app/.local
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 25s
+    restart: unless-stopped
+
+  whatsapp-gateway:
+    build:
+      context: ./whatsapp-gateway
+    env_file:
+      - ./whatsapp-gateway/.env.local
+    environment:
+      NODE_ENV: development
+      PORT: "3011"
+      WHATSAPP_GATEWAY_PORT: "3011"
+      WHATSAPP_BACKEND_BASE_URL: http://backend:8000
+      WHATSAPP_CORS_ALLOWED_ORIGINS: http://localhost:3000,http://127.0.0.1:3000
+      WHATSAPP_SHARED_STATE_DIR: /app/.local/whatsapp-shared-state
+      REDIS_URL: memory://local
+      WHATSAPP_QUEUE_REDIS_URL: memory://local
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "3011:3011"
+    volumes:
+      - whatsapp_gateway_state:/app/.local/whatsapp-shared-state
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3011/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  backend_local_state:
+  whatsapp_gateway_state:
