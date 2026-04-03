@@ -41,6 +41,7 @@ type InboundJob = {
   senderType: "visitor" | "human" | "ai";
   createdAt: string | null;
   isHistory: boolean;
+  attempts?: number;
 };
 
 type GatewayState = {
@@ -286,16 +287,45 @@ function extractInboundPhone(item: any, referencePhone?: string | null) {
   return null;
 }
 
+function unwrapMessageContent(message: any): any {
+  let current = message;
+  const wrapperKeys = [
+    "ephemeralMessage",
+    "viewOnceMessage",
+    "viewOnceMessageV2",
+    "viewOnceMessageV2Extension",
+    "documentWithCaptionMessage",
+  ];
+
+  for (let depth = 0; depth < 8 && current; depth += 1) {
+    const wrapper = wrapperKeys.find((key) => current?.[key]?.message);
+    if (!wrapper) {
+      break;
+    }
+    current = current[wrapper].message;
+  }
+
+  return current;
+}
+
 function extractMessageText(message: any) {
-  return (
-    message?.conversation ||
-    message?.extendedTextMessage?.text ||
-    message?.imageMessage?.caption ||
-    message?.videoMessage?.caption ||
-    ""
-  )
-    .toString()
-    .trim();
+  const content = unwrapMessageContent(message);
+  const candidate =
+    content?.conversation ||
+    content?.extendedTextMessage?.text ||
+    content?.imageMessage?.caption ||
+    content?.videoMessage?.caption ||
+    content?.documentMessage?.caption ||
+    content?.buttonsResponseMessage?.selectedDisplayText ||
+    content?.listResponseMessage?.title ||
+    content?.listResponseMessage?.singleSelectReply?.selectedRowId ||
+    content?.templateButtonReplyMessage?.selectedDisplayText ||
+    content?.templateButtonReplyMessage?.selectedId ||
+    content?.interactiveResponseMessage?.body?.text ||
+    content?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson ||
+    "";
+
+  return String(candidate || "").trim();
 }
 
 function ensureBackendBaseUrl() {
@@ -1085,6 +1115,14 @@ async function processInboundQueue(state: GatewayState) {
         );
       } catch (error) {
         gatewayLogger.error({ clientId: state.clientId, jid: job.jid, error }, "WhatsApp inbound queue item failed");
+        const attempts = Number(job.attempts || 0) + 1;
+        if (attempts < 4) {
+          state.inboundQueue.unshift({
+            ...job,
+            attempts,
+          });
+          await delay(Math.min(1500 * attempts, 5000));
+        }
       }
     }
   } finally {

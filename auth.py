@@ -292,6 +292,28 @@ def _is_whatsapp_dev_request(request: Request | None) -> bool:
     return False
 
 
+def _get_dashboard_referer_path(request: Request | None) -> str:
+    if request is None:
+        return ""
+    referer = (request.headers.get("referer") or "").strip()
+    if not referer:
+        return ""
+    parsed = urlparse(referer)
+    return (parsed.path or "").strip().lower().rstrip("/")
+
+
+def _is_dashboard_client_dev_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    path = (request.url.path or "").strip().lower()
+    referer_path = _get_dashboard_referer_path(request)
+    if path.startswith("/api/client/"):
+        return True
+    if path == "/api/auth/me" and referer_path.startswith("/dashboard"):
+        return True
+    return False
+
+
 def _is_leads_dev_request(request: Request | None) -> bool:
     if request is None:
         return False
@@ -314,11 +336,7 @@ def _is_dashboard_home_dev_request(request: Request | None) -> bool:
     path = (request.url.path or "").strip().lower()
     if path != "/api/auth/me":
         return False
-    referer = (request.headers.get("referer") or "").strip()
-    if not referer:
-        return False
-    parsed = urlparse(referer)
-    referer_path = (parsed.path or "").strip().lower().rstrip("/")
+    referer_path = _get_dashboard_referer_path(request)
     return referer_path == "/dashboard"
 
 
@@ -326,13 +344,21 @@ async def _resolve_dev_bypass_client(request: Request | None = None) -> dict[str
     client = await get_client_by_email(DEV_AUTH_CLIENT_EMAIL)
     if not client:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Development auth bypass client is unavailable.")
-    if _is_whatsapp_dev_request(request):
+    if _is_dashboard_client_dev_request(request):
         whatsapp_account = await get_whatsapp_account(str(client.get("client_id") or ""))
         client_has_connected_session = str((whatsapp_account or {}).get("connection_status") or "").strip().lower() == "connected"
         if not client_has_connected_session:
             connected_client = await get_latest_connected_whatsapp_client()
             if connected_client:
                 client = connected_client
+        else:
+            leads_client = await get_latest_client_with_leads()
+            if leads_client:
+                client = leads_client
+    elif _is_whatsapp_dev_request(request):
+        connected_client = await get_latest_connected_whatsapp_client()
+        if connected_client:
+            client = connected_client
     elif _is_leads_dev_request(request):
         leads_client = await get_latest_client_with_leads()
         if leads_client:
