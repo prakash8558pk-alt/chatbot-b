@@ -76,6 +76,7 @@ AUTH_CACHE_TTL_SECONDS = 300
 MPIN_REGEX = re.compile(r"^\d{6}$")
 FAILED_AUTH_MAX_ATTEMPTS = 5
 FAILED_AUTH_WINDOW_SECONDS = 15 * 60
+FAILED_AUTH_LOCK_SECONDS = 10 * 60
 PASSWORD_MIN_LENGTH = 8
 GOOGLE_OAUTH_STATE_EXPIRE_MINUTES = 10
 PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
@@ -227,6 +228,11 @@ def _client_failed_ip_login_key(ip_address: str | None) -> str | None:
     return f"auth:failed:client-ip:{safe_ip}" if safe_ip else None
 
 
+def _auth_failed_lock_key(scope_key: str) -> str:
+    normalized_scope_key = sanitize_text(scope_key, max_length=255) or ""
+    return f"{normalized_scope_key}:lock" if normalized_scope_key else ""
+
+
 def _parse_iso_datetime(value: str | None) -> datetime | None:
     candidate = (value or "").strip()
     if not candidate:
@@ -238,6 +244,12 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+def _normalize_redis_value(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="ignore")
+    return str(value or "")
 
 
 def _is_trusted_local_host(value: str | None) -> bool:
@@ -390,6 +402,12 @@ async def _ensure_not_locked(key: str, message: str) -> None:
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
         return
     try:
+        lock_key = _auth_failed_lock_key(key)
+        if lock_key:
+            locked_until_raw = await redis.get(lock_key)
+            locked_until = _parse_iso_datetime(_normalize_redis_value(locked_until_raw))
+            if locked_until is not None and locked_until > datetime.now(timezone.utc):
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
         attempts = await redis.get(key)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auth lock check Redis fallback for %s: %s", key, exc)
@@ -408,16 +426,23 @@ async def _record_failed_auth_attempt(key: str) -> None:
             key,
             window_seconds=FAILED_AUTH_WINDOW_SECONDS,
             max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
+            lock_seconds=FAILED_AUTH_LOCK_SECONDS,
         )
         return
     try:
-        await increment_counter(redis, key, ttl_seconds=FAILED_AUTH_WINDOW_SECONDS)
+        attempts = int(await increment_counter(redis, key, ttl_seconds=FAILED_AUTH_WINDOW_SECONDS) or 0)
+        if attempts >= FAILED_AUTH_MAX_ATTEMPTS:
+            lock_key = _auth_failed_lock_key(key)
+            if lock_key:
+                locked_until = datetime.now(timezone.utc) + timedelta(seconds=FAILED_AUTH_LOCK_SECONDS)
+                await redis.setex(lock_key, FAILED_AUTH_LOCK_SECONDS, locked_until.isoformat())
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auth failure counter Redis fallback for %s: %s", key, exc)
         await record_auth_failed_attempt(
             key,
             window_seconds=FAILED_AUTH_WINDOW_SECONDS,
             max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
+            lock_seconds=FAILED_AUTH_LOCK_SECONDS,
         )
 
 
@@ -427,6 +452,9 @@ async def _clear_failed_auth_attempts(key: str) -> None:
         return
     try:
         await redis.delete(key)
+        lock_key = _auth_failed_lock_key(key)
+        if lock_key:
+            await redis.delete(lock_key)
     except Exception as exc:  # noqa: BLE001
         logger.warning("Auth failure clear Redis fallback for %s: %s", key, exc)
         await clear_auth_failed_attempts(key)

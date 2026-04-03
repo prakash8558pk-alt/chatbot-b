@@ -52,6 +52,19 @@ _redis_listener_lock = asyncio.Lock()
 _realtime_envelope_handler: RealtimeEnvelopeHandler | None = None
 
 
+def _redis_broker_required() -> bool:
+    return get_realtime_mode() == "broker"
+
+
+def _resolve_redis_broker_error(exc: Exception | None = None) -> str:
+    if not REDIS_BROKER_URL:
+      return "Realtime broker Redis URL is missing."
+    message = str(exc or "").strip().lower()
+    if "cast to integer" in message or "port could not be cast" in message:
+        return "Realtime broker Redis URL is invalid. Falling back to direct realtime mode."
+    return "Realtime broker Redis connection is invalid. Falling back to direct realtime mode."
+
+
 def get_realtime_mode() -> str:
     return REALTIME_BACKEND if REALTIME_BACKEND in {"memory", "dual", "broker"} else "memory"
 
@@ -104,9 +117,18 @@ async def _get_redis_publish_client() -> AsyncRedis | None:
     if not _redis_mode_enabled():
         return None
     if not REDIS_BROKER_URL:
-        raise RuntimeError("REALTIME_REDIS_URL or REDIS_URL is required when REALTIME_BACKEND is broker/dual.")
+        if _redis_broker_required():
+            raise RuntimeError("REALTIME_REDIS_URL or REDIS_URL is required when REALTIME_BACKEND is broker.")
+        logger.warning("Realtime dual mode broker disabled: %s", _resolve_redis_broker_error())
+        return None
     if _redis_publish_client is None:
-        _redis_publish_client = AsyncRedis.from_url(REDIS_BROKER_URL, encoding="utf-8", decode_responses=True)
+        try:
+            _redis_publish_client = AsyncRedis.from_url(REDIS_BROKER_URL, encoding="utf-8", decode_responses=True)
+        except Exception as exc:  # noqa: BLE001
+            if _redis_broker_required():
+                raise RuntimeError(_resolve_redis_broker_error(exc)) from exc
+            logger.warning("Realtime dual mode broker publish disabled: %s", _resolve_redis_broker_error(exc))
+            return None
     return _redis_publish_client
 
 
@@ -207,11 +229,20 @@ async def start_realtime_broker_listener(handler: RealtimeEnvelopeHandler) -> No
     if not _redis_mode_enabled():
         return
     if not REDIS_BROKER_URL:
-        raise RuntimeError("REALTIME_REDIS_URL or REDIS_URL is required when REALTIME_BACKEND is broker/dual.")
+        if _redis_broker_required():
+            raise RuntimeError("REALTIME_REDIS_URL or REDIS_URL is required when REALTIME_BACKEND is broker.")
+        logger.warning("Realtime dual mode broker listener disabled: %s", _resolve_redis_broker_error())
+        return
     async with _redis_listener_lock:
         if _redis_listener_task and not _redis_listener_task.done():
             return
-        _redis_subscribe_client = AsyncRedis.from_url(REDIS_BROKER_URL, encoding="utf-8", decode_responses=True)
+        try:
+            _redis_subscribe_client = AsyncRedis.from_url(REDIS_BROKER_URL, encoding="utf-8", decode_responses=True)
+        except Exception as exc:  # noqa: BLE001
+            if _redis_broker_required():
+                raise RuntimeError(_resolve_redis_broker_error(exc)) from exc
+            logger.warning("Realtime dual mode broker listener disabled: %s", _resolve_redis_broker_error(exc))
+            return
         _redis_pubsub = _redis_subscribe_client.pubsub()
         await _redis_pubsub.psubscribe(*REALTIME_CHANNEL_PATTERNS)
 

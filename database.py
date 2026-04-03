@@ -3715,7 +3715,7 @@ async def get_auth_failed_attempt_state(scope_key: str) -> dict[str, Any] | None
     return row
 
 
-async def record_auth_failed_attempt(scope_key: str, *, window_seconds: int, max_attempts: int) -> dict[str, Any]:
+async def record_auth_failed_attempt(scope_key: str, *, window_seconds: int, max_attempts: int, lock_seconds: int | None = None) -> dict[str, Any]:
     normalized_scope_key = sanitize_text(scope_key, max_length=255)
     now = _utc_now()
     current = await get_auth_failed_attempt_state(normalized_scope_key)
@@ -3725,7 +3725,8 @@ async def record_auth_failed_attempt(scope_key: str, *, window_seconds: int, max
     else:
         attempt_count = 1
         expires_at = now + timedelta(seconds=window_seconds)
-    locked_until = expires_at if attempt_count >= max_attempts else None
+    effective_lock_seconds = int(lock_seconds or window_seconds)
+    locked_until = (now + timedelta(seconds=effective_lock_seconds)) if attempt_count >= max_attempts else None
     await execute(
         """
         INSERT INTO auth_failed_attempts (scope_key, attempt_count, window_expires_at, locked_until, updated_at)
