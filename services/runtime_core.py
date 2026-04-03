@@ -1651,13 +1651,22 @@ async def attach_request_observability(request: Request, call_next):
 async def add_security_headers(request: Request, call_next):
     response = await call_next(request)
     path = (request.url.path or "").strip().lower()
+    is_public_widget_runtime_path = (
+        path.startswith("/api/public/widget/")
+        or path == "/api/public/site-branding"
+        or path == "/api/analytics/ping"
+        or path.startswith("/generate-audio")
+    )
 
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
     response.headers.setdefault("Cross-Origin-Opener-Policy", "same-origin")
-    response.headers.setdefault("Cross-Origin-Resource-Policy", "same-site")
+    response.headers.setdefault(
+        "Cross-Origin-Resource-Policy",
+        "cross-origin" if is_public_widget_runtime_path else "same-site",
+    )
     response.headers.setdefault("Origin-Agent-Cluster", "?1")
     response.headers.setdefault("X-Permitted-Cross-Domain-Policies", "none")
     response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains; preload")
@@ -1691,18 +1700,23 @@ async def enforce_universal_request_security(request: Request, call_next):
 
 @app.middleware("http")
 async def public_widget_cors(request: Request, call_next):
-    if request.url.path.startswith("/api/public/widget/") or request.url.path.startswith("/generate-audio"):
-        origin = _resolve_allowed_origin(request, allowed_origins=ALLOWED_ORIGINS)
+    path = (request.url.path or "").strip().lower()
+    if (
+        path.startswith("/api/public/widget/")
+        or path == "/api/public/site-branding"
+        or path == "/api/analytics/ping"
+        or path.startswith("/generate-audio")
+    ):
+        origin = (request.headers.get("origin") or "").strip().rstrip("/") or "*"
         headers = {
             "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
             "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Widget-Session-Token",
+            "Access-Control-Allow-Origin": origin,
+            "Cross-Origin-Resource-Policy": "cross-origin",
         }
-        if origin:
-            headers["Access-Control-Allow-Origin"] = origin
+        if origin != "*":
             headers["Vary"] = "Origin"
         if request.method == "OPTIONS":
-            if not origin:
-                return JSONResponse({"detail": "Origin not allowed."}, status_code=403)
             return Response(status_code=204, headers=headers)
         response = await call_next(request)
         for key, value in headers.items():
