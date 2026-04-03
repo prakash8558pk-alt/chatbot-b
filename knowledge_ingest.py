@@ -4,11 +4,17 @@ import html
 import math
 import os
 import re
+import site
+import sys
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 from openai import AsyncOpenAI
+
+_USER_SITE = site.getusersitepackages()
+if _USER_SITE and _USER_SITE not in sys.path and Path(_USER_SITE).exists():
+    sys.path.append(_USER_SITE)
 
 try:
     import fitz  # type: ignore[import-not-found]

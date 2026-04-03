@@ -275,6 +275,7 @@ from security import (
     ensure_safe_filename,
     ensure_safe_outbound_webhook_url,
     ensure_safe_text_input,
+    ensure_query_params_safe,
     ensure_websocket_message_size,
     rate_limit_business_profile_image_upload,
     rate_limit_persona_generation_request,
@@ -284,10 +285,12 @@ from security import (
     rate_limit_websocket_message,
     release_websocket_slot,
     reserve_websocket_slot,
+    sanitize_json_body_bytes,
     sanitize_text,
     WEBSOCKET_ADMIN_CONNECTION_LIMIT,
     WEBSOCKET_WIDGET_CONNECTION_LIMIT,
 )
+from logging_utils import get_logger, log_event, log_exception
 from slowapi_config import limiter as slowapi_limiter
 from routes.admin_router import build_admin_router
 from routes.analytics_router import build_analytics_router
@@ -370,7 +373,7 @@ from utils.url_env import (
 from vector_store import chunk_text, close_vector_resources, delete_knowledge_record, embed_knowledge, get_vector_health, update_knowledge_record
 
 load_backend_env()
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 
 CACHE_TTL_SECONDS = 60 * 60 * 24
 READ_CACHE_SHORT_TTL_SECONDS = 60
@@ -1473,6 +1476,7 @@ async def lifespan(_: FastAPI):
     async def _warmup() -> None:
         global STARTUP_ERROR
         try:
+            log_event(logger, logging.INFO, "backend_warmup_started")
             await init_db()
             await start_realtime_broker_listener(_handle_realtime_envelope)
             await start_session_event_worker(_process_session_event)
@@ -1493,12 +1497,12 @@ async def lifespan(_: FastAPI):
                 SCHEDULER.start()
             STARTUP_READY.set()
             STARTUP_ERROR = None
-            logger.info("Backend warmup completed.")
+            log_event(logger, logging.INFO, "backend_warmup_completed")
         except Exception as exc:  # noqa: BLE001
             STARTUP_ERROR = str(exc)
             record_background_failure("warmup")
             await capture_system_exception(exc, severity="critical", metadata={"source": "backend-warmup"}, actor_scope="worker", actor_id="warmup")
-            logger.error("Backend warmup failed.")
+            log_exception(logger, "backend_warmup_failed", exc, startup_error=STARTUP_ERROR)
 
     warmup_task = asyncio.create_task(_warmup())
     try:
@@ -1590,13 +1594,15 @@ async def attach_request_observability(request: Request, call_next):
             severity="critical",
             metadata={"source": "http-request", "duration_ms": duration_ms},
         )
-        logger.error(
-            "Unhandled request failure request_id=%s method=%s path=%s duration_ms=%s error_log_id=%s",
-            request_id,
-            method,
-            path,
-            duration_ms,
-            (error_log or {}).get("id"),
+        log_exception(
+            logger,
+            "api_request_unhandled_failure",
+            exc,
+            request_id=request_id,
+            method=method,
+            path=path,
+            duration_ms=duration_ms,
+            error_log_id=(error_log or {}).get("id"),
         )
         raise
     duration_ms = max(int((time.perf_counter() - started_at) * 1000), 0)
@@ -1610,13 +1616,26 @@ async def attach_request_observability(request: Request, call_next):
         request_id=request_id,
     )
     if duration_ms >= REQUEST_SLOW_LOG_THRESHOLD_MS:
-        logger.warning(
-            "Slow request request_id=%s method=%s path=%s status=%s duration_ms=%s",
-            request_id,
-            method,
-            path,
-            getattr(response, "status_code", 200),
-            duration_ms,
+        log_event(
+            logger,
+            logging.WARNING,
+            "api_request_slow",
+            request_id=request_id,
+            method=method,
+            path=path,
+            status_code=getattr(response, "status_code", 200),
+            duration_ms=duration_ms,
+        )
+    elif path.startswith("/api/") and int(getattr(response, "status_code", 200) or 200) >= 400:
+        log_event(
+            logger,
+            logging.WARNING,
+            "api_request_completed_with_error",
+            request_id=request_id,
+            method=method,
+            path=path,
+            status_code=getattr(response, "status_code", 200),
+            duration_ms=duration_ms,
         )
     return response
 
@@ -1641,6 +1660,26 @@ async def add_security_headers(request: Request, call_next):
         response.headers.setdefault("Cache-Control", "no-store")
 
     return response
+
+
+@app.middleware("http")
+async def enforce_universal_request_security(request: Request, call_next):
+    path = (request.url.path or "").strip().lower()
+    is_super_admin_request = path.startswith("/api/super-admin/") or path.startswith("/api/admin/")
+
+    try:
+        if path.startswith("/api/") and not is_super_admin_request:
+            await rate_limit_request(request)
+            ensure_query_params_safe(request)
+
+            content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            if request.method.upper() in {"POST", "PUT", "PATCH"} and content_type == "application/json":
+                raw_body = await request.body()
+                request._body = sanitize_json_body_bytes(raw_body, max_length=12000)
+    except HTTPException as exc:
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -2198,6 +2237,11 @@ async def _load_deepsight_overview(client_id: str, *, billing_snapshot: dict[str
         "visitor_journey": recent_table,
         "top_pages": summarize_recent_pages(recent_table, limit=6),
     }
+
+
+async def _load_client_deepsight_overview(client_id: str) -> dict[str, Any]:
+    billing_snapshot = await sync_client_billing_state(client_id)
+    return await _load_deepsight_overview(client_id, billing_snapshot=billing_snapshot)
 
 
 async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> dict[str, Any]:
@@ -2867,6 +2911,7 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
 
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    log_exception(logger, "global_exception_handler", exc, request_path=request.url.path, request_method=request.method)
     if not bool(getattr(request.state, "system_error_logged", False)):
         await capture_system_exception(
             exc,

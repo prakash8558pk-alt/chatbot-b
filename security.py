@@ -7,6 +7,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 from pathlib import Path
+from typing import Any
 
 from fastapi import HTTPException, Request, WebSocket, status
 
@@ -16,6 +17,7 @@ from redis_state import decrement_counter, increment_counter
 logger = logging.getLogger(__name__)
 
 DEFAULT_RATE_LIMIT = 100
+GLOBAL_API_RATE_LIMIT = int(os.getenv("GLOBAL_API_RATE_LIMIT", "60"))
 AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 120
 DASHBOARD_OVERVIEW_RATE_LIMIT = 30
@@ -88,6 +90,111 @@ BEARER_TOKEN_SCRUBBER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+=*")
 JWT_SCRUBBER = re.compile(r"\beyJ[A-Za-z0-9_\-=]+?\.[A-Za-z0-9_\-=]+(?:\.[A-Za-z0-9_\-=]+)?\b")
 CARD_SCRUBBER = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 API_KEY_SCRUBBER = re.compile(r"\b(?:sk|rk|pk|cf_test|cf_live|AIza)[A-Za-z0-9_\-]{8,}\b")
+SUPER_ADMIN_PATH_PREFIXES = ("/api/super-admin", "/api/admin")
+JSON_BODY_MAX_BYTES = int(os.getenv("JSON_BODY_MAX_BYTES", "262144"))
+SENSITIVE_PAYLOAD_FIELDS = {"password", "m_pin", "current_password", "current_m_pin", "refresh_token"}
+PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
+DEV_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+ENVIRONMENT_NAME = (
+    os.getenv("ENVIRONMENT")
+    or os.getenv("APP_ENV")
+    or os.getenv("NODE_ENV")
+    or ""
+).strip().lower()
+IS_PRODUCTION_ENV = ENVIRONMENT_NAME in PRODUCTION_ENVIRONMENT_NAMES or os.getenv("RENDER") == "true"
+
+
+def _is_super_admin_path(path: str | None) -> bool:
+    normalized = str(path or "").strip().lower()
+    return any(normalized == prefix or normalized.startswith(f"{prefix}/") for prefix in SUPER_ADMIN_PATH_PREFIXES)
+
+
+def _is_trusted_local_host(value: str | None) -> bool:
+    candidate = str(value or "").strip().lower()
+    if not candidate:
+        return False
+    if candidate in DEV_LOCAL_HOSTS:
+        return True
+    if candidate.startswith("::ffff:"):
+        candidate = candidate.split("::ffff:", 1)[1].strip()
+        if candidate in DEV_LOCAL_HOSTS:
+            return True
+    if ":" in candidate and candidate.count(":") == 1:
+        host_candidate, _, port_candidate = candidate.partition(":")
+        if host_candidate and port_candidate.isdigit():
+            candidate = host_candidate
+            if candidate in DEV_LOCAL_HOSTS:
+                return True
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return parsed.is_loopback
+
+
+def _should_skip_local_auth_rate_limit(path: str, client_host: str | None) -> bool:
+    if IS_PRODUCTION_ENV:
+        return False
+    if not _is_trusted_local_host(client_host):
+        return False
+    return path.startswith("/api/auth/")
+
+
+def _should_skip_local_live_chat_rate_limit(path: str, client_host: str | None) -> bool:
+    if IS_PRODUCTION_ENV:
+        return False
+    if not _is_trusted_local_host(client_host):
+        return False
+    return path.startswith("/api/client/live-chat/")
+
+
+def _has_blocked_payload_pattern(value: str | None) -> bool:
+    return contains_blocked_query_pattern(value) or contains_blocked_script_markup(value)
+
+
+def _sanitize_payload_value(value: Any, *, max_length: int = 4000, field_name: str | None = None) -> Any:
+    if isinstance(value, str):
+        if field_name and field_name in SENSITIVE_PAYLOAD_FIELDS:
+            if _has_blocked_payload_pattern(value):
+                raise HTTPException(status_code=400, detail=f"Unsafe input detected in {field_name}.")
+            return CONTROL_CHARS.sub(" ", value).strip()[:max_length]
+        return ensure_safe_text_input(value, field_name="Payload", max_length=max_length)
+    if isinstance(value, list):
+        return [_sanitize_payload_value(item, max_length=max_length, field_name=field_name) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_sanitize_payload_value(item, max_length=max_length, field_name=field_name) for item in value)
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            safe_key = ensure_safe_text_input(str(key), field_name="Payload key", max_length=160) or ""
+            sanitized[safe_key] = _sanitize_payload_value(item, max_length=max_length, field_name=safe_key)
+        return sanitized
+    return value
+
+
+def sanitize_payload_tree(value: Any, *, max_length: int = 4000) -> Any:
+    return _sanitize_payload_value(value, max_length=max_length)
+
+
+def ensure_query_params_safe(request: Request) -> None:
+    for key, raw_value in request.query_params.multi_items():
+        if _has_blocked_payload_pattern(raw_value):
+            raise HTTPException(status_code=400, detail=f"Unsafe query parameter detected: {sanitize_text(key, max_length=80) or 'query'}")
+
+
+def sanitize_json_body_bytes(raw_body: bytes, *, max_length: int = 4000) -> bytes:
+    if not raw_body:
+        return raw_body
+    if len(raw_body) > JSON_BODY_MAX_BYTES:
+        raise HTTPException(status_code=413, detail="Request body is too large.")
+    try:
+        payload = json.loads(raw_body.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Request body encoding is invalid.") from exc
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Request body is invalid JSON.") from exc
+    sanitized_payload = sanitize_payload_tree(payload, max_length=max_length)
+    return json.dumps(sanitized_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
 
 
 async def _check_rate_limit(identifier: str, limit: int) -> None:
@@ -151,6 +258,25 @@ async def _consume_window_rate_limit(identifier: str, *, window_seconds: int) ->
 
 
 async def rate_limit_persona_generation_request(request: Request) -> None:
+    client_id = None
+    billing_snapshot = None
+    if hasattr(request.state, "client_id"):
+        client_id = sanitize_text(getattr(request.state, "client_id", None), max_length=100) or None
+    if client_id:
+        try:
+            from database import sync_client_billing_state
+
+            billing_snapshot = await sync_client_billing_state(client_id)
+        except Exception:
+            logger.exception("Unable to load billing snapshot for persona generation rate limit bypass.")
+        else:
+            custom_limits = billing_snapshot.get("custom_limits") if isinstance(billing_snapshot, dict) else {}
+            if not isinstance(custom_limits, dict):
+                custom_limits = {}
+            if bool(custom_limits.get("bypass_persona_generation_limit")) or bool(custom_limits.get("lifetime_access")):
+                return
+            if str((billing_snapshot or {}).get("plan_code") or "").strip().lower() == "scale" and bool((billing_snapshot or {}).get("is_manual_override")):
+                return
     client_host = request.client.host if request.client else "unknown"
     hour_identifier = f"persona-generate:hour:{client_host}"
     day_identifier = f"persona-generate:day:{client_host}"
@@ -178,6 +304,18 @@ async def rate_limit_request(request: Request) -> None:
     client_host = request.client.host if request.client else "unknown"
     path = (request.url.path or "").strip().lower()
     method = (request.method or "GET").upper()
+    if _is_super_admin_path(path):
+        return
+    if _should_skip_local_auth_rate_limit(path, client_host):
+        return
+    if _should_skip_local_live_chat_rate_limit(path, client_host):
+        return
+    if getattr(request.state, "_rate_limit_checked", False):
+        return
+    request.state._rate_limit_checked = True
+
+    if path.startswith("/api/"):
+        await _check_rate_limit(f"api-global:{client_host}", GLOBAL_API_RATE_LIMIT)
 
     if path == "/api/auth/me":
         await _check_rate_limit(f"api-auth-me:{client_host}", AUTH_ME_RATE_LIMIT)
@@ -185,14 +323,6 @@ async def rate_limit_request(request: Request) -> None:
 
     if path == "/api/client/dashboard-overview":
         await _check_rate_limit(f"api-dashboard-overview:{client_host}", DASHBOARD_OVERVIEW_RATE_LIMIT)
-        return
-
-    if path == "/api/super-admin/me":
-        await _check_rate_limit(f"api-super-admin-me:{client_host}", SUPER_ADMIN_ME_RATE_LIMIT)
-        return
-
-    if path == "/api/super-admin/login":
-        await _check_rate_limit(f"api-super-admin-login:{client_host}", SUPER_ADMIN_LOGIN_RATE_LIMIT)
         return
 
     if path in {

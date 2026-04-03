@@ -27,10 +27,23 @@ PLATFORM_CANONICAL_DOMAIN = (os.getenv("PLATFORM_CANONICAL_DOMAIN") or "").strip
 PLATFORM_BRAND_NAME = (os.getenv("PLATFORM_BRAND_NAME") or "Platform").strip()
 SCRAPER_USER_AGENT = os.getenv("SCRAPER_USER_AGENT", "Mozilla/5.0 (compatible; AIPlatformCrawler/1.0)")
 PERSONA_BUILDER_USER_AGENT = os.getenv("PERSONA_BUILDER_USER_AGENT", "Mozilla/5.0 (compatible; AIPersonaBuilder/1.0)")
+IS_DEVELOPMENT_ENV = (os.getenv("NODE_ENV") or "").strip().lower() == "development"
+
+
+def _float_env(name: str, default: float) -> float:
+    raw_value = str(os.getenv(name) or "").strip()
+    if not raw_value:
+        return default
+    try:
+        return float(raw_value)
+    except ValueError:
+        return default
+
+
 DEEP_SCAN_PAGE_LIMIT = 4
-DEEP_SCAN_TIMEOUT_SECONDS = 15.0
-DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = 6.0
-DEEP_SCAN_AI_MIN_BUDGET_SECONDS = 3.0
+DEEP_SCAN_TIMEOUT_SECONDS = _float_env("PERSONA_DEEP_SCAN_TIMEOUT_SECONDS", 45.0 if IS_DEVELOPMENT_ENV else 15.0)
+DEEP_SCAN_REQUEST_TIMEOUT_SECONDS = _float_env("PERSONA_DEEP_SCAN_REQUEST_TIMEOUT_SECONDS", 12.0 if IS_DEVELOPMENT_ENV else 6.0)
+DEEP_SCAN_AI_MIN_BUDGET_SECONDS = _float_env("PERSONA_DEEP_SCAN_AI_MIN_BUDGET_SECONDS", 6.0 if IS_DEVELOPMENT_ENV else 3.0)
 PERSONA_PAGE_CHAR_LIMIT = 1500
 PERSONA_TOTAL_CONTEXT_LIMIT = 6500
 PERSONA_CACHE_TTL_SECONDS = 60 * 60 * 24

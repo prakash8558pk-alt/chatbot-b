@@ -135,6 +135,8 @@ def _resolve_public_app_url(request: Request) -> str:
         request.headers.get("x-app-origin")
         or request.headers.get("origin")
         or request.headers.get("referer")
+        or os.getenv("PAYMENT_PUBLIC_URL")
+        or os.getenv("NEXT_PUBLIC_APP_URL")
         or os.getenv("APP_PUBLIC_URL")
         or os.getenv("FRONTEND_PUBLIC_URL")
         or ""
@@ -144,6 +146,14 @@ def _resolve_public_app_url(request: Request) -> str:
         safe_origin = safe_origin.split("://", 1)[0] + "://" + safe_origin.split("://", 1)[1].split("/", 1)[0]
     if not safe_origin:
         raise HTTPException(status_code=500, detail="APP_PUBLIC_URL or FRONTEND_PUBLIC_URL is required for payment redirects.")
+    if safe_origin.startswith("http://localhost") or safe_origin.startswith("http://127.0.0.1"):
+        https_fallback = (
+            str(os.getenv("PAYMENT_PUBLIC_URL") or "").rstrip("/")
+            or str(os.getenv("NEXT_PUBLIC_APP_URL") or "").rstrip("/")
+            or str(os.getenv("PRODUCTION_PUBLIC_URL") or "").rstrip("/")
+        )
+        if https_fallback.startswith("https://"):
+            return https_fallback
     return safe_origin
 
 
@@ -176,8 +186,12 @@ class CashfreeAdapter(PaymentGatewayAdapter):
     def __init__(self) -> None:
         self.app_id = str(os.getenv("CASHFREE_APP_ID") or "").replace("'", "").replace('"', "").strip()
         self.secret_key = str(os.getenv("CASHFREE_SECRET_KEY") or "").replace("'", "").replace('"', "").strip()
-        self.api_base_url = str(os.getenv("CASHFREE_API_BASE_URL") or "").rstrip("/")
-        self.cashfree_env = "sandbox" if str(os.getenv("NEXT_PUBLIC_CASHFREE_ENV") or "").strip().lower() == "sandbox" else "production"
+        configured_env = str(
+            os.getenv("CASHFREE_ENV") or os.getenv("NEXT_PUBLIC_CASHFREE_ENV") or ""
+        ).strip().lower()
+        self.cashfree_env = "sandbox" if configured_env == "sandbox" else "production"
+        default_base_url = "https://sandbox.cashfree.com" if self.cashfree_env == "sandbox" else "https://api.cashfree.com"
+        self.api_base_url = str(os.getenv("CASHFREE_API_BASE_URL") or default_base_url).rstrip("/")
 
     async def create_checkout_session(self, *, payload: CheckoutRequestData, request: Request, current_client: dict[str, Any]) -> dict[str, Any]:
         if not self.app_id or not self.secret_key or not self.api_base_url:
@@ -212,8 +226,8 @@ class CashfreeAdapter(PaymentGatewayAdapter):
                         "customer_name": customer_name,
                     },
                     "order_tags": {
-                        "plan_code": payload.plan_code,
-                        "duration_months": int(plan["months"]),
+                        "plan_code": str(payload.plan_code),
+                        "duration_months": str(int(plan["months"])),
                     },
                     "order_meta": {
                         "return_url": payload.success_url or f"{app_url}/dashboard/billing?status=success&order_id={{order_id}}&duration={int(plan['months'])}",

@@ -4,15 +4,29 @@ import os
 from datetime import datetime, timezone
 from typing import Any
 
-from upstash_redis.asyncio import Redis
+try:
+    from upstash_redis.asyncio import Redis
+except ImportError:  # pragma: no cover - local offline fallback
+    Redis = None
+from local_redis import InMemoryRedis
 
 from env_loader import load_backend_env
 from redis_state import add_set_members, decrement_counter, expire_keys, hset_many as redis_hset_many, increment_counter, push_list_items, set_string
 
 load_backend_env()
 
+APP_ENVIRONMENT = (
+    os.getenv("ENVIRONMENT")
+    or os.getenv("APP_ENV")
+    or os.getenv("NODE_ENV")
+    or ""
+).strip().lower()
+USE_LOCAL_REDIS = APP_ENVIRONMENT == "development" and str(os.getenv("LOCAL_REDIS_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
+
 redis = None
-if os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN"):
+if USE_LOCAL_REDIS:
+    redis = InMemoryRedis()
+elif Redis is not None and os.getenv("UPSTASH_REDIS_REST_URL") and os.getenv("UPSTASH_REDIS_REST_TOKEN"):
     redis = Redis(
         url=os.getenv("UPSTASH_REDIS_REST_URL"),
         token=os.getenv("UPSTASH_REDIS_REST_TOKEN"),
@@ -75,8 +89,31 @@ def _ip_memory_key(client_id: str, client_ip: str) -> str:
     return f"client:{client_id}:ip:{safe_ip}"
 
 
-def _wa_phone_key(phone_number: str) -> str:
+def _wa_storage_phone_key(phone_number: str) -> str:
     return "".join(character for character in str(phone_number or "") if character.isdigit()) or "unknown"
+
+
+def _wa_phone_key(phone_number: str) -> str:
+    digits = _wa_storage_phone_key(phone_number)
+    if digits == "unknown":
+        return digits
+    return digits[-10:] if len(digits) > 10 else digits
+
+
+def _wa_raw_messages_key(client_id: str, phone_key: str) -> str:
+    return f"wa:client:{client_id}:chat:{phone_key}:messages"
+
+
+def _wa_raw_meta_key(client_id: str, phone_key: str) -> str:
+    return f"wa:client:{client_id}:chat:{phone_key}:meta"
+
+
+def _wa_raw_bot_key(client_id: str, phone_key: str) -> str:
+    return f"wa:client:{client_id}:chat:{phone_key}:bot"
+
+
+def _wa_raw_takeover_key(client_id: str, phone_key: str) -> str:
+    return f"wa:client:{client_id}:chat:{phone_key}:takeover"
 
 
 def _wa_chats_key(client_id: str) -> str:
@@ -88,19 +125,19 @@ def _wa_chats_cache_key(client_id: str) -> str:
 
 
 def _wa_messages_key(client_id: str, phone_number: str) -> str:
-    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:messages"
+    return _wa_raw_messages_key(client_id, _wa_phone_key(phone_number))
 
 
 def _wa_meta_key(client_id: str, phone_number: str) -> str:
-    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:meta"
+    return _wa_raw_meta_key(client_id, _wa_phone_key(phone_number))
 
 
 def _wa_bot_key(client_id: str, phone_number: str) -> str:
-    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:bot"
+    return _wa_raw_bot_key(client_id, _wa_phone_key(phone_number))
 
 
 def _wa_takeover_key(client_id: str, phone_number: str) -> str:
-    return f"wa:client:{client_id}:chat:{_wa_phone_key(phone_number)}:takeover"
+    return _wa_raw_takeover_key(client_id, _wa_phone_key(phone_number))
 
 
 def _wa_message_seen_key(client_id: str, phone_number: str, message_id: str) -> str:
@@ -933,6 +970,66 @@ async def _set_whatsapp_chats_cache(client_id: str, items: list[dict[str, Any]])
     )
 
 
+async def _wa_related_storage_phone_keys(client_id: str, phone_number: str) -> list[str]:
+    canonical_phone = _wa_phone_key(phone_number)
+    storage_keys = {canonical_phone}
+    raw_phone = _wa_storage_phone_key(phone_number)
+    if raw_phone and raw_phone != "unknown":
+        storage_keys.add(raw_phone)
+
+    if redis is None:
+        return [item for item in storage_keys if item]
+
+    try:
+        phone_numbers = await redis.smembers(_wa_chats_key(client_id))
+    except Exception:
+        phone_numbers = []
+
+    for raw_phone_number in phone_numbers or []:
+        normalized = _normalize_value(raw_phone_number)
+        if isinstance(normalized, str) and _wa_phone_key(normalized) == canonical_phone:
+            storage_keys.add(_wa_storage_phone_key(normalized))
+
+    return [item for item in storage_keys if item]
+
+
+def _merge_whatsapp_chat_entry(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    normalized_incoming = _normalize_whatsapp_chat_item(incoming)
+    if not existing:
+        return normalized_incoming
+
+    existing_last_seen = str(existing.get("last_seen") or "")
+    incoming_last_seen = str(normalized_incoming.get("last_seen") or "")
+    latest = normalized_incoming if incoming_last_seen >= existing_last_seen else existing
+    fallback = existing if latest is normalized_incoming else normalized_incoming
+
+    merged = {
+        "phone_number": latest.get("phone_number") or fallback.get("phone_number"),
+        "display_name": latest.get("display_name") or fallback.get("display_name"),
+        "avatar_url": latest.get("avatar_url") or fallback.get("avatar_url"),
+        "last_message": latest.get("last_message") or fallback.get("last_message") or "",
+        "last_direction": latest.get("last_direction") or fallback.get("last_direction") or "incoming",
+        "last_seen": latest.get("last_seen") or fallback.get("last_seen") or "",
+        "unread_count": max(int(existing.get("unread_count") or 0), int(normalized_incoming.get("unread_count") or 0)),
+        "bot_enabled": bool(existing.get("bot_enabled", True)) if existing.get("bot_enabled") is not None else bool(normalized_incoming.get("bot_enabled", True)),
+        "human_takeover_until": latest.get("human_takeover_until") or fallback.get("human_takeover_until"),
+    }
+
+    primary_name = str(existing.get("display_name") or "").strip()
+    incoming_name = str(normalized_incoming.get("display_name") or "").strip()
+    if primary_name and _wa_storage_phone_key(primary_name) == _wa_storage_phone_key(existing.get("phone_number")) and incoming_name:
+        merged["display_name"] = incoming_name
+
+    return _normalize_whatsapp_chat_item(merged)
+
+
+def _message_sort_key(item: dict[str, Any]) -> tuple[str, str]:
+    return (
+        str(item.get("created_at") or ""),
+        str(item.get("metadata", {}).get("message_id") if isinstance(item.get("metadata"), dict) else ""),
+    )
+
+
 def _normalize_whatsapp_chat_item(item: dict[str, Any]) -> dict[str, Any]:
     safe_phone = _wa_phone_key(item.get("phone_number"))
     return {
@@ -1172,6 +1269,68 @@ async def list_whatsapp_messages(client_id: str, phone_number: str) -> list[dict
             except json.JSONDecodeError:
                 continue
     return messages[-WHATSAPP_MAX_MESSAGES:]
+
+
+async def update_whatsapp_message_delivery_status(
+    client_id: str,
+    phone_number: str,
+    client_message_id: str | None,
+    delivery_status: str,
+    *,
+    error_message: str | None = None,
+) -> bool:
+    if redis is None:
+        return False
+
+    safe_phone = _wa_phone_key(phone_number)
+    safe_client_message_id = str(client_message_id or "").strip()
+    safe_delivery_status = str(delivery_status or "").strip().lower()
+    if not safe_phone or not safe_client_message_id or safe_delivery_status not in {"pending", "sending", "delivered", "failed"}:
+        return False
+
+    messages_key = _wa_messages_key(client_id, safe_phone)
+    entries = await redis.lrange(messages_key, 0, -1)
+    if not entries:
+        return False
+
+    parsed_items: list[dict[str, Any]] = []
+    for entry in entries:
+        normalized = _normalize_value(entry)
+        if not isinstance(normalized, str):
+            continue
+        try:
+            parsed_items.append(json.loads(normalized))
+        except json.JSONDecodeError:
+            continue
+
+    updated = False
+    for item in reversed(parsed_items):
+        metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        if str(metadata.get("client_message_id") or "").strip() != safe_client_message_id:
+            continue
+        if str(item.get("direction") or "").strip().lower() != "outgoing":
+            continue
+        next_metadata = {**metadata, "delivery_status": safe_delivery_status}
+        if error_message:
+            next_metadata["delivery_error"] = error_message
+        else:
+            next_metadata.pop("delivery_error", None)
+        item["metadata"] = next_metadata
+        updated = True
+        break
+
+    if not updated:
+        return False
+
+    serialized_items = [json.dumps(item, ensure_ascii=True) for item in parsed_items]
+    pipeline = redis.pipeline()
+    pipeline.delete(messages_key)
+    if serialized_items:
+        pipeline.rpush(messages_key, *serialized_items)
+        pipeline.expire(messages_key, WHATSAPP_HISTORY_TTL_SECONDS)
+    await pipeline.execute()
+    await _touch_whatsapp_ttl(client_id, safe_phone)
+    return True
 
 
 async def get_whatsapp_chat_meta(client_id: str, phone_number: str) -> dict[str, Any]:

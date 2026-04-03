@@ -7,6 +7,7 @@ import helmet from "helmet";
 import Joi from "joi";
 import { Server } from "socket.io";
 
+import { loadGatewayEnv } from "./env.js";
 import {
   attachSocketServer,
   disconnectWhatsApp,
@@ -19,6 +20,8 @@ import {
   sendManualMessage,
   sendTypingIndicator,
 } from "./whatsappService.js";
+
+loadGatewayEnv();
 
 const app = express();
 app.disable("x-powered-by");

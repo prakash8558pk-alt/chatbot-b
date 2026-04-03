@@ -1,4 +1,6 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import path from "node:path";
 
 import makeWASocket, {
   BufferJSON,
@@ -15,6 +17,10 @@ import { Redis } from "ioredis";
 import pino from "pino";
 import QRCode from "qrcode";
 import type { Server, Socket } from "socket.io";
+
+import { loadGatewayEnv } from "./env.js";
+
+loadGatewayEnv();
 
 type OutboundJob = {
   clientId: string;
@@ -84,7 +90,18 @@ const OUTBOUND_QUEUE_REDIS_URL = (
   process.env.UPSTASH_REDIS_URL ||
   ""
 ).trim();
+const LOCAL_MEMORY_REDIS_ENABLED =
+  OUTBOUND_QUEUE_REDIS_URL.startsWith("memory://") ||
+  (process.env.NODE_ENV !== "production" && !OUTBOUND_QUEUE_REDIS_URL);
 const outboundQueueName = "trainingai-whatsapp-outbound";
+const LOCAL_SHARED_STATE_DIR = path.resolve(
+  process.env.WHATSAPP_SHARED_STATE_DIR || path.join(process.cwd(), ".local", "whatsapp-shared-state"),
+);
+const LOCAL_AUTH_CREDS_STORE = "auth-creds";
+const LOCAL_AUTH_KEYS_STORE = "auth-keys";
+const LOCAL_AUTH_LOCKS_STORE = "auth-locks";
+const LOCAL_RUNTIME_STATE_STORE = "runtime-state";
+let localStoreChain: Promise<unknown> = Promise.resolve();
 
 const redisOptions = {
   maxRetriesPerRequest: null as null,
@@ -92,18 +109,18 @@ const redisOptions = {
 };
 
 const queueConnection =
-  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://") && !LOCAL_MEMORY_REDIS_ENABLED
     ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
     : null;
 const workerConnection =
-  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://") && !LOCAL_MEMORY_REDIS_ENABLED
     ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
     : null;
 const outboundQueue = queueConnection
   ? new Queue<OutboundJob>(outboundQueueName, { connection: queueConnection })
   : null;
 const authStateConnection =
-  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://")
+  OUTBOUND_QUEUE_REDIS_URL && !OUTBOUND_QUEUE_REDIS_URL.startsWith("https://") && !LOCAL_MEMORY_REDIS_ENABLED
     ? new Redis(OUTBOUND_QUEUE_REDIS_URL, redisOptions)
     : null;
 const WHATSAPP_AUTH_LOCK_TTL_MS = Number(process.env.WHATSAPP_AUTH_LOCK_TTL_MS || 120000);
@@ -173,6 +190,22 @@ function randomInt(min: number, max: number) {
 
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function estimateHumanTypingDelayMs(text: string) {
+  const trimmed = String(text || "").trim();
+  if (!trimmed) {
+    return 2_000;
+  }
+
+  const wordCount = trimmed.split(/\s+/).filter(Boolean).length;
+  const charCount = trimmed.length;
+  const baseMs = 1_500;
+  const wordMs = wordCount * 380;
+  const charMs = charCount * 22;
+  const punctuationPauses = (trimmed.match(/[,.!?]/g) || []).length * 160;
+  const jitter = randomInt(250, 900);
+  return Math.max(2_000, Math.min(baseMs + wordMs + charMs + punctuationPauses + jitter, 18_000));
 }
 
 function sanitizeClientId(rawClientId: string) {
@@ -303,6 +336,120 @@ function runtimeStateKey(clientId: string) {
   return `wa:runtime:${safeClientId}`;
 }
 
+function localStateFile(storeName: string) {
+  return path.join(LOCAL_SHARED_STATE_DIR, `${storeName}.json`);
+}
+
+async function ensureLocalStateDir() {
+  await mkdir(LOCAL_SHARED_STATE_DIR, { recursive: true });
+}
+
+async function readLocalStore<T extends Record<string, any>>(storeName: string): Promise<T> {
+  await ensureLocalStateDir();
+  try {
+    const raw = await readFile(localStateFile(storeName), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") {
+      return {} as T;
+    }
+    return parsed as T;
+  } catch (error: any) {
+    if (error?.code === "ENOENT") {
+      return {} as T;
+    }
+    throw error;
+  }
+}
+
+async function writeLocalStore(storeName: string, value: Record<string, any>) {
+  await ensureLocalStateDir();
+  const targetPath = localStateFile(storeName);
+  const tempPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(tempPath, JSON.stringify(value), "utf8");
+  await rename(tempPath, targetPath);
+}
+
+async function runLocalStoreTask<T>(task: () => Promise<T>) {
+  const previous = localStoreChain;
+  let release: () => void = () => undefined;
+  localStoreChain = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await previous.catch(() => undefined);
+  try {
+    return await task();
+  } finally {
+    release();
+  }
+}
+
+async function getLocalStringValue(storeName: string, key: string) {
+  const store = await readLocalStore<Record<string, string>>(storeName);
+  return typeof store[key] === "string" ? store[key] : null;
+}
+
+async function setLocalStringValue(storeName: string, key: string, value: string) {
+  await runLocalStoreTask(async () => {
+    const store = await readLocalStore<Record<string, string>>(storeName);
+    store[key] = value;
+    await writeLocalStore(storeName, store);
+  });
+}
+
+async function deleteLocalStringPrefix(storeName: string, prefix: string) {
+  await runLocalStoreTask(async () => {
+    const store = await readLocalStore<Record<string, string>>(storeName);
+    for (const key of Object.keys(store)) {
+      if (key.startsWith(prefix)) {
+        delete store[key];
+      }
+    }
+    await writeLocalStore(storeName, store);
+  });
+}
+
+async function deleteLocalStringValue(storeName: string, key: string) {
+  await runLocalStoreTask(async () => {
+    const store = await readLocalStore<Record<string, string>>(storeName);
+    delete store[key];
+    await writeLocalStore(storeName, store);
+  });
+}
+
+async function getLocalLockValue(key: string) {
+  const store = await readLocalStore<Record<string, { token: string; expiresAt: number }>>(LOCAL_AUTH_LOCKS_STORE);
+  const current = store[key];
+  if (!current || typeof current !== "object") {
+    return null;
+  }
+  return {
+    token: String(current.token || ""),
+    expiresAt: Number(current.expiresAt || 0),
+  };
+}
+
+async function setLocalLockValue(key: string, value: { token: string; expiresAt: number }) {
+  await runLocalStoreTask(async () => {
+    const store = await readLocalStore<Record<string, { token: string; expiresAt: number }>>(LOCAL_AUTH_LOCKS_STORE);
+    store[key] = value;
+    await writeLocalStore(LOCAL_AUTH_LOCKS_STORE, store);
+  });
+}
+
+async function deleteLocalLockValue(key: string, token?: string) {
+  await runLocalStoreTask(async () => {
+    const store = await readLocalStore<Record<string, { token: string; expiresAt: number }>>(LOCAL_AUTH_LOCKS_STORE);
+    if (!store[key]) {
+      return;
+    }
+    if (token && store[key]?.token !== token) {
+      return;
+    }
+    delete store[key];
+    await writeLocalStore(LOCAL_AUTH_LOCKS_STORE, store);
+  });
+}
+
 function buildRuntimeSnapshot(state: GatewayState) {
   return {
     clientId: state.clientId,
@@ -319,6 +466,14 @@ function buildRuntimeSnapshot(state: GatewayState) {
 }
 
 async function syncRuntimeStateToRedis(state: GatewayState) {
+  if (LOCAL_MEMORY_REDIS_ENABLED) {
+    await runLocalStoreTask(async () => {
+      const store = await readLocalStore<Record<string, Record<string, unknown>>>(LOCAL_RUNTIME_STATE_STORE);
+      store[runtimeStateKey(state.clientId)] = buildRuntimeSnapshot(state);
+      await writeLocalStore(LOCAL_RUNTIME_STATE_STORE, store);
+    });
+    return;
+  }
   if (!authStateConnection) {
     return;
   }
@@ -335,6 +490,17 @@ async function syncRuntimeStateToRedis(state: GatewayState) {
 }
 
 async function acquireAuthLock(clientId: string) {
+  if (LOCAL_MEMORY_REDIS_ENABLED) {
+    const token = randomBytes(12).toString("hex");
+    const key = authLockKey(clientId);
+    const now = Date.now();
+    const existing = await getLocalLockValue(key);
+    if (existing && existing.expiresAt > now) {
+      throw new Error("WhatsApp auth is already being initialized on another node. Please retry.");
+    }
+    await setLocalLockValue(key, { token, expiresAt: now + WHATSAPP_AUTH_LOCK_TTL_MS });
+    return { key, token };
+  }
   if (!authStateConnection) {
     return null;
   }
@@ -352,6 +518,13 @@ async function acquireAuthLock(clientId: string) {
 }
 
 async function releaseAuthLock(lock: { key: string; token: string } | null) {
+  if (LOCAL_MEMORY_REDIS_ENABLED) {
+    if (!lock) {
+      return;
+    }
+    await deleteLocalLockValue(lock.key, lock.token);
+    return;
+  }
   if (!authStateConnection || !lock) {
     return;
   }
@@ -373,6 +546,12 @@ function deserializeAuthState<T>(value: string | null): T | null {
 }
 
 async function clearSessionDir(clientId: string) {
+  if (LOCAL_MEMORY_REDIS_ENABLED) {
+    await deleteLocalStringValue(LOCAL_AUTH_CREDS_STORE, authCredsKey(clientId));
+    const prefix = `${authKeysPrefix(clientId)}:`;
+    await deleteLocalStringPrefix(LOCAL_AUTH_KEYS_STORE, prefix);
+    return;
+  }
   if (!authStateConnection) {
     return;
   }
@@ -395,6 +574,53 @@ async function clearSessionDir(clientId: string) {
 }
 
 async function useRedisAuthState(clientId: string) {
+  if (LOCAL_MEMORY_REDIS_ENABLED) {
+    const credsKey = authCredsKey(clientId);
+    const keyPrefix = authKeysPrefix(clientId);
+    const storedCreds = deserializeAuthState<any>(await getLocalStringValue(LOCAL_AUTH_CREDS_STORE, credsKey));
+    const creds = storedCreds || initAuthCreds();
+
+    return {
+      state: {
+        creds,
+        keys: {
+          get: async (type: string, ids: string[]) => {
+            const values: Record<string, any> = {};
+            for (const id of ids) {
+              const key = `${keyPrefix}:${type}:${id}`;
+              const storedValue = deserializeAuthState<any>(await getLocalStringValue(LOCAL_AUTH_KEYS_STORE, key));
+              if (type === "app-state-sync-key" && storedValue) {
+                values[id] = proto.Message.AppStateSyncKeyData.fromObject(storedValue);
+              } else {
+                values[id] = storedValue;
+              }
+            }
+            return values;
+          },
+          set: async (data: Record<string, Record<string, any>>) => {
+            await runLocalStoreTask(async () => {
+              const store = await readLocalStore<Record<string, string>>(LOCAL_AUTH_KEYS_STORE);
+              for (const category of Object.keys(data)) {
+                for (const id of Object.keys(data[category] || {})) {
+                  const value = data[category]?.[id];
+                  const key = `${keyPrefix}:${category}:${id}`;
+                  if (value) {
+                    store[key] = serializeAuthState(value);
+                  } else {
+                    delete store[key];
+                  }
+                }
+              }
+              await writeLocalStore(LOCAL_AUTH_KEYS_STORE, store);
+            });
+          },
+        },
+      },
+      saveCreds: async () => {
+        await setLocalStringValue(LOCAL_AUTH_CREDS_STORE, credsKey, serializeAuthState(creds));
+      },
+    };
+  }
   if (!authStateConnection) {
     throw new Error("WHATSAPP_QUEUE_REDIS_URL or REDIS_URL is required for stateless WhatsApp auth state");
   }
@@ -627,13 +853,9 @@ async function sendOutboundJob(job: OutboundJob) {
 
   try {
     if (job.kind === "ai_reply") {
-      const totalDelayMs = randomInt(5_000, 15_000);
-      const preTypingDelayMs = Math.max(totalDelayMs - 2_000, 0);
-      if (preTypingDelayMs > 0) {
-        await delay(preTypingDelayMs);
-      }
-      await activateTypingIndicator(state, job.jid, 4_000);
-      await delay(2_000);
+      const totalDelayMs = estimateHumanTypingDelayMs(job.text);
+      await activateTypingIndicator(state, job.jid, totalDelayMs);
+      await delay(totalDelayMs);
     }
     await state.socket.sendMessage(job.jid, { text: job.text });
     stopTypingIndicatorForJid(state, job.jid);
@@ -1119,11 +1341,22 @@ export function attachSocketServer(io: Server) {
 }
 
 export async function initializeWhatsApp(clientId: string, ownNumber?: string, options?: InitializeOptions) {
+  const state = getOrCreateState(clientId);
+  state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
+
+  if (!options?.forceNewSession) {
+    if (state.socket) {
+      return state;
+    }
+
+    if (state.bootPromise) {
+      await state.bootPromise;
+      return state;
+    }
+  }
+
   const authLock = await acquireAuthLock(clientId);
   try {
-    const state = getOrCreateState(clientId);
-    state.ownNumber = normalizePhone(ownNumber) || state.ownNumber;
-
     if (options?.forceNewSession) {
       await resetStateSession(state, { removeSession: true });
       state.lastError = null;

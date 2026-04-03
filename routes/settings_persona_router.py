@@ -41,6 +41,7 @@ def build_settings_persona_router(
 
     @router.post("/api/client/persona/generate", dependencies=[Depends(rate_limit_request)])
     async def generate_persona(payload: PersonaGeneratePayload, request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+        request.state.client_id = current_client["client_id"]
         await rate_limit_persona_generation_request(request)
         return await generate_persona_blueprint_from_website(validate_admin_text(payload.url, field_name="Website URL", max_length=1000) or "")
 

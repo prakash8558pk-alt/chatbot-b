@@ -3,9 +3,9 @@ from typing import Any
 
 from database import (
     get_ai_usage_summary_today,
-    get_client_billing_snapshot,
     get_runtime_settings_snapshot,
     log_ai_usage_event,
+    sync_client_billing_state,
 )
 from security import sanitize_text
 
@@ -48,7 +48,13 @@ async def ensure_ai_request_allowed(
     if bool(settings.get("GLOBAL_AI_STOP")):
         raise AiSystemMaintenanceError(SYSTEM_MAINTENANCE_MESSAGE)
 
-    billing = await get_client_billing_snapshot(client_id)
+    billing = await sync_client_billing_state(client_id)
+    if bool(billing.get("access_blocked")) or bool(billing.get("payment_required")):
+        plan_code = sanitize_text(billing.get("plan_code"), max_length=40) or "trial"
+        billing_status = sanitize_text(billing.get("billing_status"), max_length=40) or "payment_due"
+        raise AiDailyTokenLimitReachedError(
+            f"AI access is blocked for the {plan_code.upper()} workspace because billing is {billing_status.replace('_', ' ')}. Please upgrade or renew to continue."
+        )
     org_limit = int((billing.get("custom_limits") or {}).get("daily_ai_token_limit") or settings.get("GLOBAL_DAILY_AI_TOKEN_LIMIT") or 0)
     user_limit = int((billing.get("custom_limits") or {}).get("daily_ai_user_token_limit") or settings.get("GLOBAL_DAILY_AI_USER_TOKEN_LIMIT") or 0)
 

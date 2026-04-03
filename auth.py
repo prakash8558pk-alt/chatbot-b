@@ -2,16 +2,18 @@ import os
 import re
 import secrets
 import uuid
+import logging
+import ipaddress
 from datetime import datetime, timedelta, timezone
 from typing import Annotated, Any
 from urllib.parse import urlencode, urlparse
 
 import httpx
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from chat_memory import redis
 from redis_state import increment_counter
@@ -28,7 +30,10 @@ from database import (
     get_auth_failed_attempt_state,
     get_client_by_email,
     get_client_by_id,
+    get_latest_connected_whatsapp_client,
+    get_latest_client_with_leads,
     get_client_by_phone_number,
+    get_whatsapp_account,
     get_refresh_token_record,
     get_staff_invite_by_token,
     get_staff_permissions,
@@ -49,8 +54,10 @@ from database import (
     verify_super_admin_password,
 )
 from env_loader import load_backend_env
+from security import contains_blocked_query_pattern, contains_blocked_script_markup, sanitize_text
 
 load_backend_env()
+logger = logging.getLogger(__name__)
 
 DEFAULT_JWT_SECRET = "change-this-secret-in-production"
 JWT_SECRET = (
@@ -75,6 +82,14 @@ PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
 GOOGLE_CLIENT_ID = (os.getenv("GOOGLE_CLIENT_ID") or "").strip()
 GOOGLE_CLIENT_SECRET = (os.getenv("GOOGLE_CLIENT_SECRET") or "").strip()
 GOOGLE_OAUTH_SCOPE = "openid email profile"
+DEV_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+DEV_AUTH_BYPASS_HEADER = "x-dev-auth-bypass"
+DEV_AUTH_CLIENT_EMAIL = (os.getenv("DEV_LOCAL_CLIENT_EMAIL") or "dev-owner@trainingai.local").strip().lower()
+DEV_AUTH_SUPER_ADMIN_EMAIL = (
+    os.getenv("DEV_LOCAL_SUPER_ADMIN_EMAIL")
+    or os.getenv("SUPER_ADMIN_EMAIL")
+    or "dev-admin@trainingai.local"
+).strip().lower()
 
 ENVIRONMENT_NAME = (
     os.getenv("ENVIRONMENT")
@@ -83,25 +98,54 @@ ENVIRONMENT_NAME = (
     or ""
 ).strip().lower()
 IS_PRODUCTION_ENV = ENVIRONMENT_NAME in PRODUCTION_ENVIRONMENT_NAMES or os.getenv("RENDER") == "true"
+DEV_AUTH_BYPASS_ENABLED = (
+    not IS_PRODUCTION_ENV
+    and ENVIRONMENT_NAME == "development"
+    and str(os.getenv("DEV_AUTH_BYPASS_ENABLED", "true")).strip().lower() in {"1", "true", "yes", "on"}
+)
 
 if not JWT_SECRET or (IS_PRODUCTION_ENV and JWT_SECRET == DEFAULT_JWT_SECRET):
     raise RuntimeError("JWT_SECRET must be configured with a strong non-default value in production.")
 
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login")
-super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login")
+oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
+super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login", auto_error=False)
 password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
-class CheckPhonePayload(BaseModel):
+class SanitizedAuthPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _sanitize_payload(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            sanitized: dict[str, Any] = {}
+            sensitive_fields = {"password", "m_pin", "current_password", "current_m_pin", "refresh_token"}
+            for key, raw_item in value.items():
+                safe_key = sanitize_text(str(key), max_length=120) or ""
+                if isinstance(raw_item, str):
+                    if contains_blocked_query_pattern(raw_item) or contains_blocked_script_markup(raw_item):
+                        raise ValueError(f"Unsafe input detected in {safe_key or 'payload'}.")
+                    if safe_key in sensitive_fields:
+                        sanitized[safe_key] = raw_item.strip()
+                    else:
+                        sanitized[safe_key] = sanitize_text(raw_item, max_length=4000)
+                else:
+                    sanitized[safe_key] = raw_item
+            return sanitized
+        return value
+
+
+class CheckPhonePayload(SanitizedAuthPayload):
     phone_number: str
 
 
-class CheckAccountPayload(BaseModel):
+class CheckAccountPayload(SanitizedAuthPayload):
     phone_number: str | None = None
     email: str | None = None
 
 
-class RegisterPayload(BaseModel):
+class RegisterPayload(SanitizedAuthPayload):
     phone_number: str | None = None
     business_name: str | None = None
     name: str
@@ -110,7 +154,7 @@ class RegisterPayload(BaseModel):
     password: str
 
 
-class LoginPayload(BaseModel):
+class LoginPayload(SanitizedAuthPayload):
     phone_number: str | None = None
     m_pin: str | None = None
     email: str | None = None
@@ -126,7 +170,7 @@ class TokenResponse(BaseModel):
     auth_role: str = "client"
 
 
-class SuperAdminLoginPayload(BaseModel):
+class SuperAdminLoginPayload(SanitizedAuthPayload):
     email: str
     password: str
 
@@ -138,7 +182,7 @@ class SuperAdminTokenResponse(BaseModel):
     name: str
 
 
-class GoogleSetupPayload(BaseModel):
+class GoogleSetupPayload(SanitizedAuthPayload):
     name: str
     business_name: str
     phone_number: str | None = None
@@ -146,11 +190,11 @@ class GoogleSetupPayload(BaseModel):
     m_pin: str | None = None
 
 
-class RefreshTokenPayload(BaseModel):
+class RefreshTokenPayload(SanitizedAuthPayload):
     refresh_token: str
 
 
-class LogoutPayload(BaseModel):
+class LogoutPayload(SanitizedAuthPayload):
     refresh_token: str | None = None
 
 
@@ -178,6 +222,11 @@ def _client_failed_email_login_key(email: str) -> str:
     return f"auth:failed:client-email:{email}"
 
 
+def _client_failed_ip_login_key(ip_address: str | None) -> str | None:
+    safe_ip = sanitize_text(ip_address, max_length=128) or ""
+    return f"auth:failed:client-ip:{safe_ip}" if safe_ip else None
+
+
 def _parse_iso_datetime(value: str | None) -> datetime | None:
     candidate = (value or "").strip()
     if not candidate:
@@ -191,6 +240,122 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
+def _is_trusted_local_host(value: str | None) -> bool:
+    candidate = (value or "").strip().lower()
+    if not candidate:
+        return False
+    if candidate in DEV_LOCAL_HOSTS:
+        return True
+    if candidate.startswith("::ffff:"):
+        candidate = candidate.split("::ffff:", 1)[1].strip()
+        if candidate in DEV_LOCAL_HOSTS:
+            return True
+    try:
+        parsed = ipaddress.ip_address(candidate)
+    except ValueError:
+        return False
+    return parsed.is_loopback or parsed.is_private
+
+
+def _is_local_dev_bypass_request(request: Request, expected_scope: str) -> bool:
+    if not DEV_AUTH_BYPASS_ENABLED:
+        return False
+    scope_header = (request.headers.get(DEV_AUTH_BYPASS_HEADER) or "").strip().lower()
+    if scope_header != expected_scope:
+        return False
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if not _is_trusted_local_host(client_host):
+        return False
+    for header_name in ("origin", "referer"):
+        header_value = (request.headers.get(header_name) or "").strip()
+        if not header_value:
+            continue
+        parsed = urlparse(header_value)
+        if not _is_trusted_local_host(parsed.hostname):
+            return False
+    return True
+
+
+def _is_whatsapp_dev_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    path = (request.url.path or "").strip().lower()
+    if path.startswith("/api/client/whatsapp"):
+        return True
+    if path == "/api/auth/me":
+        referer = (request.headers.get("referer") or "").strip()
+        if referer:
+            parsed = urlparse(referer)
+            referer_path = (parsed.path or "").strip().lower()
+            if referer_path.startswith("/dashboard/whatsapp") or referer_path.startswith("/dashboard/settings/whatsapp"):
+                return True
+    return False
+
+
+def _is_leads_dev_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    path = (request.url.path or "").strip().lower()
+    if path.startswith("/api/client/leads"):
+        return True
+    if path == "/api/auth/me":
+        referer = (request.headers.get("referer") or "").strip()
+        if referer:
+            parsed = urlparse(referer)
+            referer_path = (parsed.path or "").strip().lower()
+            if referer_path.startswith("/dashboard/leads"):
+                return True
+    return False
+
+
+def _is_dashboard_home_dev_request(request: Request | None) -> bool:
+    if request is None:
+        return False
+    path = (request.url.path or "").strip().lower()
+    if path != "/api/auth/me":
+        return False
+    referer = (request.headers.get("referer") or "").strip()
+    if not referer:
+        return False
+    parsed = urlparse(referer)
+    referer_path = (parsed.path or "").strip().lower().rstrip("/")
+    return referer_path == "/dashboard"
+
+
+async def _resolve_dev_bypass_client(request: Request | None = None) -> dict[str, Any]:
+    client = await get_client_by_email(DEV_AUTH_CLIENT_EMAIL)
+    if not client:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Development auth bypass client is unavailable.")
+    if _is_whatsapp_dev_request(request):
+        whatsapp_account = await get_whatsapp_account(str(client.get("client_id") or ""))
+        client_has_connected_session = str((whatsapp_account or {}).get("connection_status") or "").strip().lower() == "connected"
+        if not client_has_connected_session:
+            connected_client = await get_latest_connected_whatsapp_client()
+            if connected_client:
+                client = connected_client
+    elif _is_leads_dev_request(request):
+        leads_client = await get_latest_client_with_leads()
+        if leads_client:
+            client = leads_client
+    elif _is_dashboard_home_dev_request(request):
+        connected_client = await get_latest_connected_whatsapp_client()
+        if connected_client:
+            client = connected_client
+        else:
+            leads_client = await get_latest_client_with_leads()
+            if leads_client:
+                client = leads_client
+    await ensure_client_billing(str(client.get("client_id") or ""))
+    return {**client, "auth_role": "client"}
+
+
+async def _resolve_dev_bypass_super_admin() -> dict[str, Any]:
+    admin = await get_super_admin_by_email(DEV_AUTH_SUPER_ADMIN_EMAIL)
+    if not admin:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Development super admin bypass is unavailable.")
+    return admin
+
+
 async def _ensure_not_locked(key: str, message: str) -> None:
     if redis is None:
         state = await get_auth_failed_attempt_state(key)
@@ -198,7 +363,15 @@ async def _ensure_not_locked(key: str, message: str) -> None:
         if locked_until is not None and locked_until > datetime.now(timezone.utc):
             raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
         return
-    attempts = await redis.get(key)
+    try:
+        attempts = await redis.get(key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auth lock check Redis fallback for %s: %s", key, exc)
+        state = await get_auth_failed_attempt_state(key)
+        locked_until = _parse_iso_datetime(str((state or {}).get("locked_until") or ""))
+        if locked_until is not None and locked_until > datetime.now(timezone.utc):
+            raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
+        return
     if attempts is not None and int(attempts) >= FAILED_AUTH_MAX_ATTEMPTS:
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=message)
 
@@ -211,14 +384,26 @@ async def _record_failed_auth_attempt(key: str) -> None:
             max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
         )
         return
-    await increment_counter(redis, key, ttl_seconds=FAILED_AUTH_WINDOW_SECONDS)
+    try:
+        await increment_counter(redis, key, ttl_seconds=FAILED_AUTH_WINDOW_SECONDS)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auth failure counter Redis fallback for %s: %s", key, exc)
+        await record_auth_failed_attempt(
+            key,
+            window_seconds=FAILED_AUTH_WINDOW_SECONDS,
+            max_attempts=FAILED_AUTH_MAX_ATTEMPTS,
+        )
 
 
 async def _clear_failed_auth_attempts(key: str) -> None:
     if redis is None:
         await clear_auth_failed_attempts(key)
         return
-    await redis.delete(key)
+    try:
+        await redis.delete(key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Auth failure clear Redis fallback for %s: %s", key, exc)
+        await clear_auth_failed_attempts(key)
 
 
 def _validate_phone_number(phone_number: str) -> str:
@@ -226,6 +411,20 @@ def _validate_phone_number(phone_number: str) -> str:
     if not normalized:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Phone number is required.")
     return normalized
+
+
+def _should_relax_local_login_lock(ip_address: str | None) -> bool:
+    return DEV_AUTH_BYPASS_ENABLED and _is_trusted_local_host(ip_address)
+
+
+async def _clear_local_login_lock_state(*keys: str | None) -> None:
+    if not DEV_AUTH_BYPASS_ENABLED:
+        return
+    for key in keys:
+        normalized_key = sanitize_text(key, max_length=255)
+        if not normalized_key:
+            continue
+        await _clear_failed_auth_attempts(normalized_key)
 
 
 def _validate_m_pin(m_pin: str) -> str:
@@ -1036,11 +1235,18 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
     phone_candidate = (payload.phone_number or "").strip()
     auth_role = "client"
     staff_user_id: str | None = None
+    failed_ip_key = _client_failed_ip_login_key(ip_address)
+    relax_local_lock = _should_relax_local_login_lock(ip_address)
 
     if email_candidate:
         email = _validate_email(payload.email)
         failed_key = _client_failed_email_login_key(email)
-        await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+        if relax_local_lock:
+            await _clear_local_login_lock_state(failed_key, failed_ip_key)
+        if not relax_local_lock:
+            await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+            if failed_ip_key:
+                await _ensure_not_locked(failed_ip_key, "Too many failed login attempts from this IP. Please wait and try again.")
         client = await get_client_by_email(email)
         staff_user = None
         auth_role = "client"
@@ -1062,7 +1268,10 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
                         auth_role = "staff"
                         staff_user_id = str(staff_user.get("id") or "")
         if not client or not is_valid:
-            await _record_failed_auth_attempt(failed_key)
+            if not relax_local_lock:
+                await _record_failed_auth_attempt(failed_key)
+                if failed_ip_key:
+                    await _record_failed_auth_attempt(failed_ip_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
         if auth_role == "client" and upgraded_password_hash:
             client = await update_client_auth_credentials(client["client_id"], password_hash=upgraded_password_hash) or client
@@ -1070,10 +1279,18 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
     elif phone_candidate:
         phone_number = _validate_phone_number(payload.phone_number or "")
         failed_key = _client_failed_login_key(phone_number)
-        await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+        if relax_local_lock:
+            await _clear_local_login_lock_state(failed_key, failed_ip_key)
+        if not relax_local_lock:
+            await _ensure_not_locked(failed_key, "Too many failed login attempts. Please wait and try again.")
+            if failed_ip_key:
+                await _ensure_not_locked(failed_ip_key, "Too many failed login attempts from this IP. Please wait and try again.")
         client = await get_client_by_phone_number(phone_number)
         if not client:
-            await _record_failed_auth_attempt(failed_key)
+            if not relax_local_lock:
+                await _record_failed_auth_attempt(failed_key)
+                if failed_ip_key:
+                    await _record_failed_auth_attempt(failed_ip_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
 
         password_candidate = (payload.password or "").strip()
@@ -1095,7 +1312,10 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
             is_valid, upgraded_m_pin_hash = _verify_m_pin(m_pin_candidate, client.get("m_pin_hash"))
 
         if not is_valid:
-            await _record_failed_auth_attempt(failed_key)
+            if not relax_local_lock:
+                await _record_failed_auth_attempt(failed_key)
+                if failed_ip_key:
+                    await _record_failed_auth_attempt(failed_ip_key)
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number, password, or M-PIN.")
         if (
             upgraded_password_hash
@@ -1113,7 +1333,10 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
     else:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Email or phone number is required.")
 
-    await _clear_failed_auth_attempts(failed_key)
+    if not relax_local_lock:
+        await _clear_failed_auth_attempts(failed_key)
+        if failed_ip_key:
+            await _clear_failed_auth_attempts(failed_ip_key)
     await ensure_client_billing(client["client_id"])
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     normalized_phone = normalize_phone_number(phone_number)
@@ -1211,8 +1434,19 @@ async def revoke_client_auth_access(client_id: str, *, revoke_reason: str = "cre
     return await revoke_client_auth_sessions(client_id, revoke_reason=revoke_reason)
 
 
-async def get_current_client(token: Annotated[str, Depends(oauth2_scheme)]) -> dict[str, Any]:
-    return await decode_access_token(token)
+async def get_current_client(
+    request: Request,
+    token: Annotated[str | None, Depends(oauth2_scheme)],
+) -> dict[str, Any]:
+    if token:
+        return await decode_access_token(token)
+    if _is_local_dev_bypass_request(request, "client"):
+        return await _resolve_dev_bypass_client(request)
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 async def get_current_client_by_id(client_id: str) -> dict[str, Any] | None:
@@ -1237,5 +1471,16 @@ async def login_super_admin(payload: SuperAdminLoginPayload) -> dict[str, str]:
     }
 
 
-async def get_current_super_admin(token: Annotated[str, Depends(super_admin_oauth2_scheme)]) -> dict[str, Any]:
-    return await decode_super_admin_access_token(token)
+async def get_current_super_admin(
+    request: Request,
+    token: Annotated[str | None, Depends(super_admin_oauth2_scheme)],
+) -> dict[str, Any]:
+    if token:
+        return await decode_super_admin_access_token(token)
+    if _is_local_dev_bypass_request(request, "super-admin"):
+        return await _resolve_dev_bypass_super_admin()
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Not authenticated.",
+        headers={"WWW-Authenticate": "Bearer"},
+    )

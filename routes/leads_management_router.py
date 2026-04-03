@@ -185,9 +185,17 @@ def build_leads_management_router(
         lead = find_lead(leads, lead_id)
         if not lead:
             raise HTTPException(status_code=404, detail="Lead not found.")
-        profile = await get_business_profile(current_client["client_id"])
-        if not profile:
-            raise HTTPException(status_code=400, detail="Business profile is not configured.")
+        profile = await get_business_profile(current_client["client_id"]) or {
+            "company_name": current_client.get("business_name") or current_client.get("name") or "Business",
+            "admin_name": current_client.get("name") or current_client.get("business_name") or "Business",
+            "support_email": current_client.get("email"),
+            "whatsapp_number": current_client.get("phone_number") or current_client.get("phone"),
+            "office_address": "",
+            "upi_id": "",
+            "bank_account_number": "",
+            "ifsc_code": "",
+            "qr_image_url": None,
+        }
         pdf_bytes = build_quote_pdf(profile, lead)
         return Response(
             content=pdf_bytes,

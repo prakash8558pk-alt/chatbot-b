@@ -1,5 +1,6 @@
 import os
 from hashlib import sha1
+import asyncio
 from datetime import datetime, timezone
 from typing import Any
 
@@ -187,6 +188,88 @@ def _resolve_incoming_message_key(
     return f"wa-fallback-{sha1(fingerprint.encode('utf-8')).hexdigest()}"
 
 
+async def _process_whatsapp_ai_reply(
+    *,
+    client_id: str,
+    normalized_phone: str,
+    message_id: str,
+    safe_message: str,
+    sender_name: str | None,
+) -> None:
+    await _trigger_whatsapp_typing(client_id, normalized_phone)
+
+    try:
+        result = await generate_ai_reply(
+            client_id=client_id,
+            session_id=f"whatsapp:{normalized_phone}",
+            user_message=safe_message,
+            page_url="whatsapp",
+        )
+        reply = _sanitize_whatsapp_message(result.get("reply"), field_name="WhatsApp AI reply") if result.get("reply") else ""
+        if not reply:
+            await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
+            return
+
+        try:
+            gateway_result = await call_whatsapp_gateway(
+                "POST",
+                "/api/whatsapp/manual-send",
+                json_body={
+                    "clientId": client_id,
+                    "phoneNumber": normalized_phone,
+                    "message": reply,
+                    "kind": "ai_reply",
+                    "messageId": f"ai:{client_id}:{normalized_phone}:{message_id}",
+                },
+            )
+        except HTTPException as exc:
+            await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
+            print(
+                "[WHATSAPP AI REPLY SEND FAILED]",
+                {
+                    "client_id": client_id,
+                    "phone_number": normalized_phone,
+                    "message_id": message_id,
+                    "status_code": exc.status_code,
+                    "detail": sanitize_text(str(exc.detail), max_length=300),
+                },
+                flush=True,
+            )
+            return
+
+        await append_whatsapp_message(
+            client_id,
+            normalized_phone,
+            direction="outgoing",
+            content=reply,
+            sender_name=sender_name or normalized_phone,
+            metadata={"sender_type": "ai"},
+        )
+        await mark_whatsapp_incoming_processed(client_id, normalized_phone, message_id)
+        print(
+            "[WHATSAPP AI REPLY SENT]",
+            {
+                "client_id": client_id,
+                "phone_number": normalized_phone,
+                "message_id": message_id,
+                "gateway": gateway_result,
+            },
+            flush=True,
+        )
+    except Exception as exc:
+        await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
+        print(
+            "[WHATSAPP AI BACKGROUND FAILED]",
+            {
+                "client_id": client_id,
+                "phone_number": normalized_phone,
+                "message_id": message_id,
+                "error": sanitize_text(str(exc), max_length=400),
+            },
+            flush=True,
+        )
+
+
 async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) -> dict:
     client_id = sanitize_text(payload.client_id, max_length=100) or ""
     normalized_phone = _normalize_phone(payload.phone_number)
@@ -261,50 +344,20 @@ async def _handle_incoming_whatsapp_message(payload: WhatsAppIncomingPayload) ->
             "message_id": message_id,
         }
 
-    await _trigger_whatsapp_typing(client_id, normalized_phone)
-
-    try:
-        result = await generate_ai_reply(
+    asyncio.create_task(
+        _process_whatsapp_ai_reply(
             client_id=client_id,
-            session_id=f"whatsapp:{normalized_phone}",
-            user_message=safe_message,
-            page_url="whatsapp",
+            normalized_phone=normalized_phone,
+            message_id=message_id,
+            safe_message=safe_message,
+            sender_name=sender_name,
         )
-        reply = _sanitize_whatsapp_message(result.get("reply"), field_name="WhatsApp AI reply") if result.get("reply") else ""
-        if not reply:
-            await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
-            return {"status": "stored_only", "reason": "empty_ai_reply", "message_id": message_id}
-
-        gateway_result = await call_whatsapp_gateway(
-            "POST",
-            "/api/whatsapp/manual-send",
-            json_body={
-                "clientId": client_id,
-                "phoneNumber": normalized_phone,
-                "message": reply,
-                "kind": "ai_reply",
-                "messageId": f"ai:{client_id}:{normalized_phone}:{message_id}",
-            },
-        )
-        await append_whatsapp_message(
-            client_id,
-            normalized_phone,
-            direction="outgoing",
-            content=reply,
-            sender_name=sender_name or normalized_phone,
-            metadata={"sender_type": "ai"},
-        )
-        await mark_whatsapp_incoming_processed(client_id, normalized_phone, message_id)
-    except Exception:
-        await release_whatsapp_incoming_processing(client_id, normalized_phone, message_id)
-        raise
-
+    )
     return {
-        "status": "replied",
+        "status": "processing_started",
         "bot_enabled": bot_enabled,
         "human_takeover_active": human_takeover_active,
         "message_id": message_id,
-        "gateway": gateway_result,
     }
 
 
@@ -430,6 +483,7 @@ async def send_client_whatsapp_manual_message(
         "metadata": {"sender_type": "human"},
     }
     takeover_until = created_at
+    bot_enabled = await _get_effective_whatsapp_bot_mode(current_client["client_id"], normalized_phone)
 
     try:
         message_item = await append_whatsapp_message(
@@ -444,11 +498,15 @@ async def send_client_whatsapp_manual_message(
                 "delivery_status": "pending",
             },
         )
-        takeover_until = await set_whatsapp_human_takeover(
-            current_client["client_id"],
-            normalized_phone,
-            ttl_seconds=HUMAN_TAKEOVER_SECONDS,
-        )
+        if bot_enabled:
+            await clear_whatsapp_human_takeover(current_client["client_id"], normalized_phone)
+            takeover_until = created_at
+        else:
+            takeover_until = await set_whatsapp_human_takeover(
+                current_client["client_id"],
+                normalized_phone,
+                ttl_seconds=HUMAN_TAKEOVER_SECONDS,
+            )
     except Exception as exc:
         persisted = False
         persistence_warning = sanitize_text(str(exc), max_length=500) or "Failed to persist WhatsApp send state."

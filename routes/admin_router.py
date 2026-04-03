@@ -24,6 +24,7 @@ from database import (
     get_site_branding_snapshot,
     get_staff_invite_by_id,
     get_staff_permissions,
+    grant_manual_subscription_override,
     list_all_client_accounts,
     list_staff_invites,
     list_staff_login_events,
@@ -83,6 +84,14 @@ class SuperAdminOverridePayload(BaseModel):
     custom_limits: dict[str, Any] | None = None
     assigned_discount: dict[str, Any] | None = None
     is_manual_override: bool = True
+
+
+class SuperAdminSubscriptionPayload(BaseModel):
+    plan_code: str = "scale"
+    duration_months: int = 1
+    lifetime: bool = False
+    complimentary: bool = False
+    reset_usage: bool = True
 
 
 def build_admin_router(
@@ -208,6 +217,27 @@ def build_admin_router(
             custom_limits=payload.custom_limits,
             assigned_discount=payload.assigned_discount,
             is_manual_override=payload.is_manual_override,
+        )
+        await invalidate_client_read_caches(client_id, phone_number=client.get("phone_number"), include_widget=True)
+        return {"client_id": client_id, "billing": billing}
+
+    @router.put("/api/super-admin/clients/{client_id}/subscription", dependencies=[Depends(rate_limit_request)])
+    async def super_admin_update_subscription(
+        client_id: str,
+        payload: SuperAdminSubscriptionPayload,
+        current_admin: dict = Depends(get_current_super_admin),
+    ) -> dict:
+        _ = current_admin
+        client = await get_client_by_id(client_id)
+        if not client:
+            raise HTTPException(status_code=404, detail="Client not found.")
+        billing = await grant_manual_subscription_override(
+            client_id,
+            plan_code=payload.plan_code,
+            duration_months=payload.duration_months,
+            lifetime=payload.lifetime,
+            complimentary=payload.complimentary,
+            reset_usage=payload.reset_usage,
         )
         await invalidate_client_read_caches(client_id, phone_number=client.get("phone_number"), include_widget=True)
         return {"client_id": client_id, "billing": billing}

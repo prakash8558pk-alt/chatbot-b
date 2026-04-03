@@ -215,9 +215,11 @@ def build_auth_router(
 
     @router.post("/api/auth/login", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
     async def login(payload: LoginPayload, request: Request) -> dict[str, str]:
+        forwarded_for = sanitize_text(request.headers.get("x-forwarded-for"), max_length=255) or ""
+        forwarded_ip = forwarded_for.split(",", 1)[0].strip() if forwarded_for else ""
         return await login_client(
             payload,
-            ip_address=sanitize_text(request.client.host if request.client else "", max_length=128) or None,
+            ip_address=forwarded_ip or sanitize_text(request.client.host if request.client else "", max_length=128) or None,
             user_agent=sanitize_text(request.headers.get("user-agent"), max_length=1000) or None,
         )
 

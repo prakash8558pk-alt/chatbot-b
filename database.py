@@ -3,6 +3,7 @@ import math
 import os
 import re
 import secrets
+import sqlite3
 import uuid
 import asyncio
 import hashlib
@@ -13,6 +14,7 @@ from typing import Any, Sequence
 from urllib.parse import urlsplit
 
 from env_loader import load_backend_env
+from logging_utils import get_logger, log_event, log_exception
 from passlib.context import CryptContext
 from security import anonymize_ip_address, sanitize_text, scrub_sensitive_data
 
@@ -22,22 +24,52 @@ except ImportError:
     libsql_client = None
 
 load_backend_env()
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = str(os.getenv(name, "1" if default else "0")).strip().lower()
+    return raw in {"1", "true", "yes", "on"}
 
 TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
 TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
 REMOTE_DB_TIMEOUT_SECONDS = float(os.getenv("REMOTE_DB_TIMEOUT_SECONDS", "12"))
+DB_SLOW_QUERY_THRESHOLD_MS = max(50, int(os.getenv("DB_SLOW_QUERY_THRESHOLD_MS", "400")))
+APP_ENVIRONMENT = (
+    os.getenv("ENVIRONMENT")
+    or os.getenv("APP_ENV")
+    or os.getenv("NODE_ENV")
+    or ""
+).strip().lower()
+IS_DEVELOPMENT_ENV = APP_ENVIRONMENT == "development"
+LOCAL_SQLITE_ENABLED = _env_flag("LOCAL_SQLITE_ENABLED", IS_DEVELOPMENT_ENV)
+LOCAL_SQLITE_PATH = os.getenv("LOCAL_SQLITE_PATH") or os.path.join(
+    os.path.dirname(__file__),
+    ".local",
+    "trainingai.dev.sqlite3",
+)
 
 DB_INIT_LOCK = Lock()
+LOCAL_DB_QUERY_LOCK = Lock()
 PDF_QUOTA_LOCKS_GUARD = Lock()
 PDF_QUOTA_LOCKS: dict[str, Lock] = {}
 AI_MESSAGE_LOCKS_GUARD = Lock()
 AI_MESSAGE_LOCKS: dict[str, Lock] = {}
 REMOTE_CLIENT = None
+LOCAL_SQLITE_CONNECTION: sqlite3.Connection | None = None
 SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["bcrypt"], deprecated="auto")
 DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "")
 DEFAULT_SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "")
 DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
+DEV_LOCAL_CLIENT_EMAIL = os.getenv("DEV_LOCAL_CLIENT_EMAIL", "dev-owner@trainingai.local")
+DEV_LOCAL_CLIENT_PHONE = os.getenv("DEV_LOCAL_CLIENT_PHONE", "+919999999999")
+DEV_LOCAL_CLIENT_NAME = os.getenv("DEV_LOCAL_CLIENT_NAME", "Local Dev Owner")
+DEV_LOCAL_CLIENT_BUSINESS = os.getenv("DEV_LOCAL_CLIENT_BUSINESS", "TrainingAI Local Workspace")
+DEV_LOCAL_CLIENT_PASSWORD = os.getenv("DEV_LOCAL_CLIENT_PASSWORD", "LocalDev@123")
+DEV_LOCAL_CLIENT_MPIN = os.getenv("DEV_LOCAL_CLIENT_MPIN", "123456")
+DEV_LOCAL_SUPER_ADMIN_EMAIL = os.getenv("DEV_LOCAL_SUPER_ADMIN_EMAIL", "dev-admin@trainingai.local")
+DEV_LOCAL_SUPER_ADMIN_PASSWORD = os.getenv("DEV_LOCAL_SUPER_ADMIN_PASSWORD", "LocalAdmin@123")
+DEV_LOCAL_SUPER_ADMIN_NAME = os.getenv("DEV_LOCAL_SUPER_ADMIN_NAME", "Local Super Admin")
 TRIAL_DAYS = 7
 PLAN_PRICES = {
     "trial": 0,
@@ -148,6 +180,109 @@ DEFAULT_PRICING_CATALOG = {
 class DatabaseExecutionError(RuntimeError):
     pass
 
+
+class _LocalSQLiteRow:
+    def __init__(self, mapping: dict[str, Any]):
+        self._mapping = mapping
+
+    def asdict(self) -> dict[str, Any]:
+        return dict(self._mapping)
+
+
+class _LocalSQLiteResult:
+    def __init__(
+        self,
+        *,
+        rows: list[dict[str, Any]] | None = None,
+        last_insert_rowid: int | None = None,
+        rows_affected: int = 0,
+    ) -> None:
+        self.rows = [_LocalSQLiteRow(row) for row in rows or []]
+        self.last_insert_rowid = last_insert_rowid
+        self.rows_affected = rows_affected
+
+
+def _coerce_local_sqlite_param(value: Any) -> Any:
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=True, default=str)
+    return value
+
+
+def _ensure_local_sqlite_connection_sync() -> sqlite3.Connection:
+    global LOCAL_SQLITE_CONNECTION
+    if LOCAL_SQLITE_CONNECTION is not None:
+        return LOCAL_SQLITE_CONNECTION
+    os.makedirs(os.path.dirname(LOCAL_SQLITE_PATH), exist_ok=True)
+    connection = sqlite3.connect(LOCAL_SQLITE_PATH, check_same_thread=False)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode = WAL")
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 5000")
+    LOCAL_SQLITE_CONNECTION = connection
+    return connection
+
+
+async def _ensure_local_sqlite_connection() -> sqlite3.Connection:
+    global LOCAL_SQLITE_CONNECTION
+    if LOCAL_SQLITE_CONNECTION is not None:
+        return LOCAL_SQLITE_CONNECTION
+    async with DB_INIT_LOCK:
+        if LOCAL_SQLITE_CONNECTION is not None:
+            return LOCAL_SQLITE_CONNECTION
+        return await asyncio.to_thread(_ensure_local_sqlite_connection_sync)
+
+
+def _execute_local_sqlite_sync(query: str, params: Sequence[Any]) -> _LocalSQLiteResult:
+    connection = _ensure_local_sqlite_connection_sync()
+    cursor = connection.execute(query, tuple(_coerce_local_sqlite_param(item) for item in params))
+    try:
+        rows = [dict(row) for row in cursor.fetchall()] if cursor.description else []
+        rows_affected = int(cursor.rowcount if cursor.rowcount is not None and cursor.rowcount >= 0 else 0)
+        last_insert_rowid = int(cursor.lastrowid or 0) or None
+        connection.commit()
+        return _LocalSQLiteResult(
+            rows=rows,
+            last_insert_rowid=last_insert_rowid,
+            rows_affected=rows_affected,
+        )
+    finally:
+        cursor.close()
+
+
+async def _local_execute(query: str, params: Sequence[Any] = ()) -> _LocalSQLiteResult:
+    await _ensure_local_sqlite_connection()
+    async with LOCAL_DB_QUERY_LOCK:
+        started_at = datetime.now(timezone.utc)
+        try:
+            result = await asyncio.to_thread(_execute_local_sqlite_sync, query, params)
+            duration_ms = max(int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000), 0)
+            if duration_ms >= DB_SLOW_QUERY_THRESHOLD_MS:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    "db_query_slow",
+                    backend="sqlite",
+                    duration_ms=duration_ms,
+                    query=_compact_query(query),
+                )
+            return result
+        except sqlite3.Error as exc:
+            error_message = str(exc).strip() or "Local SQLite query failed."
+            log_exception(
+                logger,
+                "db_query_failed",
+                exc,
+                backend="sqlite",
+                query=_compact_query(query),
+                params=scrub_sensitive_data(list(params), max_length=1000),
+                error=scrub_sensitive_data(error_message, max_length=1000),
+            )
+            raise DatabaseExecutionError(error_message) from exc
+
 CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "name"): "ALTER TABLE clients ADD COLUMN name TEXT",
     ("clients", "email"): "ALTER TABLE clients ADD COLUMN email TEXT",
@@ -159,6 +294,7 @@ CLIENT_COLUMN_MIGRATIONS = {
     ("clients", "crm_webhook_url"): "ALTER TABLE clients ADD COLUMN crm_webhook_url TEXT",
     ("clients", "google_sheets_webhook_url"): "ALTER TABLE clients ADD COLUMN google_sheets_webhook_url TEXT",
     ("clients", "widget_color"): "ALTER TABLE clients ADD COLUMN widget_color TEXT NOT NULL DEFAULT '#007bff'",
+    ("client_billing", "subscription_term_months"): "ALTER TABLE client_billing ADD COLUMN subscription_term_months INTEGER NOT NULL DEFAULT 0",
     ("clients", "widget_welcome_msg"): "ALTER TABLE clients ADD COLUMN widget_welcome_msg TEXT",
     ("clients", "tone"): "ALTER TABLE clients ADD COLUMN tone TEXT NOT NULL DEFAULT 'professional'",
     ("clients", "guardrails"): "ALTER TABLE clients ADD COLUMN guardrails TEXT",
@@ -325,13 +461,19 @@ def _merge_record_lists(
 
 async def _ensure_remote_client():
     global REMOTE_CLIENT
+    if LOCAL_SQLITE_ENABLED:
+        await _ensure_local_sqlite_connection()
+        return None
     if REMOTE_CLIENT is not None:
         return REMOTE_CLIENT
     async with DB_INIT_LOCK:
+        if LOCAL_SQLITE_ENABLED:
+            await _ensure_local_sqlite_connection()
+            return None
         if REMOTE_CLIENT is not None:
             return REMOTE_CLIENT
         if not TURSO_DATABASE_URL:
-            raise DatabaseExecutionError("TURSO_DATABASE_URL is required. Local SQLite fallback has been removed.")
+            raise DatabaseExecutionError("TURSO_DATABASE_URL is required when LOCAL_SQLITE_ENABLED is false.")
         if libsql_client is None:
             raise DatabaseExecutionError("libsql_client is required to connect to Turso.")
         REMOTE_CLIENT = libsql_client.create_client(
@@ -363,16 +505,33 @@ def _extract_remote_error_message(exc: Exception) -> str:
 
 
 async def _remote_execute(query: str, params: Sequence[Any] = ()):
+    if LOCAL_SQLITE_ENABLED:
+        return await _local_execute(query, params)
     remote_client = await _ensure_remote_client()
+    started_at = datetime.now(timezone.utc)
     try:
-        return await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+        result = await asyncio.wait_for(remote_client.execute(query, list(params)), timeout=REMOTE_DB_TIMEOUT_SECONDS)
+        duration_ms = max(int((datetime.now(timezone.utc) - started_at).total_seconds() * 1000), 0)
+        if duration_ms >= DB_SLOW_QUERY_THRESHOLD_MS:
+            log_event(
+                logger,
+                logging.WARNING,
+                "db_query_slow",
+                backend="turso",
+                duration_ms=duration_ms,
+                query=_compact_query(query),
+            )
+        return result
     except Exception as exc:
         error_message = _extract_remote_error_message(exc)
-        logger.error(
-            "Remote database query failed. query=%s params=%s error=%s",
-            _compact_query(query),
-            scrub_sensitive_data(list(params), max_length=1000),
-            scrub_sensitive_data(error_message, max_length=1000),
+        log_exception(
+            logger,
+            "db_query_failed",
+            exc,
+            backend="turso",
+            query=_compact_query(query),
+            params=scrub_sensitive_data(list(params), max_length=1000),
+            error=scrub_sensitive_data(error_message, max_length=1000),
         )
         raise DatabaseExecutionError(error_message) from exc
 
@@ -735,6 +894,13 @@ async def _migrate_clients_schema() -> None:
 
 
 async def init_db() -> None:
+    log_event(
+        logger,
+        logging.INFO,
+        "db_init_started",
+        backend="sqlite" if LOCAL_SQLITE_ENABLED else "turso",
+        local_sqlite_enabled=LOCAL_SQLITE_ENABLED,
+    )
     remote_client = await _ensure_remote_client()
     await execute(
         """
@@ -814,12 +980,6 @@ async def init_db() -> None:
     await _ensure_column("leads", "os_name")
     await _ensure_column("leads", "geo_location")
     await _ensure_column("leads", "time_on_site_seconds")
-    await _ensure_column("knowledge_chunks", "sop_title")
-    await _ensure_column("knowledge_chunks", "sop_category")
-    await _ensure_column("knowledge_chunks", "sop_priority")
-    await _ensure_column("knowledge_chunks", "sop_expires_at")
-    await _ensure_column("knowledge_chunks", "archived_at")
-    await _ensure_column("knowledge_chunks", "chunk_hash")
     await execute(
         """
         CREATE TABLE IF NOT EXISTS knowledge_sources (
@@ -847,6 +1007,12 @@ async def init_db() -> None:
         )
         """
     )
+    await _ensure_column("knowledge_chunks", "sop_title")
+    await _ensure_column("knowledge_chunks", "sop_category")
+    await _ensure_column("knowledge_chunks", "sop_priority")
+    await _ensure_column("knowledge_chunks", "sop_expires_at")
+    await _ensure_column("knowledge_chunks", "archived_at")
+    await _ensure_column("knowledge_chunks", "chunk_hash")
     await execute(
         """
         CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_client_created_at
@@ -1166,6 +1332,7 @@ async def init_db() -> None:
             client_id TEXT PRIMARY KEY,
             plan_code TEXT NOT NULL DEFAULT 'trial',
             billing_status TEXT NOT NULL DEFAULT 'trial_active',
+            subscription_term_months INTEGER NOT NULL DEFAULT 0,
             trial_started_at TEXT,
             trial_ends_at TEXT,
             current_period_start TEXT,
@@ -1204,12 +1371,17 @@ async def init_db() -> None:
     await _ensure_column("client_billing", "gateway_subscription_id")
     await _ensure_column("client_billing", "last_transaction_id")
     await _ensure_column("client_billing", "payment_gateway_used")
+    await _ensure_column("client_billing", "subscription_term_months")
+    await _ensure_column("client_billing", "is_manual_override")
+    await _ensure_column("client_billing", "custom_limits")
+    await _ensure_column("client_billing", "assigned_discount")
     reset_default_iso = _to_iso(_utc_now() + timedelta(days=PDF_QUOTA_RESET_DAYS))
     ai_reset_default_iso = _to_iso(_utc_now() + timedelta(days=AI_MESSAGE_RESET_DAYS))
     await execute(
         """
         UPDATE client_billing
         SET quota_reset_date = COALESCE(quota_reset_date, ?),
+            subscription_term_months = COALESCE(subscription_term_months, 0),
             monthly_text_limit = COALESCE(monthly_text_limit, ?),
             monthly_text_used = COALESCE(monthly_text_used, 0),
             monthly_ocr_limit = COALESCE(monthly_ocr_limit, ?),
@@ -1490,6 +1662,7 @@ async def init_db() -> None:
         password=DEFAULT_SUPER_ADMIN_PASSWORD,
         name=DEFAULT_SUPER_ADMIN_NAME,
     )
+    await ensure_local_development_seed_data()
     await ensure_client_uniqueness_constraints()
     await ensure_auth_security_indexes()
     await execute("CREATE INDEX IF NOT EXISTS idx_analytics_logs_client_created ON analytics_logs(client_id, created_at DESC)")
@@ -1503,6 +1676,13 @@ async def init_db() -> None:
     await execute("CREATE INDEX IF NOT EXISTS idx_system_error_logs_active ON system_error_logs(resolved_at, severity, last_seen_at DESC)")
     await execute("CREATE INDEX IF NOT EXISTS idx_system_error_logs_fingerprint ON system_error_logs(fingerprint, resolved_at)")
     await ensure_pricing_catalog()
+    log_event(
+        logger,
+        logging.INFO,
+        "db_init_completed",
+        backend="sqlite" if LOCAL_SQLITE_ENABLED else "turso",
+        local_sqlite_enabled=LOCAL_SQLITE_ENABLED,
+    )
 
 
 async def create_client(
@@ -1565,6 +1745,29 @@ async def create_client(
         raise ValueError("Unable to create client.")
     await ensure_client_billing(client["client_id"])
     return client
+
+
+async def ensure_local_development_seed_data() -> None:
+    if not LOCAL_SQLITE_ENABLED or not IS_DEVELOPMENT_ENV:
+        return
+
+    admin_email = DEFAULT_SUPER_ADMIN_EMAIL or DEV_LOCAL_SUPER_ADMIN_EMAIL
+    admin_password = DEFAULT_SUPER_ADMIN_PASSWORD or DEV_LOCAL_SUPER_ADMIN_PASSWORD
+    admin_name = DEFAULT_SUPER_ADMIN_NAME or DEV_LOCAL_SUPER_ADMIN_NAME
+    await ensure_super_admin_account(admin_email, admin_password, admin_name)
+
+    client = await get_client_by_email(DEV_LOCAL_CLIENT_EMAIL)
+    if client is None:
+        client = await create_client(
+            DEV_LOCAL_CLIENT_PHONE,
+            DEV_LOCAL_CLIENT_BUSINESS,
+            DEV_LOCAL_CLIENT_NAME,
+            SUPER_ADMIN_PASSWORD_CONTEXT.hash(DEV_LOCAL_CLIENT_MPIN),
+            email=DEV_LOCAL_CLIENT_EMAIL,
+            password_hash=SUPER_ADMIN_PASSWORD_CONTEXT.hash(DEV_LOCAL_CLIENT_PASSWORD),
+        )
+    if client:
+        await ensure_client_billing(str(client.get("client_id") or ""))
 
 
 async def get_client_by_phone_number(phone_number: str) -> dict[str, Any] | None:
@@ -1813,6 +2016,8 @@ def _normalize_custom_limits(value: Any) -> dict[str, Any]:
         "knowledge_pdf_limit",
         "deepsight_history_days",
         "team_seat_limit",
+        "daily_ai_token_limit",
+        "daily_ai_user_token_limit",
     ):
         if key in value:
             try:
@@ -1829,6 +2034,8 @@ def _normalize_custom_limits(value: Any) -> dict[str, Any]:
         "allow_custom_brand_name",
         "allow_custom_logo",
         "allow_custom_favicon",
+        "lifetime_access",
+        "bypass_persona_generation_limit",
     ):
         if key in value:
             normalized[key] = bool(value.get(key))
@@ -1932,10 +2139,16 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
     access_blocked = bool((row or {}).get("access_blocked"))
     payment_required = bool((row or {}).get("payment_required"))
     billing_status = sanitize_text((row or {}).get("billing_status"), max_length=50) or "trial_active"
-    active_until = current_period_end or trial_ends_at
+    custom_limits = _normalize_custom_limits((row or {}).get("custom_limits"))
+    assigned_discount = _normalize_assigned_discount((row or {}).get("assigned_discount"))
+    lifetime_access = bool(custom_limits.get("lifetime_access"))
+    active_until = None if lifetime_access else (current_period_end or trial_ends_at)
     if access_blocked:
         billing_status = "blocked"
         payment_required = True
+    elif lifetime_access:
+        billing_status = "active"
+        payment_required = False
     elif current_period_end and current_period_end >= now:
         billing_status = "active"
         payment_required = False
@@ -1949,10 +2162,9 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
     if active_until:
         days_remaining = max(0, math.ceil((active_until - now).total_seconds() / 86400))
     normalized_plan_code = _normalize_plan_code((row or {}).get("plan_code"))
-    custom_limits = _normalize_custom_limits((row or {}).get("custom_limits"))
-    assigned_discount = _normalize_assigned_discount((row or {}).get("assigned_discount"))
     return {
         "plan_code": normalized_plan_code,
+        "subscription_term_months": max(int((row or {}).get("subscription_term_months") or 0), 0),
         "billing_status": billing_status,
         "trial_started_at": (row or {}).get("trial_started_at"),
         "trial_ends_at": (row or {}).get("trial_ends_at"),
@@ -1965,6 +2177,7 @@ def _build_billing_snapshot(row: dict[str, Any] | None) -> dict[str, Any]:
         "last_payment_at": (row or {}).get("last_payment_at"),
         "days_remaining": days_remaining,
         "active_until": _to_iso(active_until),
+        "lifetime_access": lifetime_access,
         "plan_price_inr": PLAN_PRICES.get(normalized_plan_code, 0),
         "leads_limit": get_plan_leads_limit(normalized_plan_code),
         "monthly_text_limit": int((row or {}).get("monthly_text_limit") or PDF_MONTHLY_TEXT_LIMIT_DEFAULT),
@@ -2061,6 +2274,7 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
             client_id,
             plan_code,
             billing_status,
+            subscription_term_months,
             trial_started_at,
             trial_ends_at,
             monthly_text_limit,
@@ -2075,7 +2289,7 @@ async def ensure_client_billing(client_id: str) -> dict[str, Any]:
             approved_months,
             updated_at
         )
-        VALUES (?, 'trial', 'trial_active', ?, ?, ?, 0, ?, 0, ?, 0, ?, 0, 0, 0, CURRENT_TIMESTAMP)
+        VALUES (?, 'trial', 'trial_active', 0, ?, ?, ?, 0, ?, 0, ?, 0, ?, 0, 0, 0, CURRENT_TIMESTAMP)
         """,
         (
             client_id,
@@ -2300,14 +2514,116 @@ async def activate_paid_plan(client_id: str, plan_code: str, months: int) -> dic
     await execute(
         """
         UPDATE client_billing
-        SET plan_code = ?, billing_status = 'active', current_period_start = ?, current_period_end = ?, payment_required = 0,
+        SET plan_code = ?, billing_status = 'active', subscription_term_months = ?, current_period_start = ?, current_period_end = ?, payment_required = 0,
             access_blocked = 0, blocked_reason = NULL, approved_months = ?, last_payment_at = ?, updated_at = CURRENT_TIMESTAMP
         WHERE client_id = ?
         """,
-        (safe_plan_code, _to_iso(now), _to_iso(next_end), safe_months, _to_iso(now), client_id),
+        (safe_plan_code, safe_months, _to_iso(now), _to_iso(next_end), safe_months, _to_iso(now), client_id),
     )
     await update_subscription_status(client_id, safe_plan_code)
     return await sync_client_billing_state(client_id)
+
+
+def _build_manual_subscription_limits(existing: dict[str, Any] | None = None) -> dict[str, Any]:
+    current = _normalize_custom_limits(existing)
+    return {
+        **current,
+        "ai_message_limit": max(int(current.get("ai_message_limit") or 0), 1_000_000),
+        "knowledge_website_limit": max(int(current.get("knowledge_website_limit") or 0), 100_000),
+        "knowledge_pdf_limit": max(int(current.get("knowledge_pdf_limit") or 0), 100_000),
+        "deepsight_history_days": max(int(current.get("deepsight_history_days") or 0), 3650),
+        "team_seat_limit": max(int(current.get("team_seat_limit") or 0), 100_000),
+        "daily_ai_token_limit": max(int(current.get("daily_ai_token_limit") or 0), 5_000_000),
+        "daily_ai_user_token_limit": max(int(current.get("daily_ai_user_token_limit") or 0), 1_000_000),
+        "allow_live_realtime_view": True,
+        "allow_seo_scanner": True,
+        "allow_live_chat_takeover": True,
+        "allow_crm_integrations": True,
+        "allow_webhooks": True,
+        "allow_api_integrations": True,
+        "allow_custom_brand_name": True,
+        "allow_custom_logo": True,
+        "allow_custom_favicon": True,
+        "bypass_persona_generation_limit": True,
+    }
+
+
+async def grant_manual_subscription_override(
+    client_id: str,
+    *,
+    plan_code: str,
+    duration_months: int = 1,
+    lifetime: bool = False,
+    complimentary: bool = False,
+    reset_usage: bool = True,
+) -> dict[str, Any]:
+    safe_client_id = _normalize_text(client_id, max_length=100) or ""
+    if not safe_client_id:
+        raise ValueError("Client id is required.")
+    await ensure_client_billing(safe_client_id)
+    current = await get_client_billing(safe_client_id)
+    safe_plan_code = _normalize_plan_code(plan_code)
+    safe_duration = max(int(duration_months or 1), 1)
+    now = _utc_now()
+    current_limits = _normalize_custom_limits((current or {}).get("custom_limits"))
+    custom_limits = _build_manual_subscription_limits(current_limits)
+    custom_limits["lifetime_access"] = bool(lifetime)
+    assigned_discount = _normalize_assigned_discount((current or {}).get("assigned_discount"))
+    if complimentary:
+        assigned_discount = {
+            "enabled": True,
+            "type": "percent",
+            "value": 100,
+            "label": "Super Admin Complimentary",
+            "duration_months": 12 if lifetime else safe_duration,
+        }
+    current_period_end = None if lifetime else _to_iso(now + timedelta(days=30 * safe_duration))
+    approved_months = 9999 if lifetime else safe_duration
+    ai_reset_date = _to_iso(now + timedelta(days=AI_MESSAGE_RESET_DAYS))
+    quota_reset_date = _to_iso(now + timedelta(days=PDF_QUOTA_RESET_DAYS))
+    await execute(
+        """
+        UPDATE client_billing
+        SET plan_code = ?,
+            billing_status = 'active',
+            subscription_term_months = ?,
+            current_period_start = ?,
+            current_period_end = ?,
+            payment_required = 0,
+            access_blocked = 0,
+            blocked_reason = NULL,
+            approved_months = ?,
+            last_payment_at = ?,
+            is_manual_override = 1,
+            custom_limits = ?,
+            assigned_discount = ?,
+            ai_message_count = ?,
+            ai_message_reset_date = ?,
+            monthly_text_used = ?,
+            monthly_ocr_used = ?,
+            quota_reset_date = ?,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE client_id = ?
+        """,
+        (
+            safe_plan_code,
+            0 if lifetime else safe_duration,
+            _to_iso(now),
+            current_period_end,
+            approved_months,
+            _to_iso(now),
+            json.dumps(custom_limits, ensure_ascii=True),
+            json.dumps(assigned_discount, ensure_ascii=True),
+            0 if reset_usage else int((current or {}).get("ai_message_count") or 0),
+            ai_reset_date,
+            0 if reset_usage else int((current or {}).get("monthly_text_used") or 0),
+            0 if reset_usage else int((current or {}).get("monthly_ocr_used") or 0),
+            quota_reset_date,
+            safe_client_id,
+        ),
+    )
+    await update_subscription_status(safe_client_id, safe_plan_code)
+    return await sync_client_billing_state(safe_client_id)
 
 
 async def update_client_payment_gateway_state(
@@ -2364,6 +2680,7 @@ async def apply_client_billing_overrides(
         """
         UPDATE client_billing
         SET plan_code = ?,
+            subscription_term_months = ?,
             current_period_end = ?,
             custom_limits = ?,
             assigned_discount = ?,
@@ -2373,6 +2690,7 @@ async def apply_client_billing_overrides(
         """,
         (
             effective_plan_code,
+            max(int((current or {}).get("subscription_term_months") or 0), 0),
             next_period_end,
             json.dumps(normalized_custom_limits, ensure_ascii=True),
             json.dumps(normalized_discount, ensure_ascii=True),
@@ -3650,6 +3968,31 @@ async def list_recent_widget_uploads(client_id: str, session_id: str, limit: int
 
 async def get_whatsapp_account(client_id: str) -> dict[str, Any] | None:
     return await fetch_one("SELECT * FROM whatsapp_accounts WHERE client_id = ?", (client_id,))
+
+
+async def get_latest_connected_whatsapp_client() -> dict[str, Any] | None:
+    return await fetch_one(
+        """
+        SELECT clients.*
+        FROM whatsapp_accounts
+        JOIN clients ON clients.client_id = whatsapp_accounts.client_id
+        WHERE lower(whatsapp_accounts.connection_status) = 'connected'
+        ORDER BY datetime(whatsapp_accounts.updated_at) DESC, whatsapp_accounts.updated_at DESC
+        LIMIT 1
+        """
+    )
+
+
+async def get_latest_client_with_leads() -> dict[str, Any] | None:
+    return await fetch_one(
+        """
+        SELECT clients.*
+        FROM leads
+        JOIN clients ON clients.client_id = leads.client_id
+        ORDER BY datetime(COALESCE(leads.updated_at, leads.created_at)) DESC, leads.created_at DESC
+        LIMIT 1
+        """
+    )
 
 
 async def upsert_whatsapp_account(
@@ -6460,11 +6803,16 @@ async def update_lead_crm_fields(client_id: str, lead_id: str, *, lead_status: s
 
 
 async def close_database_resources() -> None:
-    global REMOTE_CLIENT
-    if REMOTE_CLIENT is None:
-        return
-    try:
-        await asyncio.wait_for(REMOTE_CLIENT.close(), timeout=5)
-    except Exception:
-        logger.exception("Closing remote database resources failed.")
-    REMOTE_CLIENT = None
+    global REMOTE_CLIENT, LOCAL_SQLITE_CONNECTION
+    if REMOTE_CLIENT is not None:
+        try:
+            await asyncio.wait_for(REMOTE_CLIENT.close(), timeout=5)
+        except Exception:
+            logger.exception("Closing remote database resources failed.")
+        REMOTE_CLIENT = None
+    if LOCAL_SQLITE_CONNECTION is not None:
+        try:
+            await asyncio.to_thread(LOCAL_SQLITE_CONNECTION.close)
+        except Exception:
+            logger.exception("Closing local SQLite resources failed.")
+        LOCAL_SQLITE_CONNECTION = None
