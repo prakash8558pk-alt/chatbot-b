@@ -2739,59 +2739,83 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             body_text = _clean_scraped_text(soup.get_text(" ", strip=True), max_length=24000)
             if not body_text:
                 raise HTTPException(status_code=400, detail="No usable text content was found on that page.")
-
-            schema_items = _extract_json_ld(soup)
-            og_type = _extract_meta_og_type(soup)
-            category = _detect_category(soup, schema_items, og_type, body_text)
-            primary_header_footer = _collect_header_footer_context(soup, final_url)
-            structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, primary_header_footer)
-
-            candidate_pages = _discover_priority_pages(soup, final_url, final_domain)
             page_snapshots: list[dict[str, object]] = []
-            primary_snapshot = _persona_build_page_snapshot("home", final_url, soup)
-            page_snapshots.append(primary_snapshot)
-            seen_snapshot_urls = {final_url.rstrip("/")}
-            page_tasks: list[tuple[str, str, asyncio.Task[dict[str, object] | None]]] = []
-            for page_label, page_url in candidate_pages:
-                if page_url.rstrip("/") in seen_snapshot_urls:
-                    continue
-                page_tasks.append(
-                    (
-                        page_label,
-                        page_url,
-                        asyncio.create_task(_persona_fetch_page_snapshot(http_client, page_label, page_url, final_domain)),
-                    )
-                )
-                if len(page_tasks) + len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
-                    break
+            debug_warnings: list[str] = []
+            try:
+                schema_items = _extract_json_ld(soup)
+                og_type = _extract_meta_og_type(soup)
+                category = _detect_category(soup, schema_items, og_type, body_text)
+                primary_header_footer = _collect_header_footer_context(soup, final_url)
+                structured_text = await _build_structured_knowledge(category, soup, schema_items, final_url, primary_header_footer)
 
-            if page_tasks:
-                fetch_results = await asyncio.gather(*(task for _, _, task in page_tasks), return_exceptions=True)
-                for (_, page_url, _), result in zip(page_tasks, fetch_results, strict=False):
-                    if isinstance(result, Exception) or result is None:
+                candidate_pages = _discover_priority_pages(soup, final_url, final_domain)
+                primary_snapshot = _persona_build_page_snapshot("home", final_url, soup)
+                page_snapshots.append(primary_snapshot)
+                seen_snapshot_urls = {final_url.rstrip("/")}
+                page_tasks: list[tuple[str, str, asyncio.Task[dict[str, object] | None]]] = []
+                for page_label, page_url in candidate_pages:
+                    if page_url.rstrip("/") in seen_snapshot_urls:
                         continue
-                    snapshot_url = str(result.get("url") or page_url).rstrip("/")
-                    if snapshot_url in seen_snapshot_urls:
-                        continue
-                    page_snapshots.append(result)
-                    seen_snapshot_urls.add(snapshot_url)
-                    if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
+                    page_tasks.append(
+                        (
+                            page_label,
+                            page_url,
+                            asyncio.create_task(_persona_fetch_page_snapshot(http_client, page_label, page_url, final_domain)),
+                        )
+                    )
+                    if len(page_tasks) + len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
                         break
 
-            contact_block = _persona_collect_contact_block(page_snapshots, body_text, primary_header_footer, soup)
-            combined_context = _persona_merge_context_blocks(
-                [
-                    _persona_compact_page_context(
-                        [
-                            f"Website title: {title}",
-                            f"Detected category: {category}",
-                            structured_text,
-                        ]
-                    ),
-                    contact_block,
-                    *[str(snapshot.get("context") or "") for snapshot in page_snapshots],
-                ]
-            )
+                if page_tasks:
+                    fetch_results = await asyncio.gather(*(task for _, _, task in page_tasks), return_exceptions=True)
+                    for (_, page_url, _), result in zip(page_tasks, fetch_results, strict=False):
+                        if isinstance(result, Exception) or result is None:
+                            continue
+                        snapshot_url = str(result.get("url") or page_url).rstrip("/")
+                        if snapshot_url in seen_snapshot_urls:
+                            continue
+                        page_snapshots.append(result)
+                        seen_snapshot_urls.add(snapshot_url)
+                        if len(page_snapshots) >= DEEP_SCAN_PAGE_LIMIT:
+                            break
+
+                contact_block = _persona_collect_contact_block(page_snapshots, body_text, primary_header_footer, soup)
+                combined_context = _persona_merge_context_blocks(
+                    [
+                        _persona_compact_page_context(
+                            [
+                                f"Website title: {title}",
+                                f"Detected category: {category}",
+                                structured_text,
+                            ]
+                        ),
+                        contact_block,
+                        *[str(snapshot.get("context") or "") for snapshot in page_snapshots],
+                    ]
+                )
+            except Exception:
+                debug_warnings.append("Deep scan fallback mode activated.")
+                category = "general"
+                combined_context = _persona_merge_context_blocks(
+                    [
+                        _persona_compact_page_context(
+                            [
+                                f"Website title: {title}",
+                                f"Primary domain: {final_domain}",
+                                body_text[:8000],
+                            ]
+                        )
+                    ]
+                )
+                if not page_snapshots:
+                    page_snapshots.append(
+                        {
+                            "label": "home",
+                            "url": final_url,
+                            "context": _persona_compact_page_context([body_text[:1500]]),
+                        }
+                    )
+
             brand_name = _extract_brand_name(title, final_domain)
             niche = _persona_infer_niche(combined_context)
             base_structure = _persona_build_structure(brand_name, niche, combined_context)
@@ -2828,7 +2852,9 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             debug_payload = _persona_build_debug(title, niche, structured_persona, page_snapshots)
             debug_payload["cache_hit"] = False
             debug_payload["timeout_budget_seconds"] = DEEP_SCAN_TIMEOUT_SECONDS
-            debug_payload["contact_block_present"] = bool(contact_block)
+            debug_payload["contact_block_present"] = "Phone Numbers:" in combined_context or "Emails:" in combined_context
+            if debug_warnings:
+                debug_payload["warnings"] = debug_warnings
 
             result = {
                 "system_prompt": instructions,

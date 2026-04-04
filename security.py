@@ -240,7 +240,25 @@ async def _get_window_rate_limit_count(identifier: str, *, window_seconds: int) 
             return 0
         return int(row.get("hit_count") or 0)
     key = f"ratelimit:{identifier}:{window_seconds}"
-    value = await redis.get(key)
+    try:
+        value = await redis.get(key)
+    except Exception:
+        logger.exception("Window rate-limit read failed for %s; falling back to database counter.", identifier)
+        from database import fetch_one
+
+        row = await fetch_one("SELECT * FROM request_rate_limits WHERE scope_key = ?", (identifier,))
+        if not row:
+            return 0
+        expires_at_raw = str(row.get("window_expires_at") or "").strip()
+        try:
+            expires_at = datetime.fromisoformat(expires_at_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return 0
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        if expires_at <= datetime.now(timezone.utc):
+            return 0
+        return int(row.get("hit_count") or 0)
     try:
         return int(value or 0)
     except (TypeError, ValueError):
@@ -253,8 +271,14 @@ async def _consume_window_rate_limit(identifier: str, *, window_seconds: int) ->
 
         return int(await increment_rate_limit_counter(identifier, window_seconds=window_seconds))
     key = f"ratelimit:{identifier}:{window_seconds}"
-    count = await increment_counter(redis, key, ttl_seconds=window_seconds)
-    return int(count)
+    try:
+        count = await increment_counter(redis, key, ttl_seconds=window_seconds)
+        return int(count)
+    except Exception:
+        logger.exception("Window rate-limit increment failed for %s; falling back to database counter.", identifier)
+        from database import increment_rate_limit_counter
+
+        return int(await increment_rate_limit_counter(identifier, window_seconds=window_seconds))
 
 
 async def rate_limit_persona_generation_request(request: Request) -> None:
