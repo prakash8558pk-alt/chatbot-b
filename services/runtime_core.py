@@ -3054,6 +3054,8 @@ app.include_router(
         invalidate_client_read_caches=_invalidate_client_read_caches,
         create_settings_audit_entry=_create_settings_audit_entry,
         apply_client_account_settings=_apply_client_account_settings,
+        cache_key_client_me=_cache_key_client_me,
+        get_or_set_json_cache_distributed=_get_or_set_json_cache_distributed,
         revoke_client_auth_access=revoke_client_auth_access,
         set_cache_value=set_cache_value,
         delete_cache_value=delete_cache_value,

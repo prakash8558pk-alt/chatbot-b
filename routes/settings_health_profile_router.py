@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 
 def build_settings_health_profile_router(
@@ -25,30 +25,54 @@ def build_settings_health_profile_router(
     invalidate_client_read_caches,
     create_settings_audit_entry,
     serialize_client,
+    cache_key_client_me,
+    get_or_set_json_cache_distributed,
     apply_client_account_settings,
     revoke_client_auth_access,
 ):
     router = APIRouter()
 
-    @router.get("/api/client/settings/health", dependencies=[Depends(rate_limit_request)])
-    async def get_settings_health(current_client: dict = Depends(get_current_client)) -> dict:
+    async def build_settings_health_item(current_client: dict) -> dict:
         whatsapp_account = await get_whatsapp_account(current_client["client_id"])
         return {
-            "item": {
-                "startup_ready": startup_ready.is_set(),
-                "startup_error": validate_admin_text(get_startup_error(), field_name="Startup error", max_length=300) or None,
-                "redis_configured": chat_memory_redis is not None,
-                "realtime_backend": get_realtime_mode(),
-                "scheduler_running": scheduler.running,
-                "crm_delivery": get_crm_delivery_stats(),
-                "knowledge_sync": get_knowledge_sync_stats(),
-                "whatsapp_connected": bool(
-                    whatsapp_account
-                    and (validate_admin_text(whatsapp_account.get("connection_status"), field_name="WA status", max_length=40) or "").lower() == "connected"
-                ),
-                "checked_at": datetime.now(timezone.utc).isoformat(),
-            }
+            "startup_ready": startup_ready.is_set(),
+            "startup_error": validate_admin_text(get_startup_error(), field_name="Startup error", max_length=300) or None,
+            "redis_configured": chat_memory_redis is not None,
+            "realtime_backend": get_realtime_mode(),
+            "scheduler_running": scheduler.running,
+            "crm_delivery": get_crm_delivery_stats(),
+            "knowledge_sync": get_knowledge_sync_stats(),
+            "whatsapp_connected": bool(
+                whatsapp_account
+                and (validate_admin_text(whatsapp_account.get("connection_status"), field_name="WA status", max_length=40) or "").lower() == "connected"
+            ),
+            "checked_at": datetime.now(timezone.utc).isoformat(),
         }
+
+    @router.get("/api/client/settings/bootstrap", dependencies=[Depends(rate_limit_request)])
+    async def get_settings_bootstrap(
+        include_health: bool = Query(False),
+        current_client: dict = Depends(get_current_client),
+    ) -> dict:
+        client_id = current_client["client_id"]
+
+        async def load_client() -> dict:
+            return await serialize_client(current_client)
+
+        client_payload = await get_or_set_json_cache_distributed(
+            cache_key_client_me(client_id),
+            60,
+            load_client,
+            lock_timeout_ms=5000,
+        )
+        item = {"client": client_payload}
+        if include_health:
+            item["health"] = await build_settings_health_item(current_client)
+        return item
+
+    @router.get("/api/client/settings/health", dependencies=[Depends(rate_limit_request)])
+    async def get_settings_health(current_client: dict = Depends(get_current_client)) -> dict:
+        return {"item": await build_settings_health_item(current_client)}
 
     @router.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
     async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:

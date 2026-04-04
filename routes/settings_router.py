@@ -32,6 +32,8 @@ def build_settings_router(**deps):
             invalidate_client_read_caches=deps["invalidate_client_read_caches"],
             create_settings_audit_entry=deps["create_settings_audit_entry"],
             serialize_client=deps["serialize_client"],
+            cache_key_client_me=deps["cache_key_client_me"],
+            get_or_set_json_cache_distributed=deps["get_or_set_json_cache_distributed"],
             apply_client_account_settings=deps["apply_client_account_settings"],
             revoke_client_auth_access=deps["revoke_client_auth_access"],
         )
