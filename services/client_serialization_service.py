@@ -58,7 +58,7 @@ async def serialize_client(
         "phone_number": phone_number,
         "auth_setup_required": client_auth_setup_required(client),
         "has_password": bool(client.get("password_hash")),
-        "has_m_pin": bool(client.get("m_pin_hash")) and bool(phone_number),
+        "has_m_pin": False,
         "settings_revision": client_revision,
         "integrations_revision": client_revision,
         "widget_revision": widget_revision,

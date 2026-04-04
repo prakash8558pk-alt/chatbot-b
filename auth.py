@@ -150,14 +150,12 @@ class RegisterPayload(SanitizedAuthPayload):
     phone_number: str | None = None
     business_name: str | None = None
     name: str
-    m_pin: str
     email: str
     password: str
 
 
 class LoginPayload(SanitizedAuthPayload):
     phone_number: str | None = None
-    m_pin: str | None = None
     email: str | None = None
     password: str | None = None
 
@@ -188,7 +186,6 @@ class GoogleSetupPayload(SanitizedAuthPayload):
     business_name: str
     phone_number: str | None = None
     password: str | None = None
-    m_pin: str | None = None
 
 
 class RefreshTokenPayload(SanitizedAuthPayload):
@@ -966,14 +963,14 @@ async def check_account_exists(payload: CheckAccountPayload) -> dict[str, Any]:
             return {
                 "exists": bool(cached["exists"]),
                 "method": "phone",
-                "login_method": "m_pin",
+                "login_method": "password",
             }
 
         exists = await get_client_by_phone_number(phone_number) is not None
         result = {
             "exists": exists,
             "method": "phone",
-            "login_method": "m_pin",
+            "login_method": "password",
         }
         await set_json_cache(_phone_cache_key(phone_number), {"exists": exists}, AUTH_CACHE_TTL_SECONDS)
         return result
@@ -1014,13 +1011,12 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
 
     password_hash = _hash_password(payload.password)
-    m_pin_hash = _hash_m_pin(payload.m_pin)
 
     client = await create_client(
         phone_number=phone_number,
         business_name=(payload.business_name or name).strip(),
         name=name,
-        m_pin_hash=m_pin_hash,
+        m_pin_hash=_build_shadow_m_pin_hash(),
         email=email,
         password_hash=password_hash,
     )
@@ -1043,8 +1039,7 @@ def client_auth_setup_required(client: dict[str, Any]) -> bool:
     phone_number = str(client.get("phone_number") or "").strip()
     has_real_phone = bool(phone_number) and not phone_number.startswith("email:")
     has_password = bool(client.get("password_hash"))
-    has_m_pin = bool(client.get("m_pin_hash")) and has_real_phone
-    return (not has_real_phone) and (not has_password) and (not has_m_pin)
+    return (not has_real_phone) and (not has_password)
 
 
 async def complete_google_client_setup(current_client: dict[str, Any], payload: GoogleSetupPayload) -> dict[str, str]:
@@ -1057,22 +1052,20 @@ async def complete_google_client_setup(current_client: dict[str, Any], payload: 
 
     normalized_phone: str | None = None
     password_hash: str | None = None
-    m_pin_hash: str | None = None
 
     if (payload.phone_number or "").strip():
         normalized_phone = _validate_phone_number(payload.phone_number or "")
         existing_client = await get_client_by_phone_number(normalized_phone)
         if existing_client and existing_client.get("client_id") != current_client.get("client_id"):
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
-        m_pin_hash = _hash_m_pin(payload.m_pin or "")
 
     if (payload.password or "").strip():
         password_hash = _hash_password(payload.password or "")
 
-    if not password_hash and not m_pin_hash:
+    if not password_hash:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Set a password or add mobile number with a 6-digit M-PIN to finish setup.",
+            detail="Set a password to finish setup.",
         )
 
     updated_client = await complete_client_auth_setup(
@@ -1081,7 +1074,7 @@ async def complete_google_client_setup(current_client: dict[str, Any], payload: 
         business_name=business_name,
         phone_number=normalized_phone,
         password_hash=password_hash,
-        m_pin_hash=m_pin_hash,
+        m_pin_hash=None,
     )
     if not updated_client:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found.")
@@ -1352,13 +1345,11 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
                 await _record_failed_auth_attempt(failed_key)
                 if failed_ip_key:
                     await _record_failed_auth_attempt(failed_ip_key)
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or M-PIN.")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or password.")
 
         password_candidate = (payload.password or "").strip()
-        m_pin_candidate = (payload.m_pin or "").strip()
         is_valid = False
         upgraded_password_hash: str | None = None
-        upgraded_m_pin_hash: str | None = None
 
         if password_candidate and client.get("password_hash"):
             try:
@@ -1366,21 +1357,14 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
             except HTTPException:
                 is_valid = False
 
-        if not is_valid and password_candidate and MPIN_REGEX.fullmatch(password_candidate):
-            is_valid, upgraded_m_pin_hash = _verify_m_pin(password_candidate, client.get("m_pin_hash"))
-
-        if not is_valid and m_pin_candidate:
-            is_valid, upgraded_m_pin_hash = _verify_m_pin(m_pin_candidate, client.get("m_pin_hash"))
-
         if not is_valid:
             if not relax_local_lock:
                 await _record_failed_auth_attempt(failed_key)
                 if failed_ip_key:
                     await _record_failed_auth_attempt(failed_ip_key)
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number, password, or M-PIN.")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid phone number or password.")
         if (
             upgraded_password_hash
-            or upgraded_m_pin_hash
             or str(client.get("phone_number") or "").strip() != phone_number
         ):
             client = (
@@ -1388,7 +1372,6 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
                     client["client_id"],
                     phone_number=phone_number,
                     password_hash=upgraded_password_hash,
-                    m_pin_hash=upgraded_m_pin_hash,
                 )
             ) or client
     else:
