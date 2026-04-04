@@ -21,6 +21,17 @@ def build_settings_persona_router(
 ):
     router = APIRouter()
 
+    @router.get("/api/client/persona/bootstrap", dependencies=[Depends(rate_limit_request)])
+    async def persona_bootstrap(current_client: dict = Depends(get_current_client)) -> dict:
+        serialized_client = await serialize_client(current_client)
+        return {
+            "client_id": serialized_client.get("client_id") or current_client.get("client_id"),
+            "system_prompt": serialized_client.get("system_prompt") or "",
+            "tone": serialized_client.get("tone") or "professional",
+            "guardrails": serialized_client.get("guardrails") or "",
+            "settings_revision": serialized_client.get("settings_revision") or "legacy",
+        }
+
     @router.put("/api/client/persona", dependencies=[Depends(rate_limit_request)])
     async def save_persona(payload: PersonaPayload, current_client: dict = Depends(get_current_client)) -> dict:
         updated_client = await update_persona_settings(
