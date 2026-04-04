@@ -1705,40 +1705,49 @@ async def create_client(
         "Answer clearly, stay helpful, and try to collect the visitor's name and phone number "
         "when it is natural and relevant."
     )
+    columns = await _get_table_columns("clients")
+    phone_column = "phone_number" if "phone_number" in columns else "phone" if "phone" in columns else "phone_number"
+
+    insert_values: list[tuple[str, Any]] = [
+        (phone_column, normalized_phone_number),
+        ("client_id", client_id),
+        ("name", normalized_name),
+        ("business_name", normalized_business_name),
+    ]
+
+    if "m_pin_hash" in columns:
+        insert_values.append(("m_pin_hash", m_pin_hash))
+    if "email" in columns:
+        insert_values.append(("email", _normalize_text(email, max_length=255)))
+    if "password_hash" in columns:
+        insert_values.append(("password_hash", _normalize_text(password_hash, max_length=255)))
+    if "telegram_chat_id" in columns:
+        insert_values.append(("telegram_chat_id", _normalize_text(telegram_chat_id, max_length=100)))
+    if "system_prompt" in columns:
+        insert_values.append(("system_prompt", default_prompt))
+    if "subscription_status" in columns:
+        insert_values.append(("subscription_status", "trial"))
+    if "widget_color" in columns:
+        insert_values.append(("widget_color", "#007bff"))
+    if "widget_welcome_msg" in columns:
+        insert_values.append(("widget_welcome_msg", f"Hi, welcome to {normalized_business_name}. How can I help you today?"))
+    if "tone" in columns:
+        insert_values.append(("tone", "professional"))
+    if "guardrails" in columns:
+        insert_values.append(("guardrails", "Do not fabricate pricing, policies, or competitor claims."))
+    if "updated_at" in columns:
+        insert_values.append(("updated_at", datetime.now(timezone.utc).replace(microsecond=0).isoformat()))
+
+    insert_columns = ",\n            ".join(column for column, _ in insert_values)
+    placeholders = ", ".join("?" for _ in insert_values)
     await execute(
-        """
+        f"""
         INSERT INTO clients (
-            phone_number,
-            client_id,
-            name,
-            business_name,
-            m_pin_hash,
-            email,
-            password_hash,
-            telegram_chat_id,
-            system_prompt,
-            subscription_status,
-            widget_color,
-            widget_welcome_msg,
-            tone,
-            guardrails,
-            updated_at
+            {insert_columns}
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'trial', '#007bff', ?, 'professional', ?, CURRENT_TIMESTAMP)
+        VALUES ({placeholders})
         """,
-        (
-            normalized_phone_number,
-            client_id,
-            normalized_name,
-            normalized_business_name,
-            m_pin_hash,
-            _normalize_text(email, max_length=255),
-            _normalize_text(password_hash, max_length=255),
-            _normalize_text(telegram_chat_id, max_length=100),
-            default_prompt,
-            f"Hi, welcome to {normalized_business_name}. How can I help you today?",
-            "Do not fabricate pricing, policies, or competitor claims.",
-        ),
+        tuple(value for _, value in insert_values),
     )
     client = await get_client_by_id(client_id)
     if client is None:
