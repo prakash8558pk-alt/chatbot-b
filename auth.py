@@ -19,9 +19,11 @@ from chat_memory import redis
 from redis_state import increment_counter
 from chat_memory import delete_cache_values, get_json_cache, set_json_cache
 from database import (
+    DatabaseExecutionError,
     accept_staff_invite,
     add_token_to_denylist,
     clear_auth_failed_attempts,
+    cleanup_duplicate_client_registrations,
     complete_client_auth_setup,
     create_client,
     create_auth_exchange_code,
@@ -999,27 +1001,44 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
     if len(name) < 2:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Name is required.")
     email = _validate_email(payload.email)
+    phone_number: str | None = None
+    if (payload.phone_number or "").strip():
+        phone_number = _validate_phone_number(payload.phone_number or "")
+
+    try:
+        await cleanup_duplicate_client_registrations(email=email, phone_number=phone_number)
+    except Exception as exc:
+        logger.warning("Unable to clean duplicate client registrations during signup: %s", str(exc).strip() or exc)
+
     existing_email_client = await get_client_by_email(email)
     if existing_email_client:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.")
 
-    phone_number: str | None = None
-    if (payload.phone_number or "").strip():
-        phone_number = _validate_phone_number(payload.phone_number or "")
+    if phone_number:
         existing_client = await get_client_by_phone_number(phone_number)
         if existing_client:
             raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.")
 
     password_hash = _hash_password(payload.password)
 
-    client = await create_client(
-        phone_number=phone_number,
-        business_name=(payload.business_name or name).strip(),
-        name=name,
-        m_pin_hash=_build_shadow_m_pin_hash(),
-        email=email,
-        password_hash=password_hash,
-    )
+    try:
+        client = await create_client(
+            phone_number=phone_number,
+            business_name=(payload.business_name or name).strip(),
+            name=name,
+            m_pin_hash=_build_shadow_m_pin_hash(),
+            email=email,
+            password_hash=password_hash,
+        )
+    except DatabaseExecutionError as exc:
+        error_message = str(exc).strip().lower()
+        if any(marker in error_message for marker in ("unique", "duplicate", "already exists", "constraint")):
+            if await get_client_by_email(email):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Email is already registered.") from None
+            if phone_number and await get_client_by_phone_number(phone_number):
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Phone number is already registered.") from None
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Account is already registered.") from None
+        raise
     await _ensure_client_billing_safely(client["client_id"], context="client-registration")
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     if phone_number:

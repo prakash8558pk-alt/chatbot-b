@@ -2998,6 +2998,184 @@ async def find_client_by_phone(phone: str | None) -> dict[str, Any] | None:
     return await get_client_by_phone_number(phone)
 
 
+def _client_duplicate_phone_key(row: dict[str, Any]) -> str | None:
+    return normalize_phone_number(str(row.get("phone_number") or row.get("phone") or "").strip())
+
+
+def _client_duplicate_email_key(row: dict[str, Any]) -> str | None:
+    return _normalize_text(str(row.get("email") or "").strip().lower(), max_length=255)
+
+
+async def _count_client_activity_records(client_id: str) -> int:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    if not normalized_client_id:
+        return 0
+    activity_tables = (
+        "leads",
+        "users",
+        "knowledge_sources",
+        "knowledge_chunks",
+        "analytics_logs",
+        "dashboard_audit_logs",
+        "ai_usage_events",
+        "whatsapp_accounts",
+        "staff_invites",
+        "staff_login_events",
+        "orders",
+    )
+    total = 0
+    for table_name in activity_tables:
+        row = await fetch_one(
+            f"SELECT COUNT(*) AS total FROM {table_name} WHERE client_id = ?",
+            (normalized_client_id,),
+        )
+        total += int((row or {}).get("total") or 0)
+    return total
+
+
+async def _delete_inactive_duplicate_client(client_id: str) -> None:
+    normalized_client_id = sanitize_text(client_id, max_length=100) or ""
+    if not normalized_client_id:
+        return
+    cleanup_tables = (
+        "client_billing",
+        "business_profile",
+        "business_profile_assets",
+        "profile_history",
+        "widget_preferences",
+        "dashboard_summary",
+        "knowledge_summary",
+        "knowledge_activity_logs",
+        "analytics_logs",
+        "dashboard_audit_logs",
+        "ai_usage_events",
+        "cashfree_payments",
+        "orders",
+        "staff_invites",
+        "staff_login_events",
+        "chat_session_assignments",
+        "whatsapp_accounts",
+        "whatsapp_chat_settings",
+        "users",
+        "leads",
+        "knowledge_sources",
+        "knowledge_chunks",
+        "auth_refresh_tokens",
+    )
+    for table_name in cleanup_tables:
+        try:
+            await execute(f"DELETE FROM {table_name} WHERE client_id = ?", (normalized_client_id,))
+        except Exception as exc:
+            logger.warning(
+                "Unable to clean duplicate client dependency %s for client_id=%s: %s",
+                table_name,
+                normalized_client_id,
+                str(exc).strip() or exc,
+            )
+    await execute("DELETE FROM clients WHERE client_id = ?", (normalized_client_id,))
+
+
+async def cleanup_duplicate_client_registrations(
+    *,
+    email: str | None = None,
+    phone_number: str | None = None,
+) -> dict[str, int]:
+    normalized_email = _normalize_text((email or "").strip().lower(), max_length=255)
+    normalized_phone = normalize_phone_number(phone_number) if phone_number else None
+    columns = await _get_table_columns("clients")
+    if not columns:
+        return {"groups": 0, "deleted": 0, "skipped": 0}
+    phone_source = "phone_number" if "phone_number" in columns else "phone" if "phone" in columns else "NULL"
+    email_source = "email" if "email" in columns else "NULL"
+    password_source = "password_hash" if "password_hash" in columns else "NULL"
+    business_source = "business_name" if "business_name" in columns else "NULL"
+    created_source = "created_at" if "created_at" in columns else "CURRENT_TIMESTAMP"
+    updated_source = "updated_at" if "updated_at" in columns else "CURRENT_TIMESTAMP"
+    rows = await fetch_all(
+        f"""
+        SELECT
+            client_id,
+            {phone_source} AS phone_number,
+            {email_source} AS email,
+            {password_source} AS password_hash,
+            {business_source} AS business_name,
+            {created_source} AS created_at,
+            {updated_source} AS updated_at
+        FROM clients
+        """,
+        (),
+    )
+    if not rows:
+        return {"groups": 0, "deleted": 0, "skipped": 0}
+
+    duplicate_groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        email_key = _client_duplicate_email_key(row)
+        phone_key = _client_duplicate_phone_key(row)
+        if normalized_email and email_key != normalized_email and normalized_phone and phone_key != normalized_phone:
+            continue
+        if normalized_email and email_key == normalized_email:
+            duplicate_groups.setdefault(f"email:{normalized_email}", []).append(row)
+        elif normalized_phone and phone_key == normalized_phone:
+            duplicate_groups.setdefault(f"phone:{normalized_phone}", []).append(row)
+        elif not normalized_email and not normalized_phone:
+            if email_key:
+                duplicate_groups.setdefault(f"email:{email_key}", []).append(row)
+            if phone_key:
+                duplicate_groups.setdefault(f"phone:{phone_key}", []).append(row)
+
+    deleted = 0
+    skipped = 0
+    processed_groups = 0
+    for group_key, group_rows in duplicate_groups.items():
+        unique_rows = list({str(row.get("client_id") or ""): row for row in group_rows if row.get("client_id")}.values())
+        if len(unique_rows) <= 1:
+            continue
+        processed_groups += 1
+        activity_cache: dict[str, int] = {}
+        annotated_rows: list[tuple[dict[str, Any], int]] = []
+        for row in unique_rows:
+            client_id = str(row.get("client_id") or "")
+            activity_count = await _count_client_activity_records(client_id)
+            activity_cache[client_id] = activity_count
+            annotated_rows.append((row, activity_count))
+
+        def _canonical_sort_key(item: tuple[dict[str, Any], int]) -> tuple[int, int, int, int, str]:
+            row, activity_count = item
+            row_phone = str(row.get("phone_number") or row.get("phone") or "").strip()
+            placeholder_penalty = 1 if row_phone.startswith("email:") else 0
+            password_penalty = 0 if str(row.get("password_hash") or "").strip() else 1
+            business_penalty = 0 if str(row.get("business_name") or "").strip() else 1
+            created_at = str(row.get("created_at") or "9999-12-31T23:59:59+00:00")
+            return (
+                0 if activity_count > 0 else 1,
+                placeholder_penalty,
+                password_penalty,
+                business_penalty,
+                created_at,
+            )
+
+        annotated_rows.sort(key=_canonical_sort_key)
+        keep_client_id = str(annotated_rows[0][0].get("client_id") or "")
+        for row, _activity_count in annotated_rows[1:]:
+            client_id = str(row.get("client_id") or "")
+            if not client_id or client_id == keep_client_id:
+                continue
+            if activity_cache.get(client_id, 0) > 0:
+                skipped += 1
+                logger.warning(
+                    "Skipped deleting duplicate client with activity for %s: client_id=%s",
+                    group_key,
+                    client_id,
+                )
+                continue
+            await _delete_inactive_duplicate_client(client_id)
+            deleted += 1
+            logger.info("Deleted inactive duplicate client for %s: client_id=%s", group_key, client_id)
+
+    return {"groups": processed_groups, "deleted": deleted, "skipped": skipped}
+
+
 async def get_system_prompt(client_id: str) -> str:
     client = await get_client_by_id(client_id)
     if not client:
@@ -3428,6 +3606,10 @@ async def get_ai_usage_summary_today(*, client_id: str | None = None, actor_user
 
 
 async def ensure_client_uniqueness_constraints() -> None:
+    try:
+        await cleanup_duplicate_client_registrations()
+    except Exception as exc:
+        logger.warning("Unable to clean duplicate client registrations before indexes: %s", str(exc).strip() or exc)
     statements = [
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_clients_email_unique
