@@ -1,3 +1,4 @@
+import asyncio
 import os
 import time
 import uuid
@@ -53,8 +54,12 @@ def build_auth_router(
     append_query_params: Callable[..., str],
     invalidate_client_read_caches: Callable[..., Any],
     cache_key_client_me: Callable[[str], str],
+    cache_key_client_dashboard: Callable[[str], str],
     get_or_set_json_cache_distributed: Callable[..., Any],
+    dashboard_cache_ttl_seconds: int,
+    dashboard_cache_lock_timeout_ms: int,
     serialize_client: Callable[..., Any],
+    load_dashboard_overview: Callable[..., Any],
     ensure_client_access: Callable[..., Any],
     require_workspace_owner: Callable[[dict[str, Any]], None],
     check_plan_entitlement: Callable[..., Any],
@@ -253,6 +258,33 @@ def build_auth_router(
             cache_key_client_me(current_client["client_id"]),
             60,
             load_client,
+            lock_timeout_ms=5000,
+        )
+
+    @router.get("/api/client/dashboard-bootstrap", dependencies=[Depends(rate_limit_request)])
+    async def get_dashboard_bootstrap(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
+        client_id = current_client["client_id"]
+        await track_dashboard_security_event(client_id, request=request, route_name="dashboard-bootstrap", threshold=40)
+
+        async def load_bootstrap() -> dict[str, Any]:
+            client_payload, overview_payload = await asyncio.gather(
+                serialize_client(current_client),
+                get_or_set_json_cache_distributed(
+                    cache_key_client_dashboard(client_id),
+                    dashboard_cache_ttl_seconds,
+                    lambda: load_dashboard_overview(client_id),
+                    lock_timeout_ms=dashboard_cache_lock_timeout_ms,
+                ),
+            )
+            return {
+                "client": client_payload,
+                "overview": overview_payload,
+            }
+
+        return await get_or_set_json_cache_distributed(
+            f"{cache_key_client_me(client_id)}:dashboard-bootstrap",
+            30,
+            load_bootstrap,
             lock_timeout_ms=5000,
         )
 
