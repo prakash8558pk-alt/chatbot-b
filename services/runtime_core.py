@@ -3153,6 +3153,7 @@ app.include_router(
         ScrapePayload=ScrapePayload,
         create_knowledge_crawl_job=create_knowledge_crawl_job,
         enqueue_knowledge_crawl_job=enqueue_knowledge_crawl_job,
+        run_knowledge_crawl_job=_run_knowledge_crawl_job,
         update_knowledge_crawl_job=update_knowledge_crawl_job,
         load_knowledge_jobs=_load_knowledge_jobs,
         get_knowledge_crawl_job=get_knowledge_crawl_job,
