@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import os
 from datetime import datetime, timezone
 from typing import Any
@@ -14,6 +15,7 @@ from env_loader import load_backend_env
 from redis_state import add_set_members, decrement_counter, expire_keys, hset_many as redis_hset_many, increment_counter, push_list_items, set_string
 
 load_backend_env()
+logger = logging.getLogger(__name__)
 
 APP_ENVIRONMENT = (
     os.getenv("ENVIRONMENT")
@@ -1476,7 +1478,11 @@ async def list_whatsapp_chats(client_id: str, *, limit: int | None = None, offse
 async def get_cache_value(key: str) -> str | None:
     if redis is None:
         return None
-    value = await redis.get(key)
+    try:
+        value = await redis.get(key)
+    except Exception:
+        logger.warning("Redis get failed for cache key %s", key, exc_info=True)
+        return None
     value = _normalize_value(value)
     return value if isinstance(value, str) else None
 
@@ -1494,7 +1500,10 @@ async def get_json_cache(key: str) -> Any | None:
 async def set_cache_value(key: str, value: str, ttl_seconds: int) -> None:
     if redis is None:
         return
-    await redis.setex(key, ttl_seconds, value)
+    try:
+        await redis.setex(key, ttl_seconds, value)
+    except Exception:
+        logger.warning("Redis setex failed for cache key %s", key, exc_info=True)
 
 
 async def set_json_cache(key: str, value: Any, ttl_seconds: int) -> None:
@@ -1504,13 +1513,19 @@ async def set_json_cache(key: str, value: Any, ttl_seconds: int) -> None:
 async def delete_cache_value(key: str) -> None:
     if redis is None:
         return
-    await redis.delete(key)
+    try:
+        await redis.delete(key)
+    except Exception:
+        logger.warning("Redis delete failed for cache key %s", key, exc_info=True)
 
 
 async def delete_cache_values(keys: list[str]) -> None:
     if redis is None or not keys:
         return
-    await redis.delete(*keys)
+    try:
+        await redis.delete(*keys)
+    except Exception:
+        logger.warning("Redis bulk delete failed for cache keys", exc_info=True)
 
 
 async def close_redis_connection() -> None:
