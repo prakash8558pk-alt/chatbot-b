@@ -1,6 +1,7 @@
 import os
 import time
 import uuid
+import logging
 from typing import Any, Callable
 
 import cloudinary.utils
@@ -36,6 +37,8 @@ from auth import (
 )
 from database import get_client_by_id, get_pricing_catalog, sync_client_billing_state
 from security import rate_limit_request, sanitize_text
+
+logger = logging.getLogger(__name__)
 
 
 class BrandingSignaturePayload(BaseModel):
@@ -211,17 +214,29 @@ def build_auth_router(
 
     @router.post("/api/auth/register", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
     async def register(payload: RegisterPayload) -> dict[str, str]:
-        return await register_client(payload)
+        try:
+            return await register_client(payload)
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unexpected register failure")
+            raise HTTPException(status_code=503, detail="Unable to create your account right now.") from None
 
     @router.post("/api/auth/login", response_model=TokenResponse, dependencies=[Depends(rate_limit_request)])
     async def login(payload: LoginPayload, request: Request) -> dict[str, str]:
         forwarded_for = sanitize_text(request.headers.get("x-forwarded-for"), max_length=255) or ""
         forwarded_ip = forwarded_for.split(",", 1)[0].strip() if forwarded_for else ""
-        return await login_client(
-            payload,
-            ip_address=forwarded_ip or sanitize_text(request.client.host if request.client else "", max_length=128) or None,
-            user_agent=sanitize_text(request.headers.get("user-agent"), max_length=1000) or None,
-        )
+        try:
+            return await login_client(
+                payload,
+                ip_address=forwarded_ip or sanitize_text(request.client.host if request.client else "", max_length=128) or None,
+                user_agent=sanitize_text(request.headers.get("user-agent"), max_length=1000) or None,
+            )
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unexpected login failure")
+            raise HTTPException(status_code=503, detail="Unable to sign in right now.") from None
 
     @router.get("/api/public/pricing-catalog", dependencies=[Depends(rate_limit_request)])
     async def public_pricing_catalog() -> dict:

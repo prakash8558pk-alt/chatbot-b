@@ -57,7 +57,7 @@ AI_MESSAGE_LOCKS_GUARD = Lock()
 AI_MESSAGE_LOCKS: dict[str, Lock] = {}
 REMOTE_CLIENT = None
 LOCAL_SQLITE_CONNECTION: sqlite3.Connection | None = None
-SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["bcrypt"], deprecated="auto")
+SUPER_ADMIN_PASSWORD_CONTEXT = CryptContext(schemes=["pbkdf2_sha256", "bcrypt"], deprecated="auto")
 DEFAULT_SUPER_ADMIN_EMAIL = os.getenv("SUPER_ADMIN_EMAIL", "")
 DEFAULT_SUPER_ADMIN_PASSWORD = os.getenv("SUPER_ADMIN_PASSWORD", "")
 DEFAULT_SUPER_ADMIN_NAME = os.getenv("SUPER_ADMIN_NAME", "Primary Super Admin")
@@ -1743,7 +1743,10 @@ async def create_client(
     client = await get_client_by_id(client_id)
     if client is None:
         raise ValueError("Unable to create client.")
-    await ensure_client_billing(client["client_id"])
+    try:
+        await ensure_client_billing(client["client_id"])
+    except Exception:
+        logger.exception("Client billing bootstrap failed right after create_client for %s", client["client_id"])
     return client
 
 

@@ -110,7 +110,7 @@ if not JWT_SECRET or (IS_PRODUCTION_ENV and JWT_SECRET == DEFAULT_JWT_SECRET):
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 super_admin_oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/super-admin/login", auto_error=False)
-password_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+password_context = CryptContext(schemes=["pbkdf2_sha256", "bcrypt"], deprecated="auto")
 
 
 class SanitizedAuthPayload(BaseModel):
@@ -524,13 +524,20 @@ def _build_shadow_m_pin_hash() -> str:
     return password_context.hash(secrets.token_urlsafe(24))
 
 
+async def _ensure_client_billing_safely(client_id: str, *, context: str) -> None:
+    try:
+        await ensure_client_billing(client_id)
+    except Exception:
+        logger.exception("Client billing bootstrap failed during %s for client %s", context, client_id)
+
+
 def _verify_m_pin(plain_m_pin: str, m_pin_hash: str | None) -> tuple[bool, str | None]:
     if not m_pin_hash:
         return False, None
     normalized = _validate_m_pin(plain_m_pin)
     candidate_hash = (m_pin_hash or "").strip()
     try:
-        if candidate_hash.startswith("$2"):
+        if password_context.identify(candidate_hash):
             return password_context.verify(normalized, candidate_hash), None
     except Exception:
         pass
@@ -552,7 +559,7 @@ def _verify_password(plain_password: str, password_hash: str | None) -> tuple[bo
     except HTTPException:
         validated_password = raw_password
     try:
-        if candidate_hash.startswith("$2"):
+        if password_context.identify(candidate_hash):
             return password_context.verify(validated_password, candidate_hash), None
     except Exception:
         pass
@@ -1017,7 +1024,7 @@ async def register_client(payload: RegisterPayload) -> dict[str, str]:
         email=email,
         password_hash=password_hash,
     )
-    await ensure_client_billing(client["client_id"])
+    await _ensure_client_billing_safely(client["client_id"], context="client-registration")
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     if phone_number:
         await set_json_cache(_phone_cache_key(phone_number), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
@@ -1079,7 +1086,7 @@ async def complete_google_client_setup(current_client: dict[str, Any], payload: 
     if not updated_client:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Client not found.")
 
-    await ensure_client_billing(updated_client["client_id"])
+    await _ensure_client_billing_safely(updated_client["client_id"], context="google-setup")
     await set_json_cache(_client_cache_key(updated_client["client_id"]), updated_client, AUTH_CACHE_TTL_SECONDS)
     if normalized_phone:
         await set_json_cache(_phone_cache_key(normalized_phone), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
@@ -1109,7 +1116,7 @@ async def login_or_register_google_user(email: str, name: str | None = None) -> 
             password_hash=None,
         )
 
-    await ensure_client_billing(client["client_id"])
+    await _ensure_client_billing_safely(client["client_id"], context="google-login")
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     await set_json_cache(_email_cache_key(normalized_email), {"exists": True}, AUTH_CACHE_TTL_SECONDS)
     tokens = await issue_client_tokens(client["client_id"])
@@ -1391,7 +1398,7 @@ async def login_client(payload: LoginPayload, *, ip_address: str | None = None, 
         await _clear_failed_auth_attempts(failed_key)
         if failed_ip_key:
             await _clear_failed_auth_attempts(failed_ip_key)
-    await ensure_client_billing(client["client_id"])
+    await _ensure_client_billing_safely(client["client_id"], context="client-login")
     await set_json_cache(_client_cache_key(client["client_id"]), client, AUTH_CACHE_TTL_SECONDS)
     normalized_phone = normalize_phone_number(phone_number)
     if normalized_phone:
