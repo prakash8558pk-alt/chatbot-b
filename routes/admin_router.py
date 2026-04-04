@@ -1,3 +1,4 @@
+import logging
 from typing import Any, Callable
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -38,6 +39,8 @@ from database import (
     update_user_permissions,
 )
 from security import rate_limit_request, sanitize_text
+
+logger = logging.getLogger(__name__)
 
 
 class SuperAdminAccessPayload(BaseModel):
@@ -261,8 +264,16 @@ def build_admin_router(
         current_admin: dict = Depends(get_current_super_admin),
     ) -> dict:
         _ = current_admin
-        users = await list_users(client_id)
-        history = await list_staff_login_events(client_id, limit=100)
+        try:
+            users = await list_users(client_id)
+        except Exception:
+            logger.exception("super_admin_client_staff users lookup failed", extra={"client_id": client_id})
+            users = []
+        try:
+            history = await list_staff_login_events(client_id, limit=100)
+        except Exception:
+            logger.exception("super_admin_client_staff login history lookup failed", extra={"client_id": client_id})
+            history = []
         return {
             "items": [
                 {
@@ -381,7 +392,12 @@ def build_admin_router(
     async def list_staff_members(current_client: dict = Depends(get_current_client)) -> dict:
         require_workspace_owner(current_client)
         await ensure_client_access(current_client)
-        users = await list_users(current_client["client_id"])
+        client_id = sanitize_text(current_client.get("client_id"), max_length=100) or ""
+        try:
+            users = await list_users(client_id)
+        except Exception:
+            logger.exception("list_staff_members users lookup failed", extra={"client_id": client_id})
+            users = []
         items = [
             {
                 "id": sanitize_text(user.get("id"), max_length=100) or "",
@@ -395,7 +411,11 @@ def build_admin_router(
             for user in users
             if (sanitize_text(user.get("role"), max_length=30) or "").lower() == "staff"
         ]
-        history = await list_staff_login_events(current_client["client_id"], limit=50)
+        try:
+            history = await list_staff_login_events(client_id, limit=50)
+        except Exception:
+            logger.exception("list_staff_members login history lookup failed", extra={"client_id": client_id})
+            history = []
         return {"items": items, "history": history}
 
     @router.put("/api/v1/client/staff/{user_id}/permissions", dependencies=[Depends(rate_limit_request)])
