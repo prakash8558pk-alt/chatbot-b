@@ -1504,16 +1504,6 @@ async def generate_persona_preview(
         return "This assistant is not configured yet."
     if openai_client is None:
         return "Preview unavailable because OPENAI_API_KEY is not configured."
-    try:
-        await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens([
-            {"role": "system", "content": compiled_system_prompt},
-            {"role": "user", "content": sanitized_user_message},
-        ]))
-    except AiUsageLimitReachedError as exc:
-        return str(exc)
-    except (AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
-        return str(exc)
-
     preview_client = {
         **client,
         "tone": sanitize_text(tone, max_length=50) or "professional",
@@ -1531,6 +1521,15 @@ async def generate_persona_preview(
         [],
         "Respond in the most useful language for the visitor.",
     )
+    try:
+        await _enforce_ai_access(client_id, estimated_tokens=estimate_request_tokens([
+            {"role": "system", "content": compiled_system_prompt},
+            {"role": "user", "content": sanitized_user_message},
+        ]))
+    except AiUsageLimitReachedError as exc:
+        return str(exc)
+    except (AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
+        return str(exc)
     completion = await _create_chat_completion(
         model="gpt-4o-mini",
         temperature=0.5,

@@ -2684,7 +2684,10 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
     target_url, target_domain = await _ensure_public_scrape_url((url or "").strip())
     cache_key = _persona_cache_key(target_url)
 
-    shared_cached = await get_persona_generation_cache(target_domain, max_age_hours=48)
+    try:
+        shared_cached = await get_persona_generation_cache(target_domain, max_age_hours=48)
+    except Exception:
+        shared_cached = None
     if isinstance(shared_cached, dict):
         shared_debug = dict(shared_cached.get("debug") or {})
         shared_debug["cache_hit"] = True
@@ -2693,7 +2696,10 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
         sanitized_shared = _persona_sanitize_response_payload(shared_cached)
         return sanitized_shared if isinstance(sanitized_shared, dict) else shared_cached
 
-    cached = await _persona_get_cached_result(target_url)
+    try:
+        cached = await _persona_get_cached_result(target_url)
+    except Exception:
+        cached = None
     if isinstance(cached, dict):
         cached_debug = dict(cached.get("debug") or {})
         cached_debug["cache_hit"] = True
@@ -2804,6 +2810,8 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
                 except asyncio.TimeoutError:
                     timeout_stage = "AI processing"
                     ai_overlay = {}
+                except Exception:
+                    ai_overlay = {}
 
             structured_persona = _persona_merge_structure(base_structure, ai_overlay) if ai_overlay else _persona_sanitize_response_payload(base_structure)
             if not isinstance(structured_persona, dict):
@@ -2839,10 +2847,16 @@ async def generate_persona_blueprint_from_website(url: str) -> dict[str, object]
             }
             sanitized_result = _persona_sanitize_response_payload(result)
             final_result = sanitized_result if isinstance(sanitized_result, dict) else result
-            await _persona_set_cached_result(target_url, final_result)
-            if final_url != target_url:
-                await _persona_set_cached_result(final_url, final_result)
-            await upsert_persona_generation_cache(target_domain, str(final_result.get("source_url") or final_url or target_url), final_result)
+            try:
+                await _persona_set_cached_result(target_url, final_result)
+                if final_url != target_url:
+                    await _persona_set_cached_result(final_url, final_result)
+            except Exception:
+                pass
+            try:
+                await upsert_persona_generation_cache(target_domain, str(final_result.get("source_url") or final_url or target_url), final_result)
+            except Exception:
+                pass
             return final_result
 
     task = asyncio.create_task(_run_deep_scan())
