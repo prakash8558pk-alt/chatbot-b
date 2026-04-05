@@ -13,8 +13,6 @@ def build_analytics_ingest_router(
     extract_request_ip,
     enqueue_analytics_ping,
     register_active_visitor,
-    delete_cache_value,
-    cache_key_client_deepsight_overview,
     get_current_client,
     ensure_client_access,
     get_or_set_json_cache,
@@ -60,7 +58,6 @@ def build_analytics_ingest_router(
             user_agent=user_agent,
             page_title=page_title,
         )
-        await delete_cache_value(cache_key_client_deepsight_overview(client_id))
         return {"ok": True}
 
     @router.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])

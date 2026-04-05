@@ -8,12 +8,6 @@ def cache_key_live_chat_online_staff(client_id: str) -> str:
 
 def cache_key_live_chat_session_summary(client_id: str, session_id: str) -> str:
     return f"live-chat:session-summary:{client_id}:{session_id}"
-
-
-def cache_key_client_deepsight_overview(client_id: str) -> str:
-    return f"deepsight:overview:{client_id}"
-
-
 def cache_key_client_me(client_id: str) -> str:
     return f"client:me:{client_id}"
 
@@ -52,4 +46,3 @@ def cache_key_knowledge_jobs(client_id: str) -> str:
 
 def cache_key_knowledge_overview(client_id: str) -> str:
     return f"knowledge:overview:{client_id}"
-

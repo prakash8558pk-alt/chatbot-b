@@ -122,10 +122,6 @@ class DashboardOverviewPayload(SanitizedPayloadModel):
     updated_at: str | None = None
 
 
-class DeepSightSeoAuditPayload(SanitizedPayloadModel):
-    url: str
-
-
 class ActivityLogPayload(SanitizedPayloadModel):
     lead_id: str
     action_type: str

@@ -3,7 +3,6 @@ from typing import Any
 from fastapi import HTTPException
 
 from database import (
-    get_plan_deepsight_history_days,
     get_plan_pdf_limit,
     get_plan_team_seat_limit,
     get_plan_website_link_limit,
@@ -12,8 +11,6 @@ from database import (
     plan_allows_custom_logo,
     plan_has_crm_integrations,
     plan_has_live_chat_takeover,
-    plan_has_live_realtime_view,
-    plan_has_seo_scanner,
     sync_client_billing_state,
 )
 
@@ -70,16 +67,6 @@ async def require_plan_entitlement(
             raise_plan_upgrade_required(current_plan=current_plan, required_plan="basic", feature_name="Human Live Chat")
         return billing_snapshot
 
-    if feature_name in {"deepsight.live_realtime_view", "deepsight.overview"}:
-        if not bool(custom_limits.get("allow_live_realtime_view")) and not plan_has_live_realtime_view(current_plan):
-            raise_plan_upgrade_required(current_plan=current_plan, required_plan="pro", feature_name="Live Real-Time View")
-        return billing_snapshot
-
-    if feature_name in {"deepsight.seo_scanner", "deepsight.audit"}:
-        if not bool(custom_limits.get("allow_seo_scanner")) and not plan_has_seo_scanner(current_plan):
-            raise_plan_upgrade_required(current_plan=current_plan, required_plan="pro", feature_name="SEO Scanner")
-        return billing_snapshot
-
     if feature_name in {"integrations.crm", "integrations.webhook", "integrations.api"}:
         integration_override = (
             bool(custom_limits.get("allow_crm_integrations"))
@@ -114,22 +101,10 @@ async def require_plan_entitlement(
         return billing_snapshot
 
     return billing_snapshot
-
-
-def get_effective_deepsight_history_days(billing_snapshot: dict[str, Any] | None) -> int:
-    current_plan = _normalize_plan((billing_snapshot or {}).get("plan_code"))
-    custom_limits = _custom_limits(billing_snapshot)
-    return int(custom_limits.get("deepsight_history_days") or get_plan_deepsight_history_days(current_plan))
-
-
 def path_plan_feature(method: str, path: str) -> str | None:
     normalized_path = str(path or "").strip().lower()
     normalized_method = str(method or "GET").upper()
 
-    if normalized_path == "/api/client/deepsight/overview" and normalized_method == "GET":
-        return "deepsight.overview"
-    if normalized_path == "/api/client/deepsight/audit" and normalized_method == "POST":
-        return "deepsight.audit"
     if normalized_path == "/api/client/live-chat/send" and normalized_method == "POST":
         return "live_chat.admin_reply"
     if normalized_path in {"/api/client/live-chat/takeover", "/api/client/live-chat/transfer"} and normalized_method == "POST":

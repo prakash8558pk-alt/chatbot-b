@@ -4,7 +4,6 @@ from services.runtime_core import (
     _is_recent_analytics_timestamp,
     _load_client_analytics,
     _load_dashboard_overview,
-    _load_deepsight_overview,
     _parse_analytics_ping_payload,
     _parse_browser_os,
     _resolve_geo_location,

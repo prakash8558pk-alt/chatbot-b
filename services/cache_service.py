@@ -7,7 +7,6 @@ from services.runtime_core import (
 from utils.cache_keys import (
     cache_key_client_analytics as _cache_key_client_analytics,
     cache_key_client_dashboard as _cache_key_client_dashboard,
-    cache_key_client_deepsight_overview as _cache_key_client_deepsight_overview,
     cache_key_client_leads as _cache_key_client_leads,
     cache_key_client_me as _cache_key_client_me,
     cache_key_internal_sops as _cache_key_internal_sops,

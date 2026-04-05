@@ -241,21 +241,15 @@ from database import (
     update_widget_settings,
 )
 from deepsight_analytics import (
-    count_active_visitors as count_deepsight_active_visitors,
     DEEPSIGHT_ANALYTICS_FLUSH_INTERVAL_SECONDS,
     DEEPSIGHT_ANALYTICS_INLINE_FLUSH_ENABLED,
     enqueue_analytics_ping,
     flush_analytics_queue,
-    get_deepsight_last_flush_at,
-    get_deepsight_queue_depth,
-    list_active_visitors as list_deepsight_active_visitors,
     register_active_visitor,
-    summarize_recent_pages,
 )
 from error_monitoring import capture_system_exception
 from env_loader import load_backend_env
 from entitlements import (
-    get_effective_deepsight_history_days,
     path_plan_feature,
     raise_plan_upgrade_required as _raise_plan_upgrade_required_external,
     require_plan_entitlement,
@@ -269,7 +263,6 @@ from redis_state import increment_counter
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode, start_realtime_broker_listener
 from session_event_queue import cancel_disconnect, close_session_event_worker, schedule_delta, schedule_disconnect, schedule_snapshot, start_session_event_worker
 from scraper import generate_persona_blueprint_from_website
-from seo_auditor import audit_seo_url
 from security import (
     cleanse_untrusted_text,
     ensure_safe_filename,
@@ -310,7 +303,6 @@ from schemas import (
     ActivityLogPayload,
     BillingCheckoutPayload,
     DashboardOverviewPayload,
-    DeepSightSeoAuditPayload,
     IntegrationPayload,
     InternalSopPayload,
     KnowledgeChunkPayload,
@@ -339,7 +331,6 @@ from services.client_serialization_service import serialize_client as _serialize
 from utils.cache_keys import (
     cache_key_client_analytics as _cache_key_client_analytics,
     cache_key_client_dashboard as _cache_key_client_dashboard,
-    cache_key_client_deepsight_overview as _cache_key_client_deepsight_overview,
     cache_key_client_leads as _cache_key_client_leads,
     cache_key_client_me as _cache_key_client_me,
     cache_key_internal_sops as _cache_key_internal_sops,
@@ -384,8 +375,6 @@ DASHBOARD_CACHE_LOCK_TIMEOUT_MS = 5000
 AUTH_ME_CACHE_TTL_SECONDS = 60
 DASHBOARD_SECURITY_WINDOW_SECONDS = 300
 DASHBOARD_SECURITY_LOG_THRESHOLD = 24
-DEEPSIGHT_OVERVIEW_CACHE_TTL_SECONDS = 5
-DEEPSIGHT_OVERVIEW_CACHE_LOCK_TIMEOUT_MS = 2000
 LIVE_CHAT_SNAPSHOT_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_ONLINE_STAFF_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
@@ -722,8 +711,6 @@ def _staff_feature_for_path(path: str) -> str | None:
     normalized_path = (path or "").strip().lower()
     if normalized_path.startswith("/api/client/live-chat/"):
         return "live_chat"
-    if normalized_path.startswith("/api/client/deepsight/"):
-        return "deepsight"
     if normalized_path.startswith("/api/client/billing/"):
         return "billing"
     if normalized_path.startswith("/api/client/analytics") or normalized_path.startswith("/api/client/dashboard-overview"):
@@ -2227,44 +2214,6 @@ async def _load_dashboard_overview(client_id: str) -> dict[str, Any]:
     }
 
 
-async def _load_deepsight_overview(client_id: str, *, billing_snapshot: dict[str, Any] | None) -> dict[str, Any]:
-    history_days = get_effective_deepsight_history_days(billing_snapshot)
-    active_visitors, active_count, queue_depth, last_flush_at, recent_logs = await asyncio.gather(
-        list_deepsight_active_visitors(client_id, limit=18),
-        count_deepsight_active_visitors(client_id),
-        get_deepsight_queue_depth(),
-        get_deepsight_last_flush_at(),
-        list_recent_analytics_logs(client_id, limit=36, history_days=history_days),
-    )
-    recent_table = [
-        {
-            "id": row.get("id"),
-            "session_id": sanitize_text(row.get("session_id"), max_length=120),
-            "ip_address": sanitize_text(row.get("ip_address"), max_length=128),
-            "url": sanitize_text(row.get("url"), max_length=2000),
-            "path": sanitize_text(row.get("path"), max_length=500),
-            "referrer": sanitize_text(row.get("referrer"), max_length=2000),
-            "page_title": sanitize_text(row.get("page_title"), max_length=255),
-            "host": sanitize_text(row.get("host"), max_length=255),
-            "created_at": sanitize_text(row.get("created_at"), max_length=64),
-        }
-        for row in recent_logs
-    ]
-    return {
-        "active_users": active_count,
-        "queue_depth": queue_depth,
-        "last_flush_at": last_flush_at,
-        "active_visitors": active_visitors,
-        "visitor_journey": recent_table,
-        "top_pages": summarize_recent_pages(recent_table, limit=6),
-    }
-
-
-async def _load_client_deepsight_overview(client_id: str) -> dict[str, Any]:
-    billing_snapshot = await sync_client_billing_state(client_id)
-    return await _load_deepsight_overview(client_id, billing_snapshot=billing_snapshot)
-
-
 async def _load_knowledge_chunks(client_id: str, page: int, per_page: int) -> dict[str, Any]:
     return await list_knowledge_chunks(client_id, page=page, per_page=per_page)
 
@@ -2360,7 +2309,6 @@ def _ensure_staff_feature_access(current_client: dict[str, Any], feature_name: s
         "billing": "manage_billing",
         "live_chat": "access_live_chat",
         "live_chat_takeover": "access_live_chat",
-        "deepsight": "access_deepsight",
         PRIMARY_CHAT_FEATURE_KEY: PRIMARY_CHAT_PERMISSION_KEY,
         "settings": "access_settings",
     }
@@ -2720,40 +2668,6 @@ async def _broadcast_to_admins(client_id: str, payload: dict[str, Any]) -> None:
     await emit_admin_event(client_id, payload, _local_delivery)
 
 
-async def _run_deepsight_audit_background(client_id: str, target_url: str, actor_label: str) -> None:
-    try:
-        report = await audit_seo_url(target_url)
-        await _broadcast_to_admins(
-            client_id,
-            {
-                "type": "deepsight_audit_completed",
-                "target_url": target_url,
-                "actor_label": actor_label,
-                "report": report,
-                "completedAt": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-    except Exception as exc:  # noqa: BLE001
-        await capture_system_exception(
-            exc,
-            severity="warning",
-            metadata={"source": "deepsight-background-audit", "client_id": client_id, "target_url": target_url},
-            actor_scope="worker",
-            actor_id="deepsight-audit",
-        )
-        logger.error("DeepSight background audit failed for client %s target %s", client_id, target_url)
-        await _broadcast_to_admins(
-            client_id,
-            {
-                "type": "deepsight_audit_failed",
-                "target_url": target_url,
-                "actor_label": actor_label,
-                "detail": str(exc),
-                "completedAt": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-
-
 async def _notify_visitor(session_id: str, payload: dict[str, Any], *, client_id: str | None = None) -> int:
     async def _local_delivery(local_payload: dict[str, Any]) -> int:
         return await _deliver_visitor_payload_local(session_id, local_payload)
@@ -2984,22 +2898,12 @@ app.include_router(
 )
 app.include_router(
     build_client_realtime_router(
-        deepsight_payload_model=DeepSightSeoAuditPayload,
         live_chat_payload_model=LiveChatAdminMessagePayload,
         session_payload_model=SessionPayload,
         transfer_payload_model=TransferChatPayload,
         ensure_client_access=_ensure_client_access,
         check_plan_entitlement=check_plan_entitlement,
-        load_deepsight_overview=lambda client_id: _get_or_set_json_cache_distributed(
-            _cache_key_client_deepsight_overview(client_id),
-            DEEPSIGHT_OVERVIEW_CACHE_TTL_SECONDS,
-            lambda: _load_client_deepsight_overview(client_id),
-            lock_timeout_ms=DEEPSIGHT_OVERVIEW_CACHE_LOCK_TIMEOUT_MS,
-        ),
         validate_admin_text=_validate_admin_text,
-        audit_seo_url=audit_seo_url,
-        run_deepsight_audit_background=_run_deepsight_audit_background,
-        audit_actor_label=_audit_actor_label,
         live_actor_identity=_live_actor_identity,
         load_live_chat_sessions_snapshot=_load_live_chat_sessions_snapshot,
         filter_sessions_for_current_client=_filter_sessions_for_current_client,
@@ -3270,8 +3174,6 @@ app.include_router(
         extract_request_ip=_extract_request_ip,
         enqueue_analytics_ping=enqueue_analytics_ping,
         register_active_visitor=register_active_visitor,
-        delete_cache_value=delete_cache_value,
-        cache_key_client_deepsight_overview=_cache_key_client_deepsight_overview,
         get_current_client=get_current_client,
         ensure_client_access=_ensure_client_access,
         get_or_set_json_cache=_get_or_set_json_cache,
@@ -3286,9 +3188,6 @@ app.include_router(
         dashboard_cache_lock_timeout_ms=DASHBOARD_CACHE_LOCK_TIMEOUT_MS,
         load_dashboard_overview=_load_dashboard_overview,
         DashboardOverviewPayload=DashboardOverviewPayload,
-        list_client_site_health_events=list_client_site_health_events,
-        list_client_site_health_pages=list_client_site_health_pages,
-        get_client_site_health_summary=get_client_site_health_summary,
     )
 )
 app.include_router(
