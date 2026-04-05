@@ -93,6 +93,7 @@ API_KEY_SCRUBBER = re.compile(r"\b(?:sk|rk|pk|cf_test|cf_live|AIza)[A-Za-z0-9_\-
 SUPER_ADMIN_PATH_PREFIXES = ("/api/super-admin", "/api/admin")
 JSON_BODY_MAX_BYTES = int(os.getenv("JSON_BODY_MAX_BYTES", "262144"))
 SENSITIVE_PAYLOAD_FIELDS = {"password", "m_pin", "current_password", "current_m_pin", "refresh_token"}
+GOOGLE_OAUTH_QUERY_PARAM_ALLOWLIST = {"state", "code", "scope", "authuser", "prompt", "hd"}
 PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
 DEV_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 ENVIRONMENT_NAME = (
@@ -177,7 +178,10 @@ def sanitize_payload_tree(value: Any, *, max_length: int = 4000) -> Any:
 
 
 def ensure_query_params_safe(request: Request) -> None:
+    path = str(getattr(request.url, "path", "") or "").strip().lower()
     for key, raw_value in request.query_params.multi_items():
+        if path.startswith("/api/auth/google/") and key.lower() in GOOGLE_OAUTH_QUERY_PARAM_ALLOWLIST:
+            continue
         if _has_blocked_payload_pattern(raw_value):
             raise HTTPException(status_code=400, detail=f"Unsafe query parameter detected: {sanitize_text(key, max_length=80) or 'query'}")
 
