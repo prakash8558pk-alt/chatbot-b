@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Any
 
-from fastapi import APIRouter, Depends, Response
+from fastapi import APIRouter, Response
 
 
 def build_health_router(
@@ -11,10 +11,6 @@ def build_health_router(
     chat_memory_redis,
     get_realtime_mode,
     scheduler,
-    rate_limit_request,
-    get_current_super_admin,
-    snapshot_runtime_metrics,
-    sanitize_text,
 ):
     router = APIRouter()
 
@@ -47,19 +43,6 @@ def build_health_router(
             "scheduler_running": scheduler_running,
             "startup_error": get_startup_error(),
             "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-
-    @router.get("/api/internal/runtime-metrics", dependencies=[Depends(rate_limit_request)])
-    async def get_runtime_metrics(current_super_admin: dict = Depends(get_current_super_admin)) -> dict[str, Any]:
-        return {
-            "item": {
-                **snapshot_runtime_metrics(),
-                "startup_ready": startup_ready.is_set(),
-                "startup_error": get_startup_error(),
-                "scheduler_running": scheduler.running,
-                "realtime_backend": get_realtime_mode(),
-                "viewer": sanitize_text(current_super_admin.get("email"), max_length=255) or "super-admin",
-            }
         }
 
     return router

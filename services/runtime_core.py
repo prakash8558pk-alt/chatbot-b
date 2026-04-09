@@ -1,4 +1,4 @@
-import csv
+﻿import csv
 import json
 import os
 import inspect
@@ -51,38 +51,23 @@ from auth import (
     _verify_password,
     CheckAccountPayload,
     CheckPhonePayload,
-    complete_google_client_setup,
-    consume_google_auth_exchange,
-    GoogleSetupPayload,
     LoginPayload,
     LogoutPayload,
-    RegisterPayload,
     RefreshTokenPayload,
-    build_google_authorization_url,
-    SuperAdminLoginPayload,
-    SuperAdminTokenResponse,
     TokenResponse,
-    accept_staff_invite_token,
     check_account_exists,
     check_phone_exists,
     create_live_chat_ws_ticket,
     create_widget_session_token,
-    decode_google_oauth_state,
     decode_access_token,
     decode_live_chat_ws_ticket,
     decode_widget_session_token,
-    exchange_google_code,
-    get_current_client,
-    get_current_super_admin,
-    invalidate_client_auth_cache,
-    logout_client,
-    login_or_register_google_user,
-    login_client,
-    login_super_admin,
-    register_client,
-    refresh_client_session,
-    revoke_client_auth_access,
-    create_google_auth_exchange,
+    get_current_admin,
+    invalidate_admin_auth_cache,
+    logout_admin,
+    login_admin,
+    refresh_admin_session,
+    revoke_admin_auth_access,
 )
 from chat_memory import (
     append_message,
@@ -98,17 +83,11 @@ from chat_memory import (
     get_human_owner,
     get_json_cache,
     get_recent_messages,
-    get_session_meta,
-    get_assigned_staff,
     list_active_sessions,
-    list_online_staff,
-    mark_staff_activity,
-    mark_staff_offline,
-    mark_staff_online,
+    get_session_meta,
     mark_human_activity,
     register_active_session,
     release_human_owner,
-    set_assigned_staff,
     set_pending_seen_admin_message,
     set_ai_pause,
     set_cache_value,
@@ -134,11 +113,10 @@ from config.channel_constants import (
 )
 from database import (
     activate_paid_plan,
-    apply_client_billing_overrides,
     archive_expired_internal_sops,
     block_client_access,
     count_business_profile_assets,
-    count_client_leads,
+    count_admin_leads,
     count_knowledge_chunks,
     count_knowledge_sources,
     close_database_resources,
@@ -152,20 +130,20 @@ from database import (
     create_knowledge_crawl_job,
     create_order,
     create_scheduled_task,
-    create_staff_invite,
     create_widget_upload,
-    count_team_seats_in_use,
+    create_reply_rule,
     delete_business_profile_asset,
     delete_knowledge_chunk_for_client,
+    delete_reply_rule,
+    update_reply_behavior_settings,
     get_plan_leads_limit,
     delete_knowledge_chunks_by_source_type,
     delete_knowledge_chunk,
-    ensure_client_billing,
     get_business_profile,
     get_client_billing_snapshot,
-    get_client_by_email,
-    get_client_by_id,
-    get_client_by_phone_number,
+    get_admin_by_email,
+    get_admin_by_id,
+    get_admin_by_phone_number,
     increment_ai_message_count,
     get_dashboard_summary_row,
     get_client_pdf_quota_snapshot,
@@ -180,33 +158,27 @@ from database import (
     get_manual_knowledge_chunk,
     get_whatsapp_account,
     get_order_by_id,
-    get_pricing_catalog,
     get_site_branding_snapshot,
-    get_staff_invite_by_id,
-    get_staff_permissions,
-    get_super_admin_by_id,
     init_db,
     list_activity_logs,
-    list_all_client_accounts,
-    list_users,
-    list_staff_invites,
-    list_staff_login_events,
-    list_client_site_health_events,
-    list_client_site_health_pages,
+    list_admin_site_health_events,
+    list_admin_site_health_pages,
     list_recent_analytics_logs,
     get_runtime_settings_snapshot,
     list_business_profile_assets,
     list_file_knowledge_chunks,
     list_due_scheduled_tasks,
     list_internal_sop_chunks,
+    list_reply_rules,
+    get_reply_rule,
     list_knowledge_activity_logs,
     list_manual_knowledge_chunks,
     list_knowledge_chunks_by_source_type,
     list_knowledge_chunks,
     list_knowledge_crawl_jobs,
     list_lead_counts_for_last_7_days,
-    list_client_leads,
-    list_recent_client_leads,
+    list_admin_leads,
+    list_recent_admin_leads,
     list_scheduled_tasks,
     count_distinct_knowledge_chunk_sources_by_type,
     count_knowledge_sources_by_type,
@@ -218,25 +190,20 @@ from database import (
     record_knowledge_source,
     recompute_dashboard_summary_row,
     recompute_knowledge_summary,
-    revoke_staff_invite,
+    update_reply_rule,
     set_client_branding_ban,
     sync_client_billing_state,
-    upsert_chat_session_assignment,
     create_or_update_site_health_event,
-    get_client_site_health_summary,
-    unblock_client_access,
+    get_admin_site_health_summary,
     upsert_knowledge_base_item,
     upsert_business_profile,
-    update_super_admin_credentials,
     update_knowledge_chunk,
     update_knowledge_chunk_for_client,
     update_knowledge_crawl_job,
     update_client_profile,
     update_client_auth_credentials,
     update_integrations,
-    update_user_permissions,
     update_lead_crm_fields,
-    update_pricing_catalog,
     update_persona_settings,
     update_widget_settings,
 )
@@ -251,14 +218,12 @@ from error_monitoring import capture_system_exception
 from env_loader import load_backend_env
 from entitlements import (
     path_plan_feature,
-    raise_plan_upgrade_required as _raise_plan_upgrade_required_external,
     require_plan_entitlement,
 )
 from knowledge_ingest import extract_knowledge_file, extract_pdf_training_payload, inspect_pdf_training_payload
 from knowledge_crawl_queue import close_knowledge_crawl_workers, enqueue_knowledge_crawl_job, queue_available as knowledge_crawl_queue_available, start_knowledge_crawl_workers
 from knowledge_crawl_service import process_knowledge_crawl_job
-from observability import record_background_failure, record_http_request, record_websocket_event, snapshot_runtime_metrics
-from payment import router as payment_router
+from observability import record_background_failure, record_http_request, record_websocket_event
 from redis_state import increment_counter
 from realtime import close_realtime_resources, emit_admin_event, emit_session_event, emit_visitor_event, get_realtime_mode, start_realtime_broker_listener
 from session_event_queue import cancel_disconnect, close_session_event_worker, schedule_delta, schedule_disconnect, schedule_snapshot, start_session_event_worker
@@ -288,7 +253,7 @@ from slowapi_config import limiter as slowapi_limiter
 from routes.admin_router import build_admin_router
 from routes.analytics_router import build_analytics_router
 from routes.auth_router import build_auth_router
-from routes.client_realtime_router import build_client_realtime_router
+from routes.admin_realtime_router import build_admin_realtime_router
 from routes.health_router import build_health_router
 from routes.knowledge_router import build_knowledge_router
 from routes.leads_router import build_leads_router
@@ -296,16 +261,16 @@ from routes.live_chat_ws import build_live_chat_ws_router
 from routes.messaging_router import build_messaging_router
 from routes.public_widget_router import build_public_widget_router
 from routes.settings_router import build_settings_router
-from routes.super_admin import build_super_admin_router
 from realtime_gateway import SOCKET_REGISTRY
 from schemas import (
     AccountSettingsPayload,
     ActivityLogPayload,
-    BillingCheckoutPayload,
     DashboardOverviewPayload,
     IntegrationPayload,
     InternalSopPayload,
     KnowledgeChunkPayload,
+    ReplyBehaviorPayload,
+    ReplyRulePayload,
     LeadCrmUpdatePayload,
     LiveChatAdminMessagePayload,
     PersonaGeneratePayload,
@@ -315,7 +280,6 @@ from schemas import (
     ScrapePayload,
     SessionPayload,
     SettingsPayload,
-    TransferChatPayload,
     WidgetSettingsPayload,
 )
 from services.business_profile_service import (
@@ -327,17 +291,16 @@ from services.business_profile_service import (
     sanitize_business_profile_text as _sanitize_business_profile_text,
     serialize_business_profile_asset as _serialize_business_profile_asset,
 )
-from services.client_serialization_service import serialize_client as _serialize_client_service
+from services.client_serialization_service import serialize_admin_profile as _serialize_admin_profile_service
 from utils.cache_keys import (
-    cache_key_client_analytics as _cache_key_client_analytics,
-    cache_key_client_dashboard as _cache_key_client_dashboard,
-    cache_key_client_leads as _cache_key_client_leads,
-    cache_key_client_me as _cache_key_client_me,
+    cache_key_admin_analytics as _cache_key_client_analytics,
+    cache_key_admin_dashboard as _cache_key_client_dashboard,
+    cache_key_admin_leads as _cache_key_client_leads,
+    cache_key_admin_me as _cache_key_client_me,
     cache_key_internal_sops as _cache_key_internal_sops,
     cache_key_knowledge_chunks as _cache_key_knowledge_chunks,
     cache_key_knowledge_jobs as _cache_key_knowledge_jobs,
     cache_key_knowledge_overview as _cache_key_knowledge_overview,
-    cache_key_live_chat_online_staff as _cache_key_live_chat_online_staff,
     cache_key_live_chat_session_summary as _cache_key_live_chat_session_summary,
     cache_key_live_chat_sessions as _cache_key_live_chat_sessions,
     cache_key_manual_knowledge as _cache_key_manual_knowledge,
@@ -376,7 +339,6 @@ AUTH_ME_CACHE_TTL_SECONDS = 60
 DASHBOARD_SECURITY_WINDOW_SECONDS = 300
 DASHBOARD_SECURITY_LOG_THRESHOLD = 24
 LIVE_CHAT_SNAPSHOT_CACHE_TTL_SECONDS = 2
-LIVE_CHAT_ONLINE_STAFF_CACHE_TTL_SECONDS = 2
 LIVE_CHAT_SNAPSHOT_DEBOUNCE_SECONDS = 0.25
 LIVE_CHAT_ADMIN_PAUSE_SECONDS = 30 * 60
 LIVE_CHAT_DISCONNECT_GRACE_SECONDS = 6
@@ -422,11 +384,11 @@ def _validate_admin_text(value: str | None, *, field_name: str, max_length: int)
     return ensure_safe_text_input(value, field_name=field_name, max_length=max_length)
 
 
-def _business_profile_owner_user_id(current_client: dict[str, Any]) -> str:
-    return sanitize_text(current_client.get("client_id"), max_length=100) or ""
+def _business_profile_owner_admin_id(current_admin: dict[str, Any]) -> str:
+    return sanitize_text(current_admin.get("admin_id") or current_admin.get("client_id"), max_length=100) or ""
 
-async def _trigger_business_profile_refresh(current_client: dict[str, Any], *, reason: str) -> bool:
-    client_id = sanitize_text(current_client.get("client_id"), max_length=100) or ""
+async def _trigger_admin_business_profile_refresh(current_admin: dict[str, Any], *, reason: str) -> bool:
+    client_id = sanitize_text(current_admin.get("admin_id") or current_admin.get("client_id"), max_length=100) or ""
     if not client_id:
         return False
     await delete_cache_value(f"system_prompt_{client_id}")
@@ -461,16 +423,20 @@ def _build_pdf_quota_payload(snapshot: dict[str, Any] | None) -> dict[str, Any]:
     }
 
 
+def _attach_admin_identifiers(item: dict[str, Any], *, admin_id: str | None = None) -> dict[str, Any]:
+    normalized = dict(item or {})
+    legacy_client_id = sanitize_text(normalized.get("client_id") or admin_id, max_length=100) or ""
+    resolved_admin_id = sanitize_text(normalized.get("admin_id") or admin_id or legacy_client_id, max_length=100) or legacy_client_id
+    if resolved_admin_id:
+        normalized["admin_id"] = resolved_admin_id
+    if legacy_client_id:
+        normalized["legacy_client_id"] = legacy_client_id
+        normalized["client_id"] = legacy_client_id
+    return normalized
+
+
 def _ensure_request_size_within_limit(request: Request, *, max_bytes: int, raw_body: bytes | None = None) -> None:
-    content_length_header = (request.headers.get("content-length") or "").strip()
-    if content_length_header:
-        try:
-            if int(content_length_header) > max_bytes:
-                raise HTTPException(status_code=413, detail="Payload too large. Maximum 15MB allowed.")
-        except ValueError:
-            pass
-    if raw_body is not None and len(raw_body) > max_bytes:
-        raise HTTPException(status_code=413, detail="Payload too large. Maximum 15MB allowed.")
+    return None
 
 
 def _coerce_uploaded_file(value: Any) -> UploadFile | None:
@@ -481,19 +447,6 @@ def _coerce_uploaded_file(value: Any) -> UploadFile | None:
     if hasattr(value, "filename") and hasattr(value, "read"):
         return value  # type: ignore[return-value]
     return None
-
-def _serialize_staff_invite(invite: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": sanitize_text(invite.get("id"), max_length=64) or "",
-        "email": sanitize_text(invite.get("email"), max_length=255) or "",
-        "role": sanitize_text(invite.get("role"), max_length=30) or "staff",
-        "status": sanitize_text(invite.get("status"), max_length=20) or "pending",
-        "created_at": sanitize_text(invite.get("created_at"), max_length=80) or None,
-        "expires_at": sanitize_text(invite.get("expires_at"), max_length=80) or None,
-        "accepted_at": sanitize_text(invite.get("accepted_at"), max_length=80) or None,
-        "revoked_at": sanitize_text(invite.get("revoked_at"), max_length=80) or None,
-    }
-
 
 async def _build_business_profile_response(
     profile: dict[str, Any] | None,
@@ -517,12 +470,12 @@ async def _build_business_profile_response(
     return base
 
 
-def _audit_actor_label(current_client: dict[str, Any]) -> str:
+def _audit_admin_actor_label(current_admin: dict[str, Any]) -> str:
     return (
-        sanitize_text(current_client.get("name"), max_length=120)
-        or sanitize_text(current_client.get("business_name"), max_length=120)
-        or sanitize_text(current_client.get("client_id"), max_length=120)
-        or "client"
+        sanitize_text(current_admin.get("name"), max_length=120)
+        or sanitize_text(current_admin.get("business_name"), max_length=120)
+        or sanitize_text(current_admin.get("admin_id") or current_admin.get("client_id"), max_length=120)
+        or "admin"
     )
 
 
@@ -530,7 +483,7 @@ DEFAULT_PLATFORM_BRAND_NAME = sanitize_text(os.getenv("PLATFORM_BRAND_NAME"), ma
 DEFAULT_WIDGET_BRAND_NAME = f"{DEFAULT_PLATFORM_BRAND_NAME} Assistant"
 DEFAULT_POWERED_BY_LABEL = f"Powered by {DEFAULT_PLATFORM_BRAND_NAME}"
 
-async def _resolve_client_branding(
+async def _resolve_admin_branding(
     client: dict[str, Any],
     *,
     billing: dict[str, Any] | None = None,
@@ -539,29 +492,27 @@ async def _resolve_client_branding(
     billing_snapshot = billing or await get_client_billing_snapshot(client["client_id"])
     profile_row = profile or await get_business_profile(client["client_id"]) or {}
     site_branding = await get_site_branding_snapshot()
-    plan_code = sanitize_text(billing_snapshot.get("plan_code"), max_length=40) or "trial"
-    branding_banned = bool(billing_snapshot.get("is_branding_banned"))
-    custom_name_allowed = not branding_banned and plan_allows_custom_brand_name(plan_code)
-    custom_logo_allowed = not branding_banned and plan_allows_custom_logo(plan_code)
-    custom_favicon_allowed = not branding_banned and plan_allows_custom_favicon(plan_code)
+    plan_code = sanitize_text(billing_snapshot.get("plan_code"), max_length=40) or "admin"
+    branding_banned = False
+    custom_name_allowed = True
+    custom_logo_allowed = True
+    custom_favicon_allowed = True
     requested_display_name = sanitize_text(profile_row.get("brand_display_name"), max_length=120) or None
     base_business_name = sanitize_text(client.get("business_name"), max_length=200) or DEFAULT_WIDGET_BRAND_NAME
-    display_name = requested_display_name if custom_name_allowed and requested_display_name else base_business_name
-    if branding_banned:
-        display_name = DEFAULT_WIDGET_BRAND_NAME
+    display_name = requested_display_name if requested_display_name else base_business_name
 
     site_logo_image_url = sanitize_text(site_branding.get("logo_image_url"), max_length=1000) or None
     site_favicon_image_url = sanitize_text(site_branding.get("favicon_image_url"), max_length=1000) or None
-    logo_image_url = sanitize_text(profile_row.get("logo_image_url"), max_length=1000) if custom_logo_allowed else None
-    favicon_image_url = sanitize_text(profile_row.get("favicon_image_url"), max_length=1000) if custom_favicon_allowed else None
+    logo_image_url = sanitize_text(profile_row.get("logo_image_url"), max_length=1000) or None
+    favicon_image_url = sanitize_text(profile_row.get("favicon_image_url"), max_length=1000) or None
     if not logo_image_url:
         logo_image_url = site_logo_image_url
-    if not favicon_image_url and custom_favicon_allowed:
+    if not favicon_image_url:
         favicon_image_url = logo_image_url
     if not favicon_image_url:
         favicon_image_url = site_favicon_image_url or logo_image_url
 
-    watermark_required = branding_banned or plan_requires_trendingai_watermark(plan_code)
+    watermark_required = False
     return {
         "display_name": display_name,
         "logo_image_url": logo_image_url or None,
@@ -576,16 +527,16 @@ async def _resolve_client_branding(
     }
 
 
-async def _create_settings_audit_entry(current_client: dict[str, Any], action_type: str, note: str) -> None:
+async def _create_admin_settings_audit_entry(current_admin: dict[str, Any], action_type: str, note: str) -> None:
     try:
         await create_settings_audit_log(
-            current_client["client_id"],
+            current_admin["client_id"],
             action_type,
-            _audit_actor_label(current_client),
+            _audit_admin_actor_label(current_admin),
             sanitize_text(note, max_length=2000),
         )
     except Exception:
-        logger.exception("Unable to create settings audit log for %s", current_client.get("client_id"))
+        logger.exception("Unable to create settings audit log for %s", current_admin.get("client_id"))
 
 def _ensure_revision_match(expected_revision: str | None, current_revision: str, *, section_name: str) -> None:
     safe_expected = _normalize_revision(expected_revision)
@@ -596,12 +547,12 @@ def _ensure_revision_match(expected_revision: str | None, current_revision: str,
         )
 
 
-async def _apply_client_account_settings(payload: "AccountSettingsPayload", current_client: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    latest_client = await get_client_by_id(current_client["client_id"]) or current_client
-    _ensure_revision_match(payload.revision, _client_settings_revision(latest_client), section_name="Account settings")
+async def _apply_admin_account_settings(payload: "AccountSettingsPayload", current_admin: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    latest_admin = await get_admin_by_id(current_admin["client_id"]) or current_admin
+    _ensure_revision_match(payload.revision, _client_settings_revision(latest_admin), section_name="Account settings")
 
-    current_email = sanitize_text(latest_client.get("email"), max_length=255).lower() or None
-    current_phone = sanitize_text(latest_client.get("phone_number"), max_length=40) or None
+    current_email = sanitize_text(latest_admin.get("email"), max_length=255).lower() or None
+    current_phone = sanitize_text(latest_admin.get("phone_number"), max_length=40) or None
     next_email = current_email
     next_phone = current_phone
     changed_fields: list[str] = []
@@ -609,8 +560,8 @@ async def _apply_client_account_settings(payload: "AccountSettingsPayload", curr
     if (payload.email or "").strip():
         validated_email = _validate_email(payload.email)
         if validated_email != current_email:
-            existing_email_client = await get_client_by_email(validated_email)
-            if existing_email_client and existing_email_client.get("client_id") != latest_client.get("client_id"):
+            existing_email_admin = await get_admin_by_email(validated_email)
+            if existing_email_admin and existing_email_admin.get("client_id") != latest_admin.get("client_id"):
                 raise HTTPException(status_code=409, detail="Email is already registered.")
             next_email = validated_email
             changed_fields.append("email")
@@ -618,8 +569,8 @@ async def _apply_client_account_settings(payload: "AccountSettingsPayload", curr
     if (payload.phone_number or "").strip():
         validated_phone = _validate_phone_number(payload.phone_number or "")
         if validated_phone != current_phone:
-            existing_phone_client = await get_client_by_phone_number(validated_phone)
-            if existing_phone_client and existing_phone_client.get("client_id") != latest_client.get("client_id"):
+            existing_phone_admin = await get_admin_by_phone_number(validated_phone)
+            if existing_phone_admin and existing_phone_admin.get("client_id") != latest_admin.get("client_id"):
                 raise HTTPException(status_code=409, detail="Phone number is already registered.")
             next_phone = validated_phone
             changed_fields.append("phone_number")
@@ -635,10 +586,10 @@ async def _apply_client_account_settings(payload: "AccountSettingsPayload", curr
         changed_fields.append("m_pin")
 
     if not changed_fields:
-        return latest_client, []
+        return latest_admin, []
 
-    current_password_hash = sanitize_text(latest_client.get("password_hash"), max_length=255) or None
-    current_m_pin_hash = sanitize_text(latest_client.get("m_pin_hash"), max_length=255) or None
+    current_password_hash = sanitize_text(latest_admin.get("password_hash"), max_length=255) or None
+    current_m_pin_hash = sanitize_text(latest_admin.get("m_pin_hash"), max_length=255) or None
     changing_password_scope = any(field in changed_fields for field in {"email", "password"})
     changing_pin_scope = any(field in changed_fields for field in {"phone_number", "m_pin"})
 
@@ -681,17 +632,17 @@ async def _apply_client_account_settings(payload: "AccountSettingsPayload", curr
                 )
 
     updated_client = await update_client_auth_credentials(
-        latest_client["client_id"],
+        latest_admin["client_id"],
         phone_number=next_phone,
         email=next_email,
         password_hash=next_password_hash,
         m_pin_hash=next_m_pin_hash,
     )
     if not updated_client:
-        raise HTTPException(status_code=404, detail="Client not found.")
+        raise HTTPException(status_code=404, detail="Admin not found.")
 
-    await invalidate_client_auth_cache(
-        latest_client["client_id"],
+    await invalidate_admin_auth_cache(
+        latest_admin["client_id"],
         phone_number=next_phone,
         email=next_email,
         previous_phone_number=current_phone,
@@ -705,27 +656,6 @@ def _widget_allowed_suffixes() -> set[str]:
     for suffixes in WIDGET_ALLOWED_FILENAME_EXTENSIONS.values():
         allowed.update(suffixes)
     return allowed
-
-
-def _staff_feature_for_path(path: str) -> str | None:
-    normalized_path = (path or "").strip().lower()
-    if normalized_path.startswith("/api/client/live-chat/"):
-        return "live_chat"
-    if normalized_path.startswith("/api/client/billing/"):
-        return "billing"
-    if normalized_path.startswith("/api/client/analytics") or normalized_path.startswith("/api/client/dashboard-overview"):
-        return "analytics"
-    if normalized_path.startswith("/api/client/leads") or normalized_path.startswith("/api/client/orders") or normalized_path.startswith("/api/client/scheduled-tasks"):
-        return "analytics"
-    if normalized_path.startswith("/api/client/knowledge") or normalized_path.startswith("/api/client/scrape"):
-        return "knowledge"
-    if normalized_path.startswith("/api/client/settings") or normalized_path.startswith("/api/client/business-profile") or normalized_path.startswith("/api/client/persona") or normalized_path.startswith("/api/client/integrations") or normalized_path.startswith("/api/client/widget-settings"):
-        return "settings"
-    if normalized_path.startswith(PRIMARY_CHAT_ROUTE_PREFIX):
-        return PRIMARY_CHAT_FEATURE_KEY
-    if normalized_path.startswith("/api/v1/client/invite-staff") or normalized_path.startswith("/api/v1/client/invites") or normalized_path.startswith("/api/v1/client/staff"):
-        return "settings"
-    return None
 
 
 def _generate_widget_session_id() -> str:
@@ -793,25 +723,9 @@ def _extract_live_actor_from_request(request: Request) -> tuple[str, str]:
     return actor_id, actor_label
 
 
-def _live_actor_identity(current_client: dict[str, Any]) -> tuple[str, str]:
-    auth_role = sanitize_text(current_client.get("auth_role"), max_length=20) or "client"
-    if auth_role == "staff":
-        staff_user_id = sanitize_text(current_client.get("staff_user_id"), max_length=100) or ""
-        staff_name = sanitize_text(current_client.get("staff_name"), max_length=120) or sanitize_text(current_client.get("name"), max_length=120) or "Staff"
-        return (f"staff:{staff_user_id}" if staff_user_id else "", staff_name)
-    owner_label = sanitize_text(current_client.get("name"), max_length=120) or sanitize_text(current_client.get("business_name"), max_length=120) or "Owner"
-    return f"owner:{sanitize_text(current_client.get('client_id'), max_length=100) or ''}", owner_label
-
-
-def _extract_staff_user_id_from_actor(actor_id: str | None) -> str:
-    safe_actor_id = sanitize_text(actor_id, max_length=160) or ""
-    if safe_actor_id.startswith("staff:"):
-        return sanitize_text(safe_actor_id.split(":", 1)[1], max_length=100) or ""
-    return ""
-
-
-def _staff_socket_key(client_id: str, staff_user_id: str) -> str:
-    return f"{sanitize_text(client_id, max_length=100) or ''}:{sanitize_text(staff_user_id, max_length=100) or ''}"
+def _live_admin_actor_identity(current_admin: dict[str, Any]) -> tuple[str, str]:
+    owner_label = sanitize_text(current_admin.get("name"), max_length=120) or sanitize_text(current_admin.get("business_name"), max_length=120) or "Admin"
+    return f"owner:{sanitize_text(current_admin.get('client_id'), max_length=100) or ''}", owner_label
 
 
 def _sanitize_page_url(value: str | None) -> str:
@@ -1199,15 +1113,15 @@ def _normalize_domain(value: str) -> str | None:
     return hostname or None
 
 
-async def _refresh_business_profile_knowledge(current_client: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
-    assets = await list_business_profile_assets(current_client["client_id"], limit=None)
-    existing_chunks = await list_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
+async def _refresh_admin_business_profile_knowledge(current_admin: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    assets = await list_business_profile_assets(current_admin["client_id"], limit=None)
+    existing_chunks = await list_knowledge_chunks_by_source_type(current_admin["client_id"], "business_profile")
     for chunk in existing_chunks:
         await delete_knowledge_record(chunk["id"])
-    await delete_knowledge_chunks_by_source_type(current_client["client_id"], "business_profile")
+    await delete_knowledge_chunks_by_source_type(current_admin["client_id"], "business_profile")
     return await embed_knowledge(
-        client_id=current_client["client_id"],
-        text=_build_business_profile_memory(current_client, profile, assets),
+        client_id=current_admin["client_id"],
+        text=_build_business_profile_memory(current_admin, profile, assets),
         source="business-profile",
         source_type="business_profile",
     )
@@ -1220,12 +1134,12 @@ async def _process_knowledge_sync_job(job: dict[str, Any]) -> None:
         return
 
     if job_type == "business_profile_sync":
-        current_client = await get_client_by_id(client_id)
-        if not current_client:
+        current_admin = await get_admin_by_id(client_id)
+        if not current_admin:
             return
         profile = await get_business_profile(client_id) or {}
-        await _refresh_business_profile_knowledge(current_client, profile)
-        await _invalidate_client_read_caches(client_id, phone_number=current_client.get("phone_number"))
+        await _refresh_admin_business_profile_knowledge(current_admin, profile)
+        await _invalidate_admin_read_caches(client_id, phone_number=current_admin.get("phone_number"))
         return
 
     if job_type == "knowledge_embed":
@@ -1251,7 +1165,7 @@ async def _process_knowledge_sync_job(job: dict[str, Any]) -> None:
                 source_label=source_label,
                 body=f"Indexed {int(sync_result.get('indexed_chunks') or 0)} knowledge chunk(s) from {source_type}.",
             )
-        await _invalidate_client_read_caches(client_id, phone_number=sanitize_text(job.get("phone_number"), max_length=40))
+        await _invalidate_admin_read_caches(client_id, phone_number=sanitize_text(job.get("phone_number"), max_length=40))
 
 
 async def _knowledge_sync_worker(worker_index: int) -> None:
@@ -1361,37 +1275,11 @@ def enqueue_knowledge_embed_job(
 
 
 async def _enforce_business_profile_asset_quota(client_id: str, owner_user_id: str | None = None) -> None:
-    asset_count = await count_business_profile_assets(client_id, owner_user_id)
-    if asset_count >= MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Reference file limit reached. Delete old files or keep uploads under {MAX_BUSINESS_PROFILE_ASSETS_PER_CLIENT} items.",
-        )
+    return None
 
 
 async def _enforce_knowledge_quota(client_id: str, text: str) -> None:
-    source_count, chunk_count = await asyncio.gather(
-        count_knowledge_sources(client_id),
-        count_knowledge_chunks(client_id),
-    )
-    if source_count >= MAX_KNOWLEDGE_SOURCES_PER_CLIENT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Knowledge source limit reached. Keep total sources under {MAX_KNOWLEDGE_SOURCES_PER_CLIENT}.",
-        )
-
-    estimated_chunks = len(chunk_text(text))
-    if estimated_chunks > MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD:
-        raise HTTPException(
-            status_code=400,
-            detail=f"This upload is too large for one sync. Keep it under about {MAX_KNOWLEDGE_CHUNKS_PER_UPLOAD} chunks or split it into smaller files.",
-        )
-
-    if chunk_count + estimated_chunks > MAX_KNOWLEDGE_CHUNKS_PER_CLIENT:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Knowledge chunk limit reached. Delete old knowledge or keep total chunks under {MAX_KNOWLEDGE_CHUNKS_PER_CLIENT}.",
-        )
+    return None
 
 
 def _truncate_knowledge_text_to_chunk_budget(text: str, *, max_chunks: int) -> tuple[str, bool]:
@@ -1516,7 +1404,7 @@ async def lifespan(_: FastAPI):
     await close_realtime_resources()
 
 
-app = FastAPI(title="Multi-Tenant AI Agent SaaS", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="AI Admin Platform", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 app.state.limiter = slowapi_limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
@@ -1551,23 +1439,6 @@ def _get_process_cpu_percent() -> float | None:
         return round(min((elapsed_cpu / elapsed_wall) * 100.0, 100.0), 2)
     except Exception:
         return None
-
-
-def _build_super_admin_runtime_health() -> dict[str, Any]:
-    connection_stats = SOCKET_REGISTRY.stats()
-    return {
-        "system": {
-            "cpu_percent": _get_process_cpu_percent(),
-            "memory_mb": _get_process_memory_mb(),
-            "service_name": SERVICE_NAME,
-        },
-        "websocket": {
-            "connections": {
-                **connection_stats,
-            }
-        },
-        "runtime_metrics": snapshot_runtime_metrics(),
-    }
 
 
 @app.middleware("http")
@@ -1668,10 +1539,8 @@ async def add_security_headers(request: Request, call_next):
 @app.middleware("http")
 async def enforce_universal_request_security(request: Request, call_next):
     path = (request.url.path or "").strip().lower()
-    is_super_admin_request = path.startswith("/api/super-admin/") or path.startswith("/api/admin/")
-
     try:
-        if path.startswith("/api/") and not is_super_admin_request:
+        if path.startswith("/api/"):
             await rate_limit_request(request)
             ensure_query_params_safe(request)
 
@@ -1718,15 +1587,13 @@ async def enforce_runtime_maintenance_mode(request: Request, call_next):
     if request.method == "OPTIONS":
         return await call_next(request)
     if (
-        path.startswith("/api/super-admin/")
-        or path.startswith("/api/admin/")
-        or path in {"/health", "/healthz", "/readyz", "/livez"}
+        path in {"/health", "/healthz", "/readyz", "/livez"}
         or path.startswith("/api/auth/")
     ):
         return await call_next(request)
     settings = await get_runtime_settings_snapshot()
     if bool(settings.get("MAINTENANCE_MODE")) and (
-        path.startswith("/api/client/")
+        path.startswith("/api/admin/")
         or path.startswith("/api/public/widget/")
         or path.startswith("/generate-audio")
     ):
@@ -1739,7 +1606,7 @@ async def enforce_runtime_maintenance_mode(request: Request, call_next):
 
 @app.middleware("http")
 async def client_api_cors(request: Request, call_next):
-    if request.url.path.startswith("/api/client/"):
+    if request.url.path.startswith("/api/admin/"):
         origin = _resolve_allowed_origin(request, allowed_origins=ALLOWED_ORIGINS)
         headers = _cors_headers_for_origin(origin, allow_credentials=True)
         if request.method == "OPTIONS":
@@ -1752,54 +1619,31 @@ async def client_api_cors(request: Request, call_next):
 
 
 @app.middleware("http")
-async def enforce_staff_api_permissions(request: Request, call_next):
-    feature_name = _staff_feature_for_path(request.url.path)
-    if not feature_name:
-        return await call_next(request)
-    authorization = (request.headers.get("authorization") or "").strip()
-    if not authorization.lower().startswith("bearer "):
-        return await call_next(request)
-    token = authorization[7:].strip()
-    if not token:
-        return await call_next(request)
-    try:
-        current_client = await decode_access_token(token)
-    except HTTPException:
-        return await call_next(request)
-    try:
-        _ensure_staff_feature_access(current_client, feature_name)
-    except HTTPException as exc:
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-    return await call_next(request)
-
-
-@app.middleware("http")
 async def enforce_plan_api_entitlements(request: Request, call_next):
-    feature_name = path_plan_feature(request.method, request.url.path)
-    if not feature_name:
-        return await call_next(request)
-    authorization = (request.headers.get("authorization") or "").strip()
-    if not authorization.lower().startswith("bearer "):
-        return await call_next(request)
-    token = authorization[7:].strip()
-    if not token:
-        return await call_next(request)
-    try:
-        current_client = await decode_access_token(token)
-    except HTTPException:
-        return await call_next(request)
-    try:
-        billing = await _ensure_client_access(current_client)
-        await check_plan_entitlement(current_client["client_id"], feature_name, billing=billing)
-    except HTTPException as exc:
-        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     return await call_next(request)
 
 
 _JSON_CACHE_LOCKS: dict[str, asyncio.Lock] = {}
 
 
+def _should_use_runtime_redis_cache(key: str) -> bool:
+    normalized = str(key or "").strip().lower()
+    return normalized.startswith(("live-chat:", "widget:config:", "wa:"))
+
+
+async def _resolve_json_cache_loader(loader) -> Any:
+    value = loader()
+    if inspect.isawaitable(value):
+        value = await value
+    return value
+
+
 async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
+    if not _should_use_runtime_redis_cache(key):
+        lock = _JSON_CACHE_LOCKS.setdefault(key, asyncio.Lock())
+        async with lock:
+            return await _resolve_json_cache_loader(loader)
+
     cached_value = await get_json_cache(key)
     if cached_value is not None:
         return cached_value
@@ -1808,9 +1652,7 @@ async def _get_or_set_json_cache(key: str, ttl_seconds: int, loader) -> Any:
         cached_value = await get_json_cache(key)
         if cached_value is not None:
             return cached_value
-        value = loader()
-        if inspect.isawaitable(value):
-            value = await value
+        value = await _resolve_json_cache_loader(loader)
         await set_json_cache(key, value, ttl_seconds)
         return value
 
@@ -1828,19 +1670,21 @@ async def _release_distributed_cache_lock(lock_key: str, token: str) -> None:
 
 
 async def _get_or_set_json_cache_distributed(key: str, ttl_seconds: int, loader, *, lock_timeout_ms: int = DASHBOARD_CACHE_LOCK_TIMEOUT_MS) -> Any:
+    local_lock = _JSON_CACHE_LOCKS.setdefault(key, asyncio.Lock())
+    if not _should_use_runtime_redis_cache(key):
+        async with local_lock:
+            return await _resolve_json_cache_loader(loader)
+
     cached_value = await get_json_cache(key)
     if cached_value is not None:
         return cached_value
 
-    local_lock = _JSON_CACHE_LOCKS.setdefault(key, asyncio.Lock())
     if chat_memory_redis is None:
         async with local_lock:
             cached_value = await get_json_cache(key)
             if cached_value is not None:
                 return cached_value
-            value = loader()
-            if inspect.isawaitable(value):
-                value = await value
+            value = await _resolve_json_cache_loader(loader)
             await set_json_cache(key, value, ttl_seconds)
             return value
 
@@ -1866,16 +1710,14 @@ async def _get_or_set_json_cache_distributed(key: str, ttl_seconds: int, loader,
             if acquired:
                 await _release_distributed_cache_lock(lock_key, lock_token)
             return cached_value
-        value = loader()
-        if inspect.isawaitable(value):
-            value = await value
+        value = await _resolve_json_cache_loader(loader)
         await set_json_cache(key, value, ttl_seconds)
         if acquired:
             await _release_distributed_cache_lock(lock_key, lock_token)
         return value
 
 
-async def _invalidate_client_read_caches(
+async def _invalidate_admin_read_caches(
     client_id: str,
     *,
     phone_number: str | None = None,
@@ -1897,13 +1739,12 @@ async def _invalidate_client_read_caches(
     if include_widget:
         keys.append(_cache_key_widget_config(client_id))
     await delete_cache_values(keys)
-    await invalidate_client_auth_cache(client_id, phone_number)
+    await invalidate_admin_auth_cache(client_id, phone_number)
 
 
-app.include_router(payment_router)
 app.include_router(
     build_messaging_router(
-        invalidate_client_read_caches=_invalidate_client_read_caches,
+        invalidate_client_read_caches=_invalidate_admin_read_caches,
         validate_admin_text=_validate_admin_text,
         generate_ai_reply=generate_ai_reply,
     )
@@ -1966,6 +1807,7 @@ async def _load_knowledge_overview(client_id: str) -> dict[str, Any]:
             "uploaded_files": int((summary or {}).get("uploaded_files") or 0),
             "manual_entries": int((summary or {}).get("manual_entries") or 0),
             "internal_sops": int((summary or {}).get("internal_sops") or 0),
+            "reply_rules": int((summary or {}).get("reply_rules") or 0),
         },
         "recent_activity": [
             {
@@ -2023,11 +1865,11 @@ def _normalize_internal_sop_expiry(value: str | None) -> str | None:
     return parsed.astimezone(timezone.utc).isoformat()
 
 
-async def _load_client_leads(client_id: str) -> dict[str, Any]:
-    items = await list_client_leads(client_id)
+async def _load_admin_leads(client_id: str) -> dict[str, Any]:
+    items = await list_admin_leads(client_id)
     normalized_items: list[dict[str, Any]] = []
     for item in items:
-        normalized_item = dict(item)
+        normalized_item = _attach_admin_identifiers(dict(item), admin_id=client_id)
         normalized_item["visitor_journey"] = _deserialize_visitor_journey(normalized_item.get("visitor_journey"))
         normalized_items.append(normalized_item)
     return {"items": normalized_items}
@@ -2088,6 +1930,10 @@ def _is_recent_analytics_timestamp(value: str | None, *, window_days: int = ANAL
     parsed = _parse_iso_datetime(value)
     if parsed is None:
         return False
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    else:
+        parsed = parsed.astimezone(timezone.utc)
     return parsed >= datetime.now(timezone.utc) - timedelta(days=window_days)
 
 
@@ -2151,10 +1997,10 @@ def _extract_top_questions(histories: list[tuple[str, list[dict[str, Any]]]]) ->
     return top_items, sum(counts.values())
 
 
-async def _load_client_analytics(client_id: str) -> dict[str, Any]:
+async def _load_admin_analytics(client_id: str) -> dict[str, Any]:
     lead_counts, leads, active_sessions = await asyncio.gather(
         list_lead_counts_for_last_7_days(client_id),
-        list_client_leads(client_id),
+        list_admin_leads(client_id),
         list_active_sessions(client_id),
     )
 
@@ -2234,7 +2080,8 @@ async def _archive_expired_internal_sops_job() -> None:
 
 
 async def _load_knowledge_jobs(client_id: str) -> dict[str, Any]:
-    return {"items": await list_knowledge_crawl_jobs(client_id)}
+    items = await list_knowledge_crawl_jobs(client_id)
+    return {"items": [_attach_admin_identifiers(item, admin_id=client_id) for item in items]}
 
 
 async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, phone_number: str | None) -> None:
@@ -2248,81 +2095,23 @@ async def _run_knowledge_crawl_job(job_id: str, client_id: str, safe_url: str, p
     )
 
 
-async def _serialize_client(client: dict[str, Any]) -> dict[str, Any]:
-    return await _serialize_client_service(
-        client,
+async def _serialize_admin(admin_record: dict[str, Any]) -> dict[str, Any]:
+    return await _serialize_admin_profile_service(
+        admin_record,
         sanitize_text=sanitize_text,
-        resolve_client_branding=_resolve_client_branding,
+        resolve_admin_branding=_resolve_admin_branding,
         client_settings_revision=_client_settings_revision,
         widget_settings_revision=_widget_settings_revision,
         safe_widget_color=_safe_widget_color,
     )
 
 
-async def _ensure_client_access(current_client: dict[str, Any]) -> dict[str, Any]:
-    billing = await sync_client_billing_state(current_client["client_id"])
-    leads_limit = int(billing.get("leads_limit") or 0)
-    if billing.get("billing_status") == "active" and leads_limit > 0:
-        leads_used = await count_client_leads(current_client["client_id"])
-        if leads_used >= leads_limit:
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "message": "Your lead limit has been reached. Please renew or upgrade your plan to continue.",
-                    "billing": {
-                        **billing,
-                        "payment_required": True,
-                        "access_blocked": True,
-                        "blocked_reason": f"Lead limit reached ({leads_used}/{leads_limit}).",
-                        "leads_limit": leads_limit,
-                        "leads_used": leads_used,
-                    },
-                },
-            )
-    if billing.get("access_blocked"):
-        raise HTTPException(
-            status_code=402,
-            detail={
-                "message": "Your free trial or paid plan is inactive. Please renew billing to continue.",
-                "billing": billing,
-            },
-        )
-    return billing
+async def _ensure_admin_access(current_admin: dict[str, Any]) -> dict[str, Any]:
+    return await sync_client_billing_state(current_admin["client_id"])
 
 
-def _require_workspace_owner(current_client: dict[str, Any]) -> None:
-    if (sanitize_text(current_client.get("auth_role"), max_length=20) or "client") == "staff":
-        raise HTTPException(status_code=403, detail="This action is only available to the workspace owner.")
-
-
-def _ensure_staff_feature_access(current_client: dict[str, Any], feature_name: str) -> None:
-    if (sanitize_text(current_client.get("auth_role"), max_length=20) or "client") != "staff":
-        return
-    permissions = get_staff_permissions(current_client.get("staff_permissions"))
-    if permissions.get("live_chat_only"):
-        allowed = feature_name in {"live_chat", "live_chat_takeover"}
-        if not allowed:
-            raise HTTPException(status_code=403, detail="Permission Denied")
-    permission_key_map = {
-        "analytics": "view_analytics",
-        "knowledge": "access_knowledge_base",
-        "billing": "manage_billing",
-        "live_chat": "access_live_chat",
-        "live_chat_takeover": "access_live_chat",
-        PRIMARY_CHAT_FEATURE_KEY: PRIMARY_CHAT_PERMISSION_KEY,
-        "settings": "access_settings",
-    }
-    permission_key = permission_key_map.get(feature_name)
-    if permission_key and not permissions.get(permission_key, False):
-        raise HTTPException(status_code=403, detail="Permission Denied")
-
-
-def _raise_plan_upgrade_required(*, current_plan: str | None, required_plan: str, feature_name: str) -> None:
-    _raise_plan_upgrade_required_external(
-        current_plan=current_plan,
-        required_plan=required_plan,
-        feature_name=feature_name,
-    )
+def _require_admin_panel_access(current_admin: dict[str, Any]) -> None:
+    return None
 
 
 async def check_plan_entitlement(
@@ -2332,12 +2121,7 @@ async def check_plan_entitlement(
     billing: dict[str, Any] | None = None,
     current_count: int | None = None,
 ) -> dict[str, Any]:
-    return await require_plan_entitlement(
-        client_id,
-        feature_name,
-        billing=billing,
-        current_count=current_count,
-    )
+    return billing or await get_client_billing_snapshot(client_id)
 
 
 async def _count_used_website_links(client_id: str) -> int:
@@ -2363,123 +2147,16 @@ async def _safe_send(websocket: WebSocket, payload: dict[str, Any]) -> None:
         return
 
 
-async def _assign_live_chat_session(
-    client_id: str,
-    session_id: str,
-    *,
-    staff_user_id: str | None,
-    staff_name: str | None,
-    assigned_by_actor_id: str | None = None,
-) -> dict[str, str]:
-    safe_session_id = sanitize_text(session_id, max_length=120) or ""
-    safe_staff_user_id = sanitize_text(staff_user_id, max_length=100) or ""
-    safe_staff_name = sanitize_text(staff_name, max_length=160) or ""
-    actor_id = f"staff:{safe_staff_user_id}" if safe_staff_user_id else ""
-    await set_assigned_staff(
-        safe_session_id,
-        safe_staff_user_id or None,
-        safe_staff_name or None,
-        actor_id=actor_id or None,
-    )
-    await upsert_chat_session_assignment(
-        client_id,
-        safe_session_id,
-        assigned_staff_id=safe_staff_user_id or None,
-        assigned_staff_name=safe_staff_name or None,
-        assigned_by_actor_id=assigned_by_actor_id,
-    )
-    await delete_cache_values(
-        [
-            _cache_key_live_chat_sessions(client_id),
-            _cache_key_live_chat_session_summary(client_id, safe_session_id),
-        ]
-    )
-    return {
-        "staff_user_id": safe_staff_user_id,
-        "staff_name": safe_staff_name,
-        "actor_id": actor_id,
-    }
-
-
-async def _list_live_chat_online_staff(client_id: str, *, force_refresh: bool = False) -> list[dict[str, Any]]:
-    cache_key = _cache_key_live_chat_online_staff(client_id)
-    if not force_refresh:
-        cached = await get_json_cache(cache_key)
-        if isinstance(cached, list):
-            return cached
-    items = await list_online_staff(client_id)
-    filtered = [item for item in items if (sanitize_text(item.get("role"), max_length=40) or "staff") == "staff"]
-    await set_json_cache(cache_key, filtered, LIVE_CHAT_ONLINE_STAFF_CACHE_TTL_SECONDS)
-    return filtered
-
-
 async def _pick_live_chat_assignee(client_id: str) -> dict[str, Any] | None:
-    candidates = await _list_live_chat_online_staff(client_id, force_refresh=True)
-    if not candidates:
-        return None
-    sessions = await list_active_sessions(client_id)
-    load_map: dict[str, int] = defaultdict(int)
-    for session in sessions:
-        assigned_staff_id = sanitize_text(session.get("assigned_staff_id"), max_length=100) or ""
-        if assigned_staff_id:
-            load_map[assigned_staff_id] += 1
-    candidates.sort(
-        key=lambda item: (
-            load_map.get(sanitize_text(item.get("staff_user_id"), max_length=100) or "", 0),
-            sanitize_text(item.get("last_seen"), max_length=80) or "",
-            sanitize_text(item.get("staff_name"), max_length=160) or "",
-        )
-    )
-    return candidates[0] if candidates else None
-
-
-async def _notify_specific_staff(client_id: str, staff_user_id: str, payload: dict[str, Any]) -> int:
-    safe_key = _staff_socket_key(client_id, staff_user_id)
-    stale_connections: set[WebSocket] = set()
-    delivered = 0
-    for socket in SOCKET_REGISTRY.iter_staff_sockets(safe_key):
-        try:
-            await socket.send_json(payload)
-            delivered += 1
-        except Exception:  # noqa: BLE001
-            stale_connections.add(socket)
-    for socket in stale_connections:
-        SOCKET_REGISTRY.unregister_staff_socket(safe_key, socket)
-        SOCKET_REGISTRY.drop_socket(socket)
-    return delivered
+    return None
 
 
 async def _auto_assign_human_handoff(client_id: str, session_id: str, reason: str | None = None) -> dict[str, str] | None:
-    candidate = await _pick_live_chat_assignee(client_id)
-    if not candidate:
-        return None
-    assignment = await _assign_live_chat_session(
-        client_id,
-        session_id,
-        staff_user_id=sanitize_text(candidate.get("staff_user_id"), max_length=100) or "",
-        staff_name=sanitize_text(candidate.get("staff_name"), max_length=160) or "Staff",
-        assigned_by_actor_id="system:auto-router",
-    )
-    await _notify_specific_staff(
-        client_id,
-        assignment["staff_user_id"],
-        {
-            "type": "handover_assignment",
-            "sessionId": session_id,
-            "content": sanitize_text(reason, max_length=255) or "Visitor requested human support.",
-            "assignedStaffId": assignment["staff_user_id"],
-            "assignedStaffName": assignment["staff_name"],
-            "createdAt": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    return assignment
+    return None
 
 
-async def _filter_sessions_for_current_client(current_client: dict[str, Any], sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    if (sanitize_text(current_client.get("auth_role"), max_length=20) or "") != "staff":
-        return sessions
-    staff_user_id = sanitize_text(current_client.get("staff_user_id"), max_length=100) or ""
-    return [item for item in sessions if (sanitize_text(item.get("assigned_staff_id"), max_length=100) or "") == staff_user_id]
+async def _filter_sessions_for_current_admin(current_admin: dict[str, Any], sessions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sessions
 
 
 async def _load_live_chat_sessions_snapshot(client_id: str, *, force_refresh: bool = False) -> list[dict[str, Any]]:
@@ -2517,38 +2194,7 @@ async def _deliver_admin_payload_local(client_id: str, payload: dict[str, Any]) 
     delivered = 0
     for admin_socket in SOCKET_REGISTRY.iter_admin_sockets(client_id):
         try:
-            socket_meta = SOCKET_REGISTRY.get_admin_meta(admin_socket)
-            socket_payload = payload
-            if (sanitize_text(socket_meta.get("auth_role"), max_length=20) or "") == "staff":
-                staff_user_id = sanitize_text(socket_meta.get("staff_user_id"), max_length=100) or ""
-                if payload.get("type") == "session_list":
-                    socket_payload = {
-                        **payload,
-                        "sessions": [
-                            item
-                            for item in (payload.get("sessions") or [])
-                            if (sanitize_text(item.get("assigned_staff_id"), max_length=100) or "") == staff_user_id
-                        ],
-                    }
-                elif payload.get("type") == "session_upsert":
-                    session = payload.get("session") or {}
-                    assigned_staff_id = sanitize_text(session.get("assigned_staff_id"), max_length=100) or ""
-                    if assigned_staff_id != staff_user_id:
-                        continue
-                elif payload.get("type") == "handover_assignment":
-                    assigned_staff_id = sanitize_text(payload.get("assignedStaffId"), max_length=100) or ""
-                    if assigned_staff_id != staff_user_id:
-                        continue
-                elif payload.get("type") != "session_remove" and payload.get("sessionId"):
-                    session_snapshot = await _load_live_chat_session_summary(
-                        client_id,
-                        str(payload.get("sessionId") or ""),
-                        force_refresh=False,
-                    )
-                    assigned_staff_id = sanitize_text((session_snapshot or {}).get("assigned_staff_id"), max_length=100) or ""
-                    if assigned_staff_id != staff_user_id:
-                        continue
-            await admin_socket.send_json(socket_payload)
+            await admin_socket.send_json(payload)
             delivered += 1
         except Exception:  # noqa: BLE001
             stale_connections.add(admin_socket)
@@ -2727,26 +2373,6 @@ async def _ensure_live_chat_session_access(client_id: str, session_id: str) -> N
     raise HTTPException(status_code=404, detail="Session not found.")
 
 
-async def _ensure_staff_live_chat_assignment(current_client: dict[str, Any], session_id: str) -> None:
-    if (sanitize_text(current_client.get("auth_role"), max_length=20) or "") != "staff":
-        return
-    assigned = await get_assigned_staff(session_id)
-    assigned_staff_id = sanitize_text(assigned.get("staff_user_id"), max_length=100) or ""
-    staff_user_id = sanitize_text(current_client.get("staff_user_id"), max_length=100) or ""
-    if assigned_staff_id != staff_user_id:
-        raise HTTPException(status_code=403, detail="Permission Denied")
-
-
-async def _ensure_staff_actor_live_chat_assignment(session_id: str, actor_id: str | None) -> None:
-    staff_user_id = _extract_staff_user_id_from_actor(actor_id)
-    if not staff_user_id:
-        return
-    assigned = await get_assigned_staff(session_id)
-    assigned_staff_id = sanitize_text(assigned.get("staff_user_id"), max_length=100) or ""
-    if assigned_staff_id != staff_user_id:
-        raise HTTPException(status_code=403, detail="Permission Denied")
-
-
 async def _find_existing_live_chat_admin_message(session_id: str, client_message_id: str) -> dict[str, Any] | None:
     safe_client_message_id = sanitize_text(client_message_id, max_length=120) or ""
     if not safe_client_message_id:
@@ -2857,7 +2483,7 @@ async def global_exception_handler(request: Request, exc: Exception):
     return JSONResponse(status_code=500, content={"detail": "Something went wrong"})
 
 
-# Auth, public catalog, super-admin, and staff-management routes are registered
+# Auth, public catalog, and admin panel routes are registered
 # via modular router builders above to keep this file focused on hot-path APIs.
 app.include_router(
     build_auth_router(
@@ -2865,55 +2491,34 @@ app.include_router(
         startup_ready=STARTUP_READY,
         get_startup_error=lambda: STARTUP_ERROR,
         append_query_params=_append_query_params,
-        invalidate_client_read_caches=_invalidate_client_read_caches,
+        invalidate_client_read_caches=_invalidate_admin_read_caches,
         cache_key_client_me=_cache_key_client_me,
         cache_key_client_dashboard=_cache_key_client_dashboard,
         get_or_set_json_cache_distributed=_get_or_set_json_cache_distributed,
         dashboard_cache_ttl_seconds=DASHBOARD_CACHE_TTL_SECONDS,
         dashboard_cache_lock_timeout_ms=DASHBOARD_CACHE_LOCK_TIMEOUT_MS,
-        serialize_client=_serialize_client,
+        serialize_admin_profile=_serialize_admin,
         load_dashboard_overview=_load_dashboard_overview,
-        ensure_client_access=_ensure_client_access,
-        require_workspace_owner=_require_workspace_owner,
+        ensure_admin_access=_ensure_admin_access,
+        require_admin_panel_access=_require_admin_panel_access,
         check_plan_entitlement=check_plan_entitlement,
         track_dashboard_security_event=_track_dashboard_security_event,
     )
 )
+app.include_router(build_admin_router())
 app.include_router(
-    build_admin_router(
-        invalidate_client_read_caches=_invalidate_client_read_caches,
-        require_workspace_owner=_require_workspace_owner,
-        ensure_client_access=_ensure_client_access,
-        check_plan_entitlement=check_plan_entitlement,
-        create_settings_audit_entry=_create_settings_audit_entry,
-        serialize_staff_invite=_serialize_staff_invite,
-        upload_secure_image=_upload_secure_image,
-    )
-)
-app.include_router(
-    build_super_admin_router(
-        redis_client=chat_memory_redis,
-        runtime_health_provider=_build_super_admin_runtime_health,
-    )
-)
-app.include_router(
-    build_client_realtime_router(
+    build_admin_realtime_router(
         live_chat_payload_model=LiveChatAdminMessagePayload,
         session_payload_model=SessionPayload,
-        transfer_payload_model=TransferChatPayload,
-        ensure_client_access=_ensure_client_access,
+        ensure_admin_access=_ensure_admin_access,
         check_plan_entitlement=check_plan_entitlement,
         validate_admin_text=_validate_admin_text,
-        live_actor_identity=_live_actor_identity,
+        live_actor_identity=_live_admin_actor_identity,
         load_live_chat_sessions_snapshot=_load_live_chat_sessions_snapshot,
-        filter_sessions_for_current_client=_filter_sessions_for_current_client,
-        ensure_staff_feature_access=_ensure_staff_feature_access,
-        list_live_chat_online_staff=_list_live_chat_online_staff,
+        filter_sessions_for_current_admin=_filter_sessions_for_current_admin,
         ensure_live_chat_session_access=_ensure_live_chat_session_access,
-        ensure_staff_live_chat_assignment=_ensure_staff_live_chat_assignment,
         get_recent_messages=get_recent_messages,
         send_live_chat_admin_message=_send_live_chat_admin_message,
-        assign_live_chat_session=_assign_live_chat_session,
         ensure_human_owner_access=_ensure_human_owner_access,
         set_human_mode=set_human_mode,
         set_handover_request=set_handover_request,
@@ -2925,16 +2530,15 @@ app.include_router(
         notify_visitor=_notify_visitor,
         broadcast_to_admins=_broadcast_to_admins,
         broadcast_session_delta=_broadcast_session_delta,
-        notify_specific_staff=_notify_specific_staff,
         live_chat_admin_pause_seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS,
     )
 )
 app.include_router(
     build_settings_router(
-        get_current_client=get_current_client,
+        get_current_admin=get_current_admin,
         rate_limit_request=rate_limit_request,
         slowapi_limiter=slowapi_limiter,
-        ensure_client_access=_ensure_client_access,
+        ensure_admin_access=_ensure_admin_access,
         startup_ready=STARTUP_READY,
         get_startup_error=lambda: STARTUP_ERROR,
         chat_memory_redis=chat_memory_redis,
@@ -2950,17 +2554,17 @@ app.include_router(
         PersonaPreviewPayload=PersonaPreviewPayload,
         IntegrationPayload=IntegrationPayload,
         WidgetSettingsPayload=WidgetSettingsPayload,
-        serialize_client=_serialize_client,
+        serialize_admin_profile=_serialize_admin,
         ensure_revision_match=_ensure_revision_match,
         client_settings_revision=_client_settings_revision,
         update_client_profile=update_client_profile,
         validate_admin_text=_validate_admin_text,
-        invalidate_client_read_caches=_invalidate_client_read_caches,
-        create_settings_audit_entry=_create_settings_audit_entry,
-        apply_client_account_settings=_apply_client_account_settings,
+        invalidate_client_read_caches=_invalidate_admin_read_caches,
+        create_settings_audit_entry=_create_admin_settings_audit_entry,
+        apply_admin_account_settings=_apply_admin_account_settings,
         cache_key_client_me=_cache_key_client_me,
         get_or_set_json_cache_distributed=_get_or_set_json_cache_distributed,
-        revoke_client_auth_access=revoke_client_auth_access,
+        revoke_admin_auth_access=revoke_admin_auth_access,
         set_cache_value=set_cache_value,
         delete_cache_value=delete_cache_value,
         update_persona_settings=update_persona_settings,
@@ -2976,20 +2580,20 @@ app.include_router(
         widget_settings_revision=_widget_settings_revision,
         update_widget_settings=update_widget_settings,
         get_business_profile=get_business_profile,
-        business_profile_owner_user_id=_business_profile_owner_user_id,
+        business_profile_owner_user_id=_business_profile_owner_admin_id,
         build_business_profile_response=_build_business_profile_response,
-        resolve_client_branding=_resolve_client_branding,
+        resolve_admin_branding=_resolve_admin_branding,
         list_business_profile_assets=list_business_profile_assets,
         count_business_profile_assets=count_business_profile_assets,
         serialize_business_profile_asset=_serialize_business_profile_asset,
-        require_workspace_owner=_require_workspace_owner,
+        require_admin_panel_access=_require_admin_panel_access,
         sanitize_business_profile_text=_sanitize_business_profile_text,
         rate_limit_business_profile_image_upload=rate_limit_business_profile_image_upload,
         upload_secure_image=_upload_secure_image,
         sanitize_brand_display_name=_sanitize_brand_display_name,
         create_business_profile_history=create_business_profile_history,
         upsert_business_profile=upsert_business_profile,
-        trigger_business_profile_refresh=_trigger_business_profile_refresh,
+        trigger_business_profile_refresh=_trigger_admin_business_profile_refresh,
         enforce_business_profile_asset_quota=_enforce_business_profile_asset_quota,
         upload_business_profile_asset=_upload_business_profile_asset,
         create_business_profile_asset=create_business_profile_asset,
@@ -3002,14 +2606,14 @@ app.include_router(
 )
 app.include_router(
     build_leads_router(
-        get_current_client=get_current_client,
+        get_current_admin=get_current_admin,
         rate_limit_request=rate_limit_request,
-        ensure_client_access=_ensure_client_access,
+        ensure_admin_access=_ensure_admin_access,
         get_or_set_json_cache=_get_or_set_json_cache,
         cache_key_client_leads=_cache_key_client_leads,
         read_cache_medium_ttl_seconds=READ_CACHE_MEDIUM_TTL_SECONDS,
-        load_client_leads=_load_client_leads,
-        list_client_leads=list_client_leads,
+        load_admin_leads=_load_admin_leads,
+        list_admin_leads=list_admin_leads,
         build_leads_csv=_build_leads_csv,
         sanitize_text=sanitize_text,
         check_plan_entitlement=check_plan_entitlement,
@@ -3018,7 +2622,7 @@ app.include_router(
         find_lead=_find_lead,
         list_activity_logs=list_activity_logs,
         update_lead_crm_fields=update_lead_crm_fields,
-        invalidate_client_read_caches=_invalidate_client_read_caches,
+        invalidate_client_read_caches=_invalidate_admin_read_caches,
         deserialize_visitor_journey=_deserialize_visitor_journey,
         create_activity_log=create_activity_log,
         list_scheduled_tasks=list_scheduled_tasks,
@@ -3027,7 +2631,7 @@ app.include_router(
         complete_scheduled_task=complete_scheduled_task,
         get_business_profile=get_business_profile,
         build_quote_pdf=_build_quote_pdf,
-        get_client_by_id=get_client_by_id,
+        get_admin_by_id=get_admin_by_id,
         get_order_by_id=get_order_by_id,
         build_order_pdf=_build_order_pdf,
         ActivityLogPayload=ActivityLogPayload,
@@ -3037,9 +2641,9 @@ app.include_router(
 )
 app.include_router(
     build_knowledge_router(
-        get_current_client=get_current_client,
+        get_current_admin=get_current_admin,
         rate_limit_request=rate_limit_request,
-        ensure_client_access=_ensure_client_access,
+        ensure_admin_access=_ensure_admin_access,
         check_plan_entitlement=check_plan_entitlement,
         get_client_pdf_quota_snapshot=get_client_pdf_quota_snapshot,
         count_used_pdf_sources=_count_used_pdf_sources,
@@ -3078,11 +2682,20 @@ app.include_router(
         normalize_internal_sop_priority=_normalize_internal_sop_priority,
         normalize_internal_sop_expiry=_normalize_internal_sop_expiry,
         build_internal_sop_source=_build_internal_sop_source,
-        invalidate_client_read_caches=_invalidate_client_read_caches,
+        invalidate_client_read_caches=_invalidate_admin_read_caches,
         list_manual_knowledge_chunks=list_manual_knowledge_chunks,
         cache_key_manual_knowledge=_cache_key_manual_knowledge,
         list_file_knowledge_chunks=list_file_knowledge_chunks,
+        list_reply_rules=list_reply_rules,
+        create_reply_rule=create_reply_rule,
+        update_reply_rule=update_reply_rule,
+        delete_reply_rule=delete_reply_rule,
+        get_reply_rule=get_reply_rule,
+        update_reply_behavior_settings=update_reply_behavior_settings,
+        get_widget_preferences=get_widget_preferences,
         KnowledgeChunkPayload=KnowledgeChunkPayload,
+        ReplyRulePayload=ReplyRulePayload,
+        ReplyBehaviorPayload=ReplyBehaviorPayload,
         get_manual_knowledge_chunk=get_manual_knowledge_chunk,
         update_knowledge_chunk_for_client=update_knowledge_chunk_for_client,
         update_knowledge_record=update_knowledge_record,
@@ -3099,8 +2712,8 @@ app.include_router(
 )
 app.include_router(
     build_live_chat_ws_router(
-        get_client_by_id=get_client_by_id,
-        ensure_client_access=_ensure_client_access,
+        get_admin_by_id=get_admin_by_id,
+        ensure_admin_access=_ensure_admin_access,
         safe_send=_safe_send,
         require_widget_session=_require_widget_session,
         sanitize_page_url=_sanitize_page_url,
@@ -3146,22 +2759,13 @@ app.include_router(
         record_background_failure=record_background_failure,
         extract_live_chat_ws_ticket=_extract_live_chat_ws_ticket,
         decode_live_chat_ws_ticket=decode_live_chat_ws_ticket,
-        extract_staff_user_id_from_actor=_extract_staff_user_id_from_actor,
-        mark_staff_online=mark_staff_online,
-        cache_key_live_chat_online_staff=_cache_key_live_chat_online_staff,
-        delete_cache_value=delete_cache_value,
         send_session_snapshot=_send_session_snapshot,
-        mark_staff_activity=mark_staff_activity,
-        ensure_staff_actor_live_chat_assignment=_ensure_staff_actor_live_chat_assignment,
         check_plan_entitlement=check_plan_entitlement,
         ensure_live_chat_session_access=_ensure_live_chat_session_access,
-        assign_live_chat_session=_assign_live_chat_session,
         ensure_human_owner_access=_ensure_human_owner_access,
         mark_human_activity=mark_human_activity,
         claim_human_owner=claim_human_owner,
         live_chat_admin_pause_seconds=LIVE_CHAT_ADMIN_PAUSE_SECONDS,
-        staff_socket_key=_staff_socket_key,
-        mark_staff_offline=mark_staff_offline,
         send_live_chat_admin_message=_send_live_chat_admin_message,
     )
 )
@@ -3174,12 +2778,12 @@ app.include_router(
         extract_request_ip=_extract_request_ip,
         enqueue_analytics_ping=enqueue_analytics_ping,
         register_active_visitor=register_active_visitor,
-        get_current_client=get_current_client,
-        ensure_client_access=_ensure_client_access,
+        get_current_admin=get_current_admin,
+        ensure_admin_access=_ensure_admin_access,
         get_or_set_json_cache=_get_or_set_json_cache,
         cache_key_client_analytics=_cache_key_client_analytics,
         read_cache_medium_ttl_seconds=READ_CACHE_MEDIUM_TTL_SECONDS,
-        load_client_analytics=_load_client_analytics,
+        load_admin_analytics=_load_admin_analytics,
         slowapi_limiter=slowapi_limiter,
         track_dashboard_security_event=_track_dashboard_security_event,
         cache_key_client_dashboard=_cache_key_client_dashboard,
@@ -3197,10 +2801,6 @@ app.include_router(
         chat_memory_redis=chat_memory_redis,
         get_realtime_mode=get_realtime_mode,
         scheduler=SCHEDULER,
-        rate_limit_request=rate_limit_request,
-        get_current_super_admin=get_current_super_admin,
-        snapshot_runtime_metrics=snapshot_runtime_metrics,
-        sanitize_text=sanitize_text,
     )
 )
 app.include_router(
@@ -3210,10 +2810,10 @@ app.include_router(
         get_or_set_json_cache=_get_or_set_json_cache,
         cache_key_widget_config=_cache_key_widget_config,
         read_cache_long_ttl_seconds=READ_CACHE_LONG_TTL_SECONDS,
-        get_client_by_id=get_client_by_id,
+        get_admin_by_id=get_admin_by_id,
         get_client_billing_snapshot=get_client_billing_snapshot,
         get_business_profile=get_business_profile,
-        resolve_client_branding=_resolve_client_branding,
+        resolve_admin_branding=_resolve_admin_branding,
         get_widget_preferences=get_widget_preferences,
         sanitize_text=sanitize_text,
         safe_widget_color=_safe_widget_color,
@@ -3242,4 +2842,6 @@ def create_app() -> FastAPI:
 
 
 __all__ = ["app", "create_app"]
+
+
 

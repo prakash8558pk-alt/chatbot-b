@@ -1,4 +1,4 @@
-from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+﻿from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
 from fastapi import Request
 
@@ -26,6 +26,15 @@ def normalize_public_url(value: str | None) -> str:
     return candidate
 
 
+def build_https_url_from_host(value: str | None) -> str:
+    candidate = (value or "").strip().rstrip("/")
+    if not candidate:
+        return ""
+    if candidate.startswith(("http://", "https://")):
+        return normalize_public_url(candidate)
+    return f"https://{candidate}"
+
+
 def extract_host_from_url(value: str | None) -> str:
     normalized_url = normalize_public_url(value)
     if not normalized_url:
@@ -47,6 +56,10 @@ def configured_public_urls(*, env_getter) -> list[str]:
         "RENDER_EXTERNAL_URL",
     )
     values = [normalize_public_url(env_getter(key)) for key in env_keys]
+    values.extend(
+        build_https_url_from_host(env_getter(key))
+        for key in ("RAILWAY_PUBLIC_DOMAIN", "VERCEL_PROJECT_PRODUCTION_URL", "VERCEL_URL")
+    )
     values.extend(normalize_public_url(item) for item in parse_csv_env(env_getter("FRONTEND_PUBLIC_URLS")))
     values.extend(normalize_public_url(item) for item in parse_csv_env(env_getter("BACKEND_PUBLIC_URLS")))
     seen: set[str] = set()

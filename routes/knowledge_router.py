@@ -7,9 +7,9 @@ from routes.knowledge_library_router import build_knowledge_library_router
 
 def build_knowledge_router(
     *,
-    get_current_client,
+    get_current_admin,
     rate_limit_request,
-    ensure_client_access,
+    ensure_admin_access,
     check_plan_entitlement,
     get_client_pdf_quota_snapshot,
     count_used_pdf_sources,
@@ -52,7 +52,16 @@ def build_knowledge_router(
     list_manual_knowledge_chunks,
     cache_key_manual_knowledge,
     list_file_knowledge_chunks,
+    list_reply_rules,
+    create_reply_rule,
+    update_reply_rule,
+    delete_reply_rule,
+    get_reply_rule,
+    update_reply_behavior_settings,
+    get_widget_preferences,
     KnowledgeChunkPayload,
+    ReplyRulePayload,
+    ReplyBehaviorPayload,
     get_manual_knowledge_chunk,
     update_knowledge_chunk_for_client,
     update_knowledge_record,
@@ -69,9 +78,9 @@ def build_knowledge_router(
     router = APIRouter()
     router.include_router(
         build_knowledge_ingest_router(
-            get_current_client=get_current_client,
+            get_current_admin=get_current_admin,
             rate_limit_request=rate_limit_request,
-            ensure_client_access=ensure_client_access,
+            ensure_admin_access=ensure_admin_access,
             check_plan_entitlement=check_plan_entitlement,
             get_client_pdf_quota_snapshot=get_client_pdf_quota_snapshot,
             count_used_pdf_sources=count_used_pdf_sources,
@@ -93,11 +102,9 @@ def build_knowledge_router(
     )
     router.include_router(
         build_knowledge_crawl_router(
-            get_current_client=get_current_client,
+            get_current_admin=get_current_admin,
             rate_limit_request=rate_limit_request,
-            ensure_client_access=ensure_client_access,
-            check_plan_entitlement=check_plan_entitlement,
-            count_used_website_links=count_used_website_links,
+            ensure_admin_access=ensure_admin_access,
             knowledge_crawler_enabled=knowledge_crawler_enabled,
             knowledge_crawl_queue_available=knowledge_crawl_queue_available,
             ScrapePayload=ScrapePayload,
@@ -112,9 +119,9 @@ def build_knowledge_router(
     )
     router.include_router(
         build_knowledge_library_router(
-            get_current_client=get_current_client,
+            get_current_admin=get_current_admin,
             rate_limit_request=rate_limit_request,
-            ensure_client_access=ensure_client_access,
+            ensure_admin_access=ensure_admin_access,
             get_or_set_json_cache=get_or_set_json_cache,
             cache_key_knowledge_overview=cache_key_knowledge_overview,
             read_cache_short_ttl_seconds=read_cache_short_ttl_seconds,
@@ -132,9 +139,18 @@ def build_knowledge_router(
             list_manual_knowledge_chunks=list_manual_knowledge_chunks,
             cache_key_manual_knowledge=cache_key_manual_knowledge,
             list_file_knowledge_chunks=list_file_knowledge_chunks,
+            list_reply_rules=list_reply_rules,
+            create_reply_rule=create_reply_rule,
+            update_reply_rule=update_reply_rule,
+            delete_reply_rule=delete_reply_rule,
+            get_reply_rule=get_reply_rule,
+            update_reply_behavior_settings=update_reply_behavior_settings,
+            get_widget_preferences=get_widget_preferences,
             get_client_pdf_quota_snapshot=get_client_pdf_quota_snapshot,
             build_pdf_quota_payload=build_pdf_quota_payload,
             KnowledgeChunkPayload=KnowledgeChunkPayload,
+            ReplyRulePayload=ReplyRulePayload,
+            ReplyBehaviorPayload=ReplyBehaviorPayload,
             get_manual_knowledge_chunk=get_manual_knowledge_chunk,
             update_knowledge_chunk_for_client=update_knowledge_chunk_for_client,
             update_knowledge_record=update_knowledge_record,

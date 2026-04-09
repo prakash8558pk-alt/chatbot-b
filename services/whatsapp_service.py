@@ -152,13 +152,14 @@ def serialize_whatsapp_account(account: dict[str, Any] | None, gateway_state: di
     if gateway_state:
         status = sanitize_text(gateway_state.get("status"), max_length=40) or base["connection_status"]
         connected = bool(gateway_state.get("connected"))
+        qr_code_data_url = sanitize_text(gateway_state.get("qrCodeDataUrl"), max_length=2_000_000) or None
         base.update(
             {
                 "connection_status": status,
                 "connected": connected,
                 "connected_phone": sanitize_text(gateway_state.get("phone"), max_length=40) or base["connected_phone"],
-                "qr_available": bool(gateway_state.get("qrCodeDataUrl")),
-                "qr_code_data_url": sanitize_text(gateway_state.get("qrCodeDataUrl"), max_length=2_000_000) or None,
+                "qr_available": bool(qr_code_data_url or gateway_state.get("qrAvailable")),
+                "qr_code_data_url": qr_code_data_url,
                 "last_qr_at": sanitize_text(gateway_state.get("lastQrAt"), max_length=80) or base["last_qr_at"],
             }
         )
@@ -204,43 +205,72 @@ def normalize_gateway_http_exception(exc: HTTPException) -> HTTPException:
     return exc
 
 
-async def get_client_whatsapp_status_payload(current_client: dict, request: Request | None = None) -> dict:
+async def get_client_whatsapp_status_payload(current_admin: dict, request: Request | None = None) -> dict:
+    admin_id = sanitize_text(current_admin.get("admin_id") or current_admin.get("client_id"), max_length=100) or ""
+    legacy_client_id = sanitize_text(current_admin.get("client_id"), max_length=100) or admin_id
     try:
-        account = await get_whatsapp_account(current_client["client_id"])
+        account = await get_whatsapp_account(legacy_client_id)
         gateway_state: dict[str, Any] | None = await call_whatsapp_gateway(
             "GET",
             "/api/whatsapp/status",
-            params={"clientId": current_client["client_id"]},
+            params={"clientId": legacy_client_id},
             extra_headers=build_gateway_forward_headers(request),
         )
+        if gateway_state and not gateway_state.get("connected") and gateway_state.get("qrAvailable") and not gateway_state.get("qrCodeDataUrl"):
+            qr_state = await call_whatsapp_gateway(
+                "GET",
+                "/api/whatsapp/qr",
+                params={"clientId": legacy_client_id},
+                extra_headers=build_gateway_forward_headers(request),
+            )
+            if qr_state:
+                gateway_state = {**gateway_state, **qr_state}
         item = serialize_whatsapp_account(account, gateway_state)
+        item["admin_id"] = admin_id or None
+        item["legacy_client_id"] = legacy_client_id or None
+        if legacy_client_id:
+            item["client_id"] = legacy_client_id
         item["gateway_reachable"] = True
         item["realtime"] = {
             "socket_url": get_whatsapp_gateway_url(),
-            "socket_token": build_whatsapp_socket_token(current_client["client_id"]),
-            "client_id": current_client["client_id"],
+            "socket_token": build_whatsapp_socket_token(legacy_client_id),
+            "admin_id": admin_id or None,
+            "legacy_client_id": legacy_client_id or None,
+            "client_id": legacy_client_id or None,
         }
         return {"item": item}
     except HTTPException as exc:
         if exc.status_code < 500:
             raise
         account_payload = serialize_whatsapp_account(locals().get("account"))
+        account_payload["admin_id"] = admin_id or None
+        account_payload["legacy_client_id"] = legacy_client_id or None
+        if legacy_client_id:
+            account_payload["client_id"] = legacy_client_id
         account_payload["gateway_reachable"] = False
         account_payload["last_error"] = sanitize_text(str(exc.detail), max_length=500) or account_payload.get("last_error")
         account_payload["realtime"] = {
             "socket_url": get_whatsapp_gateway_url(),
-            "socket_token": build_whatsapp_socket_token(current_client["client_id"]),
-            "client_id": current_client["client_id"],
+            "socket_token": build_whatsapp_socket_token(legacy_client_id),
+            "admin_id": admin_id or None,
+            "legacy_client_id": legacy_client_id or None,
+            "client_id": legacy_client_id or None,
         }
         return {"item": account_payload}
     except Exception as exc:
         account_payload = serialize_whatsapp_account(locals().get("account"))
+        account_payload["admin_id"] = admin_id or None
+        account_payload["legacy_client_id"] = legacy_client_id or None
+        if legacy_client_id:
+            account_payload["client_id"] = legacy_client_id
         account_payload["gateway_reachable"] = False
         account_payload["last_error"] = sanitize_text(str(exc), max_length=500) or account_payload.get("last_error")
         account_payload["realtime"] = {
             "socket_url": get_whatsapp_gateway_url(),
-            "socket_token": build_whatsapp_socket_token(current_client["client_id"]),
-            "client_id": current_client["client_id"],
+            "socket_token": build_whatsapp_socket_token(legacy_client_id),
+            "admin_id": admin_id or None,
+            "legacy_client_id": legacy_client_id or None,
+            "client_id": legacy_client_id or None,
         }
         return {"item": account_payload}
 

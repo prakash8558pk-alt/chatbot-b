@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import logging
 import os
@@ -40,10 +40,26 @@ SESSION_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 3
 SESSION_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 3
 CONTACT_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
 IP_MEMORY_TTL_SECONDS = 60 * 60 * 24 * 5
-STAFF_PRESENCE_TTL_SECONDS = 90
 WHATSAPP_HISTORY_TTL_SECONDS = 60 * 60 * 24 * 7
 WHATSAPP_MAX_MESSAGES = 20
 WHATSAPP_PROCESSING_TTL_SECONDS = 60 * 3
+
+REDIS_CACHE_ALLOWED_PREFIXES = (
+    "live-chat:",
+    "widget:config:",
+    "wa:",
+    "reply-cache:",
+    "semantic-reply-cache:",
+    "knowledge-cache:",
+    "system_prompt_",
+)
+
+
+def _uses_redis_cache(key: str | None) -> bool:
+    normalized = str(key or "").strip().lower()
+    if not normalized:
+        return False
+    return normalized.startswith(REDIS_CACHE_ALLOWED_PREFIXES)
 
 
 def _messages_key(session_id: str) -> str:
@@ -55,7 +71,7 @@ def _meta_key(session_id: str) -> str:
 
 
 def _sessions_key(client_id: str) -> str:
-    return f"client:{client_id}:sessions"
+    return f"admin:{client_id}:sessions"
 
 
 def _human_mode_key(session_id: str) -> str:
@@ -70,25 +86,13 @@ def _memory_key(session_id: str) -> str:
     return f"chat:{session_id}:memory"
 
 
-def _online_staff_key(client_id: str) -> str:
-    return f"client:{client_id}:online_staff"
-
-
-def _online_staff_meta_key(client_id: str, staff_user_id: str) -> str:
-    return f"client:{client_id}:staff:{staff_user_id}:meta"
-
-
-def _online_staff_conn_key(client_id: str, staff_user_id: str) -> str:
-    return f"client:{client_id}:staff:{staff_user_id}:connections"
-
-
 def _contact_memory_key(client_id: str, phone_number: str) -> str:
-    return f"client:{client_id}:contact:{phone_number}"
+    return f"admin:{client_id}:contact:{phone_number}"
 
 
 def _ip_memory_key(client_id: str, client_ip: str) -> str:
     safe_ip = (client_ip or "unknown").replace(":", "_")
-    return f"client:{client_id}:ip:{safe_ip}"
+    return f"admin:{client_id}:ip:{safe_ip}"
 
 
 def _wa_storage_phone_key(phone_number: str) -> str:
@@ -103,27 +107,27 @@ def _wa_phone_key(phone_number: str) -> str:
 
 
 def _wa_raw_messages_key(client_id: str, phone_key: str) -> str:
-    return f"wa:client:{client_id}:chat:{phone_key}:messages"
+    return f"wa:admin:{client_id}:chat:{phone_key}:messages"
 
 
 def _wa_raw_meta_key(client_id: str, phone_key: str) -> str:
-    return f"wa:client:{client_id}:chat:{phone_key}:meta"
+    return f"wa:admin:{client_id}:chat:{phone_key}:meta"
 
 
 def _wa_raw_bot_key(client_id: str, phone_key: str) -> str:
-    return f"wa:client:{client_id}:chat:{phone_key}:bot"
+    return f"wa:admin:{client_id}:chat:{phone_key}:bot"
 
 
 def _wa_raw_takeover_key(client_id: str, phone_key: str) -> str:
-    return f"wa:client:{client_id}:chat:{phone_key}:takeover"
+    return f"wa:admin:{client_id}:chat:{phone_key}:takeover"
 
 
 def _wa_chats_key(client_id: str) -> str:
-    return f"wa:client:{client_id}:chats"
+    return f"wa:admin:{client_id}:chats"
 
 
 def _wa_chats_cache_key(client_id: str) -> str:
-    return f"wa:client:{client_id}:chats:cache"
+    return f"wa:admin:{client_id}:chats:cache"
 
 
 def _wa_messages_key(client_id: str, phone_number: str) -> str:
@@ -145,7 +149,7 @@ def _wa_takeover_key(client_id: str, phone_number: str) -> str:
 def _wa_message_seen_key(client_id: str, phone_number: str, message_id: str) -> str:
     safe_phone = _wa_phone_key(phone_number)
     safe_message_id = _wa_safe_message_id(message_id)
-    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}"
+    return f"wa:admin:{client_id}:chat:{safe_phone}:message:{safe_message_id}"
 
 
 def _wa_safe_message_id(message_id: str | None) -> str:
@@ -155,13 +159,13 @@ def _wa_safe_message_id(message_id: str | None) -> str:
 def _wa_message_processing_key(client_id: str, phone_number: str, message_id: str) -> str:
     safe_phone = _wa_phone_key(phone_number)
     safe_message_id = _wa_safe_message_id(message_id)
-    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processing"
+    return f"wa:admin:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processing"
 
 
 def _wa_message_processed_key(client_id: str, phone_number: str, message_id: str) -> str:
     safe_phone = _wa_phone_key(phone_number)
     safe_message_id = _wa_safe_message_id(message_id)
-    return f"wa:client:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processed"
+    return f"wa:admin:{client_id}:chat:{safe_phone}:message:{safe_message_id}:processed"
 
 
 def _normalize_value(value: Any) -> Any:
@@ -255,15 +259,20 @@ async def _touch_session_ttl(session_id: str) -> None:
     )
 
 
-async def _touch_online_staff_ttl(client_id: str, staff_user_id: str) -> None:
-    if redis is None or not client_id or not staff_user_id:
-        return
-    await expire_keys(
-        redis,
-        (_online_staff_key(client_id), STAFF_PRESENCE_TTL_SECONDS),
-        (_online_staff_meta_key(client_id, staff_user_id), STAFF_PRESENCE_TTL_SECONDS),
-        (_online_staff_conn_key(client_id, staff_user_id), STAFF_PRESENCE_TTL_SECONDS),
-    )
+async def _sync_session_membership(session_id: str, metadata: dict[str, Any] | None = None) -> bool:
+    if redis is None:
+        return False
+    normalized = metadata or await get_session_meta(session_id)
+    client_id = str(normalized.get("client_id") or "").strip()
+    if not client_id:
+        return False
+    connection_count = int(normalized.get("connection_count") or 0)
+    keep_visible = connection_count > 0 or _truthy_flag(normalized.get("handover_requested")) or _truthy_flag(normalized.get("human_mode"))
+    if keep_visible:
+        await add_set_members(redis, _sessions_key(client_id), [session_id], ttl_seconds=SESSION_HISTORY_TTL_SECONDS)
+        return True
+    await redis.srem(_sessions_key(client_id), session_id)
+    return False
 
 
 async def get_recent_messages(session_id: str) -> list[dict[str, Any]]:
@@ -464,9 +473,6 @@ async def _build_session_summary(client_id: str, session_id: str) -> dict[str, A
 
     normalized["session_id"] = session_id
     normalized["visitor_journey"] = _parse_visitor_journey(normalized.get("visitor_journey"))
-    normalized["assigned_staff_id"] = _sanitize_journey_value(normalized.get("assigned_staff_id"), max_length=120) or ""
-    normalized["assigned_staff_name"] = _sanitize_journey_value(normalized.get("assigned_staff_name"), max_length=160) or ""
-    normalized["assigned_staff_actor_id"] = _sanitize_journey_value(normalized.get("assigned_staff_actor_id"), max_length=160) or ""
     normalized["assigned_at"] = _sanitize_journey_value(normalized.get("assigned_at"), max_length=80) or ""
     ai_pause_active = _is_future_iso_datetime(normalized.get("ai_paused_until"))
     normalized["human_mode"] = _truthy_flag(normalized.get("human_mode")) or ai_pause_active
@@ -555,26 +561,25 @@ async def unregister_active_session(client_id: str, session_id: str) -> bool:
     except Exception:
         remaining_connections = 0
     if remaining_connections > 0:
-        await _hset_many(
-            _meta_key(session_id),
-            {
-                "connection_count": remaining_connections,
-                "last_seen": datetime.now(timezone.utc).isoformat(),
-            },
-        )
+        next_meta = {
+            "client_id": client_id,
+            "connection_count": remaining_connections,
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        }
+        await _hset_many(_meta_key(session_id), next_meta)
         await _touch_session_ttl(session_id)
+        await _sync_session_membership(session_id, next_meta)
         return False
     await redis.delete(_session_connection_count_key(session_id))
-    await redis.srem(_sessions_key(client_id), session_id)
-    await _hset_many(
-        _meta_key(session_id),
-        {
-            "connection_count": 0,
-            "last_seen": datetime.now(timezone.utc).isoformat(),
-        },
-    )
+    next_meta = {
+        "client_id": client_id,
+        "connection_count": 0,
+        "last_seen": datetime.now(timezone.utc).isoformat(),
+    }
+    await _hset_many(_meta_key(session_id), next_meta)
     await _touch_session_ttl(session_id)
-    return True
+    keep_visible = await _sync_session_membership(session_id)
+    return not keep_visible
 
 
 async def list_active_sessions(client_id: str) -> list[dict[str, Any]]:
@@ -610,6 +615,7 @@ async def set_human_mode(session_id: str, enabled: bool) -> None:
         payload["human_mode_last_active_at"] = datetime.now(timezone.utc).isoformat()
     await _hset_many(_meta_key(session_id), payload)
     await _touch_session_ttl(session_id)
+    await _sync_session_membership(session_id)
 
 
 async def get_human_mode(session_id: str) -> bool:
@@ -660,42 +666,7 @@ async def set_handover_request(session_id: str, requested: bool, reason: str | N
         payload["handover_reason"] = ""
     await _hset_many(_meta_key(session_id), payload)
     await _touch_session_ttl(session_id)
-
-
-async def set_assigned_staff(
-    session_id: str,
-    staff_user_id: str | None,
-    staff_name: str | None = None,
-    *,
-    actor_id: str | None = None,
-) -> None:
-    if redis is None:
-        return
-    safe_staff_user_id = _sanitize_journey_value(staff_user_id, max_length=120)
-    safe_staff_name = _sanitize_journey_value(staff_name, max_length=160)
-    safe_actor_id = _sanitize_journey_value(actor_id, max_length=160)
-    payload = {
-        "assigned_staff_id": safe_staff_user_id,
-        "assigned_staff_name": safe_staff_name,
-        "assigned_staff_actor_id": safe_actor_id,
-        "assigned_at": datetime.now(timezone.utc).isoformat() if safe_staff_user_id else "",
-        "last_seen": datetime.now(timezone.utc).isoformat(),
-    }
-    await _hset_many(_meta_key(session_id), payload)
-    await _touch_session_ttl(session_id)
-
-
-async def get_assigned_staff(session_id: str) -> dict[str, str]:
-    if redis is None:
-        return {}
-    metadata = await redis.hgetall(_meta_key(session_id))
-    normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
-    return {
-        "staff_user_id": _sanitize_journey_value(normalized.get("assigned_staff_id"), max_length=120),
-        "staff_name": _sanitize_journey_value(normalized.get("assigned_staff_name"), max_length=160),
-        "actor_id": _sanitize_journey_value(normalized.get("assigned_staff_actor_id"), max_length=160),
-        "assigned_at": _sanitize_journey_value(normalized.get("assigned_at"), max_length=80),
-    }
+    await _sync_session_membership(session_id)
 
 
 async def claim_human_owner(session_id: str, actor_id: str, actor_label: str | None = None) -> None:
@@ -728,98 +699,6 @@ async def release_human_owner(session_id: str) -> None:
     await _touch_session_ttl(session_id)
 
 
-async def mark_staff_online(client_id: str, staff_user_id: str, staff_name: str | None = None, *, role: str = "staff") -> None:
-    if redis is None or not client_id or not staff_user_id:
-        return
-    connection_count = await increment_counter(
-        redis,
-        _online_staff_conn_key(client_id, staff_user_id),
-        ttl_seconds=STAFF_PRESENCE_TTL_SECONDS,
-    )
-    await add_set_members(redis, _online_staff_key(client_id), [staff_user_id], ttl_seconds=STAFF_PRESENCE_TTL_SECONDS)
-    await _hset_many(
-        _online_staff_meta_key(client_id, staff_user_id),
-        {
-            "staff_user_id": staff_user_id,
-            "staff_name": staff_name or "",
-            "role": role,
-            "connection_count": int(connection_count or 1),
-            "last_seen": datetime.now(timezone.utc).isoformat(),
-        },
-    )
-    await _touch_online_staff_ttl(client_id, staff_user_id)
-
-
-async def mark_staff_activity(client_id: str, staff_user_id: str) -> None:
-    if redis is None or not client_id or not staff_user_id:
-        return
-    await _hset_many(
-        _online_staff_meta_key(client_id, staff_user_id),
-        {"last_seen": datetime.now(timezone.utc).isoformat()},
-    )
-    await _touch_online_staff_ttl(client_id, staff_user_id)
-
-
-async def mark_staff_offline(client_id: str, staff_user_id: str) -> None:
-    if redis is None or not client_id or not staff_user_id:
-        return
-    remaining_connections = 0
-    try:
-        remaining_connections = await decrement_counter(
-            redis,
-            _online_staff_conn_key(client_id, staff_user_id),
-            ttl_seconds=STAFF_PRESENCE_TTL_SECONDS,
-        )
-    except Exception:
-        remaining_connections = 0
-    if remaining_connections > 0:
-        await _hset_many(
-            _online_staff_meta_key(client_id, staff_user_id),
-            {
-                "connection_count": remaining_connections,
-                "last_seen": datetime.now(timezone.utc).isoformat(),
-            },
-        )
-        await _touch_online_staff_ttl(client_id, staff_user_id)
-        return
-    await redis.delete(_online_staff_conn_key(client_id, staff_user_id))
-    await redis.delete(_online_staff_meta_key(client_id, staff_user_id))
-    await redis.srem(_online_staff_key(client_id), staff_user_id)
-    await expire_keys(redis, (_online_staff_key(client_id), STAFF_PRESENCE_TTL_SECONDS))
-
-
-async def list_online_staff(client_id: str) -> list[dict[str, Any]]:
-    if redis is None or not client_id:
-        return []
-    staff_ids = await redis.smembers(_online_staff_key(client_id))
-    normalized_staff_ids: list[str] = []
-    for raw_staff_id in staff_ids or []:
-        staff_user_id = _normalize_value(raw_staff_id)
-        if not isinstance(staff_user_id, str) or not staff_user_id:
-            continue
-        normalized_staff_ids.append(staff_user_id)
-    if not normalized_staff_ids:
-        return []
-    metadata_payloads = await asyncio.gather(
-        *[redis.hgetall(_online_staff_meta_key(client_id, staff_user_id)) for staff_user_id in normalized_staff_ids]
-    )
-    items: list[dict[str, Any]] = []
-    for staff_user_id, metadata in zip(normalized_staff_ids, metadata_payloads):
-        normalized = {str(_normalize_value(key)): _normalize_value(value) for key, value in (metadata or {}).items()}
-        connection_count = int(normalized.get("connection_count") or 0)
-        if connection_count <= 0:
-            continue
-        items.append(
-            {
-                "staff_user_id": staff_user_id,
-                "staff_name": _sanitize_journey_value(normalized.get("staff_name"), max_length=160) or "",
-                "role": _sanitize_journey_value(normalized.get("role"), max_length=40) or "staff",
-                "connection_count": connection_count,
-                "last_seen": _sanitize_journey_value(normalized.get("last_seen"), max_length=80) or "",
-            }
-        )
-    items.sort(key=lambda item: (item.get("connection_count") or 0, item.get("last_seen") or "", item.get("staff_name") or ""))
-    return items
 
 
 async def set_ai_pause(session_id: str, paused_until: str | None, *, actor_label: str | None = None) -> None:
@@ -1476,7 +1355,7 @@ async def list_whatsapp_chats(client_id: str, *, limit: int | None = None, offse
 
 
 async def get_cache_value(key: str) -> str | None:
-    if redis is None:
+    if redis is None or not _uses_redis_cache(key):
         return None
     try:
         value = await redis.get(key)
@@ -1498,7 +1377,7 @@ async def get_json_cache(key: str) -> Any | None:
 
 
 async def set_cache_value(key: str, value: str, ttl_seconds: int) -> None:
-    if redis is None:
+    if redis is None or not _uses_redis_cache(key):
         return
     try:
         await redis.setex(key, ttl_seconds, value)
@@ -1511,7 +1390,7 @@ async def set_json_cache(key: str, value: Any, ttl_seconds: int) -> None:
 
 
 async def delete_cache_value(key: str) -> None:
-    if redis is None:
+    if redis is None or not _uses_redis_cache(key):
         return
     try:
         await redis.delete(key)
@@ -1520,10 +1399,11 @@ async def delete_cache_value(key: str) -> None:
 
 
 async def delete_cache_values(keys: list[str]) -> None:
-    if redis is None or not keys:
+    allowed_keys = [key for key in keys if _uses_redis_cache(key)]
+    if redis is None or not allowed_keys:
         return
     try:
-        await redis.delete(*keys)
+        await redis.delete(*allowed_keys)
     except Exception:
         logger.warning("Redis bulk delete failed for cache keys", exc_info=True)
 
@@ -1537,3 +1417,6 @@ async def close_redis_connection() -> None:
         result = redis.close()
         if hasattr(result, "__await__"):
             await result
+
+
+

@@ -76,8 +76,16 @@ class WidgetSettingsPayload(SanitizedPayloadModel):
     widget_teaser_title: str | None = None
     widget_teaser_text: str | None = None
     widget_welcome_mode: str = "smart"
+    widget_title: str | None = None
+    widget_status_label: str | None = None
+    widget_panel_bg_start: str | None = None
+    widget_panel_bg_end: str | None = None
+    widget_user_bubble_color: str | None = None
+    widget_assistant_bubble_color: str | None = None
+    widget_send_button_color: str | None = None
     widget_allowed_domains: list[str] | str | None = None
     health_monitor_enabled: bool = False
+    reply_mode: str = "smart"
     revision: str | None = None
 
 
@@ -95,11 +103,6 @@ class LiveChatAdminMessagePayload(SanitizedPayloadModel):
     client_message_id: str | None = None
 
 
-class TransferChatPayload(SanitizedPayloadModel):
-    session_id: str
-    target_staff_user_id: str
-
-
 class KnowledgeChunkPayload(SanitizedPayloadModel):
     source_url: str | None = None
     chunk_text: str
@@ -111,6 +114,19 @@ class InternalSopPayload(SanitizedPayloadModel):
     priority: str | None = "medium"
     category: str | None = None
     expiry_date: str | None = None
+
+
+class ReplyRulePayload(SanitizedPayloadModel):
+    trigger_text: str
+    reply_text: str
+    match_type: str = "contains"
+    category: str | None = None
+    priority: int | None = 100
+
+
+class ReplyBehaviorPayload(SanitizedPayloadModel):
+    fallback_reply: str | None = None
+    no_match_handover: bool = False
 
 
 class DashboardOverviewPayload(SanitizedPayloadModel):
@@ -137,13 +153,6 @@ class ScheduledTaskPayload(SanitizedPayloadModel):
 class LeadCrmUpdatePayload(SanitizedPayloadModel):
     lead_status: str | None = None
     admin_notes: str | None = None
-
-
-class BillingCheckoutPayload(SanitizedPayloadModel):
-    plan_code: str
-    success_url: str | None = None
-    cancel_url: str | None = None
-    duration_months: int | None = None
 
 
 class WhatsAppLeadAlertPayload(SanitizedPayloadModel):

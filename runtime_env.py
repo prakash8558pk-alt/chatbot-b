@@ -9,6 +9,19 @@ from env_loader import load_backend_env
 
 DEFAULT_JWT_SECRET = "change-this-secret-in-production"
 PRODUCTION_ENVIRONMENT_NAMES = {"prod", "production"}
+PLACEHOLDER_SECRET_FRAGMENTS = (
+    "replace-with",
+    "change-this",
+    "example",
+    "your-",
+)
+
+
+def _looks_like_placeholder_secret(value: str) -> bool:
+    candidate = str(value or "").strip().lower()
+    if not candidate:
+        return False
+    return any(fragment in candidate for fragment in PLACEHOLDER_SECRET_FRAGMENTS)
 
 
 def _env_flag_from_mapping(values: dict[str, Any], name: str, default: bool) -> bool:
@@ -59,6 +72,8 @@ class BackendEnvironment(BaseModel):
         effective_jwt_secret = self.jwt_secret or self.auth_secret or self.nextauth_secret
         if self.is_production and effective_jwt_secret == DEFAULT_JWT_SECRET:
             raise ValueError("JWT_SECRET must not use the default production placeholder.")
+        if self.is_production and _looks_like_placeholder_secret(effective_jwt_secret):
+            raise ValueError("JWT_SECRET must be a real production secret, not an example placeholder.")
 
         if not self.cors_allowed_origins and not self.frontend_public_url and not self.app_public_url:
             raise ValueError("CORS_ALLOWED_ORIGINS or FRONTEND_PUBLIC_URL or APP_PUBLIC_URL must be configured.")
@@ -75,22 +90,58 @@ class BackendEnvironment(BaseModel):
             if not self.upstash_redis_rest_token:
                 raise ValueError("UPSTASH_REDIS_REST_TOKEN is required when LOCAL_REDIS_ENABLED is false.")
 
-        required_feature_envs = {
-            "OPENAI_API_KEY": self.openai_api_key,
-            "CLOUDINARY_CLOUD_NAME": self.cloudinary_cloud_name,
-            "CLOUDINARY_API_KEY": self.cloudinary_api_key,
-            "CLOUDINARY_API_SECRET": self.cloudinary_api_secret,
-            "CASHFREE_APP_ID": self.cashfree_app_id,
-            "CASHFREE_SECRET_KEY": self.cashfree_secret_key,
-            "GOOGLE_CLIENT_ID": self.google_client_id,
-            "GOOGLE_CLIENT_SECRET": self.google_client_secret,
-            "WHATSAPP_GATEWAY_URL": self.whatsapp_gateway_url,
-            "WHATSAPP_GATEWAY_KEY": self.whatsapp_gateway_key,
-            "WHATSAPP_INTERNAL_SECRET": self.whatsapp_internal_secret,
+        optional_feature_groups = {
+            "Cloudinary": {
+                "CLOUDINARY_CLOUD_NAME": self.cloudinary_cloud_name,
+                "CLOUDINARY_API_KEY": self.cloudinary_api_key,
+                "CLOUDINARY_API_SECRET": self.cloudinary_api_secret,
+            },
+            "Cashfree": {
+                "CASHFREE_APP_ID": self.cashfree_app_id,
+                "CASHFREE_SECRET_KEY": self.cashfree_secret_key,
+            },
+            "Google auth": {
+                "GOOGLE_CLIENT_ID": self.google_client_id,
+                "GOOGLE_CLIENT_SECRET": self.google_client_secret,
+            },
+            "WhatsApp gateway": {
+                "WHATSAPP_GATEWAY_URL": self.whatsapp_gateway_url,
+                "WHATSAPP_GATEWAY_KEY": self.whatsapp_gateway_key,
+                "WHATSAPP_INTERNAL_SECRET": self.whatsapp_internal_secret,
+            },
         }
-        missing_feature_envs = [key for key, value in required_feature_envs.items() if not str(value or "").strip()]
-        if missing_feature_envs:
-            raise ValueError(f"Missing required backend environment variables: {', '.join(sorted(missing_feature_envs))}")
+        incomplete_groups: list[str] = []
+        for group_name, group_values in optional_feature_groups.items():
+            provided_keys = [key for key, value in group_values.items() if str(value or "").strip()]
+            if provided_keys and len(provided_keys) != len(group_values):
+                missing_keys = [key for key, value in group_values.items() if not str(value or "").strip()]
+                incomplete_groups.append(f"{group_name}: missing {', '.join(missing_keys)}")
+        if incomplete_groups:
+            raise ValueError(
+                "Optional integrations are partially configured. Complete the full integration or remove the partial values: "
+                + " | ".join(incomplete_groups)
+            )
+
+        if self.is_production:
+            placeholder_secret_groups = {
+                "TURSO_AUTH_TOKEN": self.turso_auth_token,
+                "UPSTASH_REDIS_REST_TOKEN": self.upstash_redis_rest_token,
+                "OPENAI_API_KEY": self.openai_api_key,
+                "CLOUDINARY_API_KEY": self.cloudinary_api_key,
+                "CLOUDINARY_API_SECRET": self.cloudinary_api_secret,
+                "CASHFREE_SECRET_KEY": self.cashfree_secret_key,
+                "GOOGLE_CLIENT_SECRET": self.google_client_secret,
+                "WHATSAPP_GATEWAY_KEY": self.whatsapp_gateway_key,
+                "WHATSAPP_INTERNAL_SECRET": self.whatsapp_internal_secret,
+                "ABLY_API_KEY": self.ably_api_key,
+            }
+            invalid_placeholders = [
+                key for key, value in placeholder_secret_groups.items() if value and _looks_like_placeholder_secret(value)
+            ]
+            if invalid_placeholders:
+                raise ValueError(
+                    "Production secrets still use example placeholder values: " + ", ".join(invalid_placeholders)
+                )
 
         if self.realtime_backend == "ably" and not self.ably_api_key:
             raise ValueError("ABLY_API_KEY is required when REALTIME_BACKEND is set to 'ably'.")

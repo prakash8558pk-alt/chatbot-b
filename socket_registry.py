@@ -12,7 +12,6 @@ class SocketRegistry:
         self._visitor_clients: dict[str, str] = {}
         self._admin_connections: dict[str, set[WebSocket]] = defaultdict(set)
         self._admin_socket_meta: dict[WebSocket, dict[str, str]] = {}
-        self._staff_connections: dict[str, set[WebSocket]] = defaultdict(set)
 
     def register_visitor(self, session_id: str, client_id: str, socket: WebSocket) -> None:
         self._visitor_connections[session_id] = socket
@@ -42,20 +41,9 @@ class SocketRegistry:
     def get_admin_meta(self, socket: WebSocket) -> dict[str, str]:
         return self._admin_socket_meta.get(socket, {})
 
-    def register_staff_socket(self, staff_key: str, socket: WebSocket) -> None:
-        self._staff_connections[staff_key].add(socket)
-
-    def unregister_staff_socket(self, staff_key: str, socket: WebSocket) -> None:
-        self._staff_connections[staff_key].discard(socket)
-
-    def iter_staff_sockets(self, staff_key: str) -> list[WebSocket]:
-        return list(self._staff_connections.get(staff_key, set()))
-
     def drop_socket(self, socket: WebSocket) -> None:
         self._admin_socket_meta.pop(socket, None)
         for sockets in self._admin_connections.values():
-            sockets.discard(socket)
-        for sockets in self._staff_connections.values():
             sockets.discard(socket)
         stale_visitor = [session_id for session_id, item in self._visitor_connections.items() if item is socket]
         for session_id in stale_visitor:
@@ -66,11 +54,9 @@ class SocketRegistry:
 
     def stats(self) -> dict[str, Any]:
         admin_connections = sum(len(sockets) for sockets in self._admin_connections.values())
-        staff_connections = sum(len(sockets) for sockets in self._staff_connections.values())
         visitor_connections = len(self._visitor_connections)
         return {
             "visitors": visitor_connections,
             "admins": admin_connections,
-            "staff": staff_connections,
             "total": admin_connections + visitor_connections,
         }

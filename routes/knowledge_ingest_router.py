@@ -5,9 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 
 def build_knowledge_ingest_router(
     *,
-    get_current_client,
+    get_current_admin,
     rate_limit_request,
-    ensure_client_access,
+    ensure_admin_access,
     check_plan_entitlement,
     get_client_pdf_quota_snapshot,
     count_used_pdf_sources,
@@ -28,9 +28,9 @@ def build_knowledge_ingest_router(
 ):
     router = APIRouter()
 
-    @router.post("/api/client/knowledge", dependencies=[Depends(rate_limit_request)])
-    async def upload_knowledge(request: Request, current_client: dict = Depends(get_current_client)) -> dict:
-        billing = await ensure_client_access(current_client)
+    @router.post("/api/admin/knowledge", dependencies=[Depends(rate_limit_request)])
+    async def upload_knowledge(request: Request, current_admin: dict = Depends(get_current_admin)) -> dict:
+        billing = await ensure_admin_access(current_admin)
         ensure_request_size_within_limit(request, max_bytes=max_knowledge_request_bytes)
         uploaded_file = None
         raw_text = None
@@ -92,7 +92,7 @@ def build_knowledge_ingest_router(
         source_label = asset_url or "manual-entry"
         uploaded_filename = None
         upload_warnings: list[str] = []
-        quota_snapshot = await get_client_pdf_quota_snapshot(current_client["client_id"])
+        quota_snapshot = await get_client_pdf_quota_snapshot(current_admin["client_id"])
         updated_quota_snapshot = quota_snapshot
         charged_text_pages = 0
         charged_ocr_pages = 0
@@ -100,13 +100,13 @@ def build_knowledge_ingest_router(
         if not (raw_text or "").strip() and uploaded_file is None:
             raise HTTPException(status_code=400, detail="Incomplete Knowledge Data")
         if uploaded_file is not None:
-            pdf_count = await count_used_pdf_sources(current_client["client_id"])
-            await check_plan_entitlement(current_client["client_id"], "knowledge.pdf", billing=billing, current_count=pdf_count)
+            pdf_count = await count_used_pdf_sources(current_admin["client_id"])
+            await check_plan_entitlement(current_admin["client_id"], "knowledge.pdf", billing=billing, current_count=pdf_count)
             file_bytes = await uploaded_file.read()
             try:
                 inspection = inspect_pdf_training_payload(file_bytes, uploaded_file.filename, uploaded_file.content_type)
                 reservation = await reserve_client_pdf_quota(
-                    current_client["client_id"],
+                    current_admin["client_id"],
                     text_pages=int(inspection.get("text_page_count") or 0),
                     ocr_pages=int(inspection.get("ocr_page_count") or 0),
                 )
@@ -122,7 +122,7 @@ def build_knowledge_ingest_router(
             except ValueError as exc:
                 if charged_text_pages or charged_ocr_pages:
                     updated_quota_snapshot = await refund_client_pdf_quota(
-                        current_client["client_id"],
+                        current_admin["client_id"],
                         text_pages=charged_text_pages,
                         ocr_pages=charged_ocr_pages,
                     )
@@ -130,7 +130,7 @@ def build_knowledge_ingest_router(
             except Exception:
                 if charged_text_pages or charged_ocr_pages:
                     updated_quota_snapshot = await refund_client_pdf_quota(
-                        current_client["client_id"],
+                        current_admin["client_id"],
                         text_pages=charged_text_pages,
                         ocr_pages=charged_ocr_pages,
                     )
@@ -149,7 +149,7 @@ def build_knowledge_ingest_router(
             unused_ocr_pages = max(0, charged_ocr_pages - int(quota_usage.get("ocr_processed") or 0))
             if unused_text_pages or unused_ocr_pages:
                 updated_quota_snapshot = await refund_client_pdf_quota(
-                    current_client["client_id"],
+                    current_admin["client_id"],
                     text_pages=unused_text_pages,
                     ocr_pages=unused_ocr_pages,
                 )
@@ -164,10 +164,10 @@ def build_knowledge_ingest_router(
         if not extracted_text:
             raise HTTPException(status_code=400, detail="Knowledge payload empty. Provide text, a source URL, or a file.")
         try:
-            await enforce_knowledge_quota(current_client["client_id"], extracted_text)
+            await enforce_knowledge_quota(current_admin["client_id"], extracted_text)
             queued = enqueue_knowledge_embed_job(
-                client_id=current_client["client_id"],
-                phone_number=current_client.get("phone_number"),
+                client_id=current_admin["client_id"],
+                phone_number=current_admin.get("phone_number"),
                 text=extracted_text,
                 source=source_label,
                 source_type=source_type,
@@ -186,7 +186,7 @@ def build_knowledge_ingest_router(
         except HTTPException:
             if charged_text_pages or charged_ocr_pages:
                 await refund_client_pdf_quota(
-                    current_client["client_id"],
+                    current_admin["client_id"],
                     text_pages=charged_text_pages,
                     ocr_pages=charged_ocr_pages,
                 )

@@ -13,8 +13,8 @@ def build_analytics_ingest_router(
     extract_request_ip,
     enqueue_analytics_ping,
     register_active_visitor,
-    get_current_client,
-    ensure_client_access,
+    get_current_admin,
+    ensure_admin_access,
     get_or_set_json_cache,
     cache_key_client_analytics,
     read_cache_medium_ttl_seconds: int,
@@ -60,13 +60,13 @@ def build_analytics_ingest_router(
         )
         return {"ok": True}
 
-    @router.get("/api/client/analytics", dependencies=[Depends(rate_limit_request)])
-    async def get_analytics(current_client: dict = Depends(get_current_client)) -> dict:
-        await ensure_client_access(current_client)
+    @router.get("/api/admin/analytics", dependencies=[Depends(rate_limit_request)])
+    async def get_analytics(current_admin: dict = Depends(get_current_admin)) -> dict:
+        await ensure_admin_access(current_admin)
         return await get_or_set_json_cache(
-            cache_key_client_analytics(current_client["client_id"]),
+            cache_key_client_analytics(current_admin["client_id"]),
             read_cache_medium_ttl_seconds,
-            lambda: load_client_analytics(current_client["client_id"]),
+            lambda: load_client_analytics(current_admin["client_id"]),
         )
 
     return router

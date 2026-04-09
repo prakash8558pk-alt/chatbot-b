@@ -13,22 +13,22 @@ from logging_utils import setup_backend_logging, get_logger, log_event  # noqa: 
 from runtime_env import build_backend_environment  # noqa: E402
 
 
-REQUIRED_TABLES = [
+REQUIRED_STORAGE_TABLES = [
     "clients",
-    "client_billing",
+    "admin_usage_state",
     "users",
-    "super_admins",
     "settings_audit_logs",
     "whatsapp_chat_settings",
 ]
+REQUIRED_VIEWS = ["admins"]
 REQUIRED_COLUMNS = {
-    "client_billing": {"subscription_term_months", "plan_code", "billing_status"},
+    "admin_usage_state": {"monthly_text_limit", "monthly_ocr_limit", "ai_message_count"},
     "widget_preferences": {"allowed_domains", "health_monitor_enabled"},
 }
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Synchronize TrainingAI backend schema for SQLite or Turso.")
+    parser = argparse.ArgumentParser(description="Synchronize the single-admin TrainingAI backend schema for SQLite or Turso.")
     parser.add_argument("--target", choices=("local", "turso"), default="local")
     parser.add_argument("--sqlite-path", default="", help="Optional SQLite file override for local sync.")
     return parser.parse_args()
@@ -66,15 +66,30 @@ async def _run() -> None:
             SELECT name
             FROM sqlite_master
             WHERE type = 'table'
-              AND name IN ({",".join("?" for _ in REQUIRED_TABLES)})
+              AND name IN ({",".join("?" for _ in REQUIRED_STORAGE_TABLES)})
             ORDER BY name
             """,
-            tuple(REQUIRED_TABLES),
+            tuple(REQUIRED_STORAGE_TABLES),
         )
         found = {str(row.get("name")) for row in rows}
-        missing = [table for table in REQUIRED_TABLES if table not in found]
+        missing = [table for table in REQUIRED_STORAGE_TABLES if table not in found]
         if missing:
-            raise RuntimeError(f"Missing required tables after schema sync: {', '.join(missing)}")
+            raise RuntimeError(f"Missing required admin storage tables after schema sync: {', '.join(missing)}")
+
+        view_rows = await fetch_all(
+            f"""
+            SELECT name
+            FROM sqlite_master
+            WHERE type = 'view'
+              AND name IN ({",".join("?" for _ in REQUIRED_VIEWS)})
+            ORDER BY name
+            """,
+            tuple(REQUIRED_VIEWS),
+        )
+        found_views = {str(row.get("name")) for row in view_rows}
+        missing_views = [view_name for view_name in REQUIRED_VIEWS if view_name not in found_views]
+        if missing_views:
+            raise RuntimeError(f"Missing required admin views after schema sync: {', '.join(missing_views)}")
 
         for table_name, required_columns in REQUIRED_COLUMNS.items():
             pragma_rows = await fetch_all(f"PRAGMA table_info({table_name})", ())
@@ -92,7 +107,7 @@ async def _run() -> None:
             target=args.target,
             verified_tables=sorted(found),
         )
-        print(f"Schema sync completed for target={args.target}.")
+        print(f"Admin schema sync completed for target={args.target}.")
     finally:
         await close_database_resources()
 

@@ -7,7 +7,7 @@ from openai import AsyncOpenAI
 from upstash_vector import AsyncIndex
 
 from ai_runtime import ensure_ai_request_allowed, estimate_text_tokens, record_ai_usage
-from database import create_knowledge_chunks
+from database import create_knowledge_chunks, fetch_all
 from env_loader import load_backend_env
 
 load_backend_env()
@@ -222,23 +222,128 @@ def _priority_rank(value: str | None) -> int:
     return 2
 
 
-async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list[str]:
-    if vector_index is None or openai_client is None or not question.strip():
-        return []
+def _knowledge_source_rank(source_type: str | None) -> int:
+    normalized = str(source_type or "").strip().lower()
+    if normalized in {"manual", "text", "internal_sop"}:
+        return 0
+    if normalized in {"business_profile"}:
+        return 1
+    if normalized in {"file", "pdf", "document"}:
+        return 2
+    if normalized in {"scrape", "crawl", "website", "site"}:
+        return 4
+    return 3
 
-    embedding = await create_embedding(question, client_id=client_id)
-    sop_results = await vector_index.query(
-        vector=embedding,
-        top_k=max(top_k, 6),
-        include_metadata=True,
-        filter=f"client_id = '{client_id}' AND source_type = 'internal_sop'",
+
+def _extract_result_score(item: Any) -> float:
+    raw_score = getattr(item, "score", None)
+    if raw_score is None and isinstance(item, dict):
+        raw_score = item.get("score")
+    try:
+        return float(raw_score or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _is_low_signal_knowledge_text(text: str, source_type: str | None = None) -> bool:
+    normalized = str(text or "").strip().lower()
+    if not normalized:
+        return True
+    if str(source_type or "").strip().lower() not in {"scrape", "crawl", "website", "site"}:
+        return False
+    noisy_markers = (
+        'unauthorized_action',
+        'right-click and copy are disabled',
+        'app_install_v4',
+        '>_ production_repos',
+        'ise thoda vistaar',
     )
-    general_results = await vector_index.query(
-        vector=embedding,
-        top_k=max(top_k * 2, 8),
-        include_metadata=True,
-        filter=f"client_id = '{client_id}'",
+    return any(marker in normalized for marker in noisy_markers)
+
+
+def _question_tokens(question: str) -> list[str]:
+    tokens = [token for token in ''.join(character.lower() if character.isalnum() else ' ' for character in str(question or '')).split() if len(token) >= 3]
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for token in tokens:
+        if token in seen:
+            continue
+        seen.add(token)
+        ordered.append(token)
+    return ordered
+
+
+async def _fallback_query_local_chunks(client_id: str, question: str, top_k: int = 4) -> list[str]:
+    rows = await fetch_all(
+        """
+        SELECT chunk_text, source_type, sop_priority, sop_expires_at, archived_at, updated_at
+        FROM knowledge_chunks
+        WHERE COALESCE(admin_id, client_id) = ?
+        ORDER BY datetime(updated_at) DESC, updated_at DESC
+        LIMIT 160
+        """,
+        (client_id,),
     )
+    tokens = _question_tokens(question)
+    ranked: list[tuple[int, int, str]] = []
+    for row in rows:
+        metadata = {
+            'text': row.get('chunk_text'),
+            'source_type': row.get('source_type'),
+            'sop_priority': row.get('sop_priority'),
+            'sop_expires_at': row.get('sop_expires_at'),
+            'archived_at': row.get('archived_at'),
+        }
+        text = str(metadata.get('text') or '').strip()
+        source_type = metadata.get('source_type')
+        if not text or _is_expired_or_archived(metadata) or _is_low_signal_knowledge_text(text, source_type):
+            continue
+        normalized_text = text.lower()
+        token_hits = sum(1 for token in tokens if token in normalized_text)
+        if tokens and token_hits == 0:
+            continue
+        priority_bias = 10 - min(_knowledge_source_rank(source_type), 9)
+        if str(source_type or '').strip().lower() == 'internal_sop':
+            priority_bias += 3 - min(_priority_rank(metadata.get('sop_priority')), 2)
+        ranked.append((-(token_hits * 10 + priority_bias), _knowledge_source_rank(source_type), text))
+    ranked.sort(key=lambda item: (item[0], item[1]))
+    best_source_rank = min((source_rank for _, source_rank, _ in ranked), default=None)
+    if best_source_rank is not None and best_source_rank <= 2:
+        ranked = [item for item in ranked if item[1] == best_source_rank]
+    snippets: list[str] = []
+    for _, _, text in ranked:
+        if text in snippets:
+            continue
+        snippets.append(text)
+        if len(snippets) >= top_k:
+            break
+    return snippets
+
+
+async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list[str]:
+    if not question.strip():
+        return []
+    if vector_index is None or openai_client is None:
+        return await _fallback_query_local_chunks(client_id, question, top_k=top_k)
+
+    try:
+        embedding = await create_embedding(question, client_id=client_id)
+        sop_results = await vector_index.query(
+            vector=embedding,
+            top_k=max(top_k, 6),
+            include_metadata=True,
+            filter=f"client_id = '{client_id}' AND source_type = 'internal_sop'",
+        )
+        general_results = await vector_index.query(
+            vector=embedding,
+            top_k=max(top_k * 3, 12),
+            include_metadata=True,
+            filter=f"client_id = '{client_id}'",
+        )
+    except Exception:
+        logger.exception('Vector knowledge query failed for client %s. Falling back to local search.', client_id)
+        return await _fallback_query_local_chunks(client_id, question, top_k=top_k)
+
     sop_matches = _normalize_results(sop_results)
     matches = _normalize_results(general_results)
     snippets: list[str] = []
@@ -248,19 +353,37 @@ async def query_knowledge(client_id: str, question: str, top_k: int = 4) -> list
         if not metadata or not metadata.get("text") or _is_expired_or_archived(metadata):
             continue
         ordered_sops.append((item, metadata))
-    ordered_sops.sort(key=lambda pair: _priority_rank(pair[1].get("sop_priority")))
+    ordered_sops.sort(key=lambda pair: (_priority_rank(pair[1].get("sop_priority")), -_extract_result_score(pair[0])))
     for _, metadata in ordered_sops:
-        snippets.append(str(metadata["text"]))
+        text = str(metadata["text"])
+        if _is_low_signal_knowledge_text(text, metadata.get("source_type")):
+            continue
+        snippets.append(text)
+
+    ranked_general: list[tuple[int, float, str]] = []
     for item in matches:
         metadata = _metadata_from_result(item)
-        if isinstance(metadata, dict) and metadata.get("text") and not _is_expired_or_archived(metadata):
-            text = str(metadata["text"])
-            if text in snippets:
-                continue
-            snippets.append(str(metadata["text"]))
+        if not isinstance(metadata, dict) or not metadata.get("text") or _is_expired_or_archived(metadata):
+            continue
+        text = str(metadata["text"])
+        if text in snippets or _is_low_signal_knowledge_text(text, metadata.get("source_type")):
+            continue
+        ranked_general.append((
+            _knowledge_source_rank(metadata.get("source_type")),
+            -_extract_result_score(item),
+            text,
+        ))
+    ranked_general.sort(key=lambda item: (item[0], item[1]))
+    best_source_rank = min((source_rank for source_rank, _, _ in ranked_general), default=None)
+    if best_source_rank is not None and best_source_rank <= 2:
+        ranked_general = [item for item in ranked_general if item[0] == best_source_rank]
+    for _, _, text in ranked_general:
+        if text in snippets:
+            continue
+        snippets.append(text)
         if len(snippets) >= top_k + len(ordered_sops):
             break
-    return snippets[: max(top_k, len(ordered_sops))]
+    return snippets[: max(top_k, len(ordered_sops))] or await _fallback_query_local_chunks(client_id, question, top_k=top_k)
 
 
 async def close_vector_resources() -> None:

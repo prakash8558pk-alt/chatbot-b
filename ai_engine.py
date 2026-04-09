@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import logging
 import os
@@ -44,9 +44,11 @@ from database import (
     create_order,
     get_business_profile,
     get_client_ai_message_snapshot,
-    get_client_by_id,
+    get_admin_by_id,
     get_lead_by_session,
+    list_active_reply_rules,
     get_order_by_id,
+    get_widget_preferences,
     increment_ai_message_count,
     list_orders_by_phone,
     save_lead,
@@ -102,13 +104,16 @@ LEAD_TOOL = {
     },
 }
 
+REPLY_MODE_VALUES = {"manual", "hybrid", "smart"}
+DIRECT_ACTION_LINK_PATTERN = re.compile(r"\[DIRECT_ACTION_LINK:\s*(https?://[^\]\s]+)\s*\]", re.I)
 
-def _client_cache_keys(client_id: str) -> list[str]:
+
+def _admin_cache_keys(admin_id: str) -> list[str]:
     return [
-        f"client:{client_id}:me",
-        f"client:{client_id}:leads",
-        f"client:{client_id}:analytics",
-        f"client:{client_id}:dashboard-overview",
+        f"admin:{admin_id}:me",
+        f"admin:{admin_id}:leads",
+        f"admin:{admin_id}:analytics",
+        f"admin:{admin_id}:dashboard-overview",
     ]
 
 
@@ -143,6 +148,16 @@ def _normalize_phone(raw_phone: str | None) -> str | None:
     return f"+{digits}"
 
 
+def _extract_phone_from_history(history: list[dict[str, Any]]) -> str | None:
+    for item in reversed(history[-10:]):
+        content = sanitize_text(item.get("content"), max_length=4000) or ""
+        for match in re.findall(r"(?:\+?\d[\d\s\-()]{8,}\d)", content):
+            normalized_phone = _normalize_phone(match)
+            if normalized_phone:
+                return normalized_phone
+    return None
+
+
 def _has_meaningful_name(name: str | None) -> bool:
     if not name:
         return False
@@ -168,20 +183,22 @@ def _lead_is_complete(name: str | None, phone: str | None, intent_summary: str |
     return bool(_has_meaningful_name(name) and phone and _has_meaningful_intent(intent_summary))
 
 
-def _reply_cache_key(client_id: str, page_url: str | None, user_message: str) -> str:
+def _reply_cache_key(client_id: str, page_url: str | None, user_message: str, reply_mode: str = "smart") -> str:
     page_key = sanitize_text(page_url or "unknown-page", max_length=180).lower()
     message_key = sanitize_text(user_message, max_length=300).lower()
-    return f"reply-cache:{client_id}:{page_key}:{message_key}"
+    mode_key = sanitize_text(reply_mode or "smart", max_length=20).lower()
+    return f"reply-cache:admin:{client_id}:{mode_key}:{page_key}:{message_key}"
 
 
 def _knowledge_cache_key(client_id: str, user_message: str) -> str:
     message_key = sanitize_text(user_message, max_length=240).lower()
-    return f"knowledge-cache:{client_id}:{message_key}"
+    return f"knowledge-cache:admin:{client_id}:{message_key}"
 
 
-def _semantic_reply_cache_key(client_id: str, page_url: str | None) -> str:
+def _semantic_reply_cache_key(client_id: str, page_url: str | None, reply_mode: str = "smart") -> str:
     page_key = sanitize_text(page_url or "global", max_length=180).lower()
-    return f"semantic-reply-cache:{client_id}:{page_key}"
+    mode_key = sanitize_text(reply_mode or "smart", max_length=20).lower()
+    return f"semantic-reply-cache:admin:{client_id}:{mode_key}:{page_key}"
 
 
 def _normalize_semantic_question(user_message: str) -> str:
@@ -217,17 +234,18 @@ async def _get_semantic_reply_cache_entry(
     client_id: str,
     page_url: str | None,
     user_message: str,
+    reply_mode: str = "smart",
 ) -> str | None:
     normalized_question = _normalize_semantic_question(user_message)
     if not normalized_question or not _is_fast_path_candidate(normalized_question):
         return None
-    cached_entries = await get_json_cache(_semantic_reply_cache_key(client_id, page_url))
+    cached_entries = await get_json_cache(_semantic_reply_cache_key(client_id, page_url, reply_mode))
     if not isinstance(cached_entries, list) or not cached_entries:
         return None
     try:
         query_embedding = await create_embedding(normalized_question)
     except Exception:
-        logger.exception("Semantic reply cache embedding failed for client %s.", client_id)
+        logger.exception("Semantic reply cache embedding failed for admin %s.", client_id)
         return None
 
     best_reply = None
@@ -247,7 +265,7 @@ async def _get_semantic_reply_cache_entry(
             best_score = score
             best_reply = answer
     if best_reply:
-        logger.info("Semantic cache hit client=%s score=%.4f", client_id, best_score)
+        logger.info("Semantic cache hit admin=%s score=%.4f", client_id, best_score)
     return best_reply
 
 
@@ -256,6 +274,7 @@ async def _store_semantic_reply_cache_entry(
     page_url: str | None,
     user_message: str,
     reply: str,
+    reply_mode: str = "smart",
 ) -> None:
     normalized_question = _normalize_semantic_question(user_message)
     safe_reply = sanitize_text(reply, max_length=2200)
@@ -264,10 +283,10 @@ async def _store_semantic_reply_cache_entry(
     try:
         embedding = _round_embedding(await create_embedding(normalized_question))
     except Exception:
-        logger.exception("Semantic reply cache store embedding failed for client %s.", client_id)
+        logger.exception("Semantic reply cache store embedding failed for admin %s.", client_id)
         return
 
-    cache_key = _semantic_reply_cache_key(client_id, page_url)
+    cache_key = _semantic_reply_cache_key(client_id, page_url, reply_mode)
     existing_entries = await get_json_cache(cache_key)
     next_entries = existing_entries if isinstance(existing_entries, list) else []
     next_entries = [entry for entry in next_entries if isinstance(entry, dict)]
@@ -536,7 +555,7 @@ def _extract_billing_address(text: str) -> str | None:
 
 
 def _extract_amount(text: str) -> float | None:
-    match = re.search(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)", text, flags=re.I)
+    match = re.search(r"(?:Ã¢â€šÂ¹|rs\.?|inr)\s*([\d,]+(?:\.\d{1,2})?)", text, flags=re.I)
     if not match:
         return None
     try:
@@ -559,6 +578,227 @@ async def _get_cached_system_prompt(client_id: str, client: dict[str, Any]) -> s
     system_prompt = client.get("system_prompt") or "You are a helpful AI assistant."
     await set_cache_value(cache_key, system_prompt, CACHE_TTL_SECONDS)
     return system_prompt
+
+
+async def _get_reply_preferences(client_id: str) -> dict[str, Any]:
+    try:
+        widget_preferences = await get_widget_preferences(client_id) or {}
+    except Exception:
+        logger.exception("Failed to load reply preferences for admin %s.", client_id)
+        return {"reply_mode": "smart", "manual_fallback_reply": None, "manual_no_match_handover": False}
+    candidate = sanitize_text((widget_preferences or {}).get("reply_mode"), max_length=20).lower()
+    if candidate not in REPLY_MODE_VALUES:
+        candidate = "smart"
+    return {
+        "reply_mode": candidate,
+        "manual_fallback_reply": sanitize_text(widget_preferences.get("manual_fallback_reply"), max_length=1000) or None,
+        "manual_no_match_handover": bool(widget_preferences.get("manual_no_match_handover")),
+    }
+
+
+async def _get_reply_mode(client_id: str) -> str:
+    prefs = await _get_reply_preferences(client_id)
+    return sanitize_text(prefs.get("reply_mode"), max_length=20).lower() or "smart"
+
+
+def _extract_phone_from_text(text: str | None) -> str | None:
+    content = sanitize_text(text, max_length=4000) or ""
+    for match in re.findall(r"(?:\+?\d[\d\s\-()]{8,}\d)", content):
+        normalized_phone = _normalize_phone(match)
+        if normalized_phone:
+            return normalized_phone
+    return None
+
+
+def _extract_name_from_text(text: str | None) -> str | None:
+    content = sanitize_text(text, max_length=4000) or ""
+    patterns = (
+        r"(?:my name is|i am|i'm|this is)\s+([A-Za-z][A-Za-z\s]{1,60})",
+        r"(?:mera naam|main)\s+([A-Za-z\u0900-\u097F][A-Za-z\u0900-\u097F\s]{1,60})(?:\s+hai|\s+hoon)?",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, content, flags=re.I)
+        if not match:
+            continue
+        candidate = sanitize_text(match.group(1), max_length=120).strip(" .,!?:;-")
+        if _has_meaningful_name(candidate):
+            return candidate
+    return None
+
+
+def _build_local_lead_payload(user_message: str, merged_memory: dict[str, Any]) -> dict[str, str]:
+    remembered_name = sanitize_text(merged_memory.get("visitor_name"), max_length=200) or ""
+    remembered_phone = _normalize_phone(merged_memory.get("visitor_phone")) or ""
+    remembered_intent = sanitize_text(merged_memory.get("intent_summary"), max_length=500) or ""
+    name = _extract_name_from_text(user_message) or remembered_name
+    phone = _extract_phone_from_text(user_message) or remembered_phone
+    intent_summary = remembered_intent
+    if _looks_like_lead_signal(user_message) or len((user_message or "").split()) >= 4:
+        intent_summary = sanitize_text(user_message, max_length=500) or remembered_intent
+    return {
+        "name": name or "",
+        "phone": phone or "",
+        "intent_summary": intent_summary or "",
+    }
+
+
+def _missing_lead_fields(memory: dict[str, Any]) -> list[str]:
+    missing: list[str] = []
+    if not _has_meaningful_name(memory.get("visitor_name")):
+        missing.append("name")
+    if not _normalize_phone(memory.get("visitor_phone")):
+        missing.append("phone")
+    if not _has_meaningful_intent(memory.get("intent_summary")):
+        missing.append("need")
+    return missing
+
+
+def _clean_local_context_text(text: str | None) -> str:
+    value = sanitize_text(text, max_length=2500) or ""
+    value = DIRECT_ACTION_LINK_PATTERN.sub("", value)
+    value = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", value)
+    value = re.sub(r"\[[^\]]+\]\((https?://[^)]+)\)", r"\1", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    return value
+
+
+def _extract_direct_action_links(context_chunks: list[str]) -> list[str]:
+    links: list[str] = []
+    seen: set[str] = set()
+    for chunk in context_chunks:
+        for link in DIRECT_ACTION_LINK_PATTERN.findall(chunk or ""):
+            if link in seen:
+                continue
+            seen.add(link)
+            links.append(link)
+            if len(links) >= 2:
+                return links
+    return links
+
+
+def _normalize_rule_trigger(value: str | None) -> str:
+    normalized = sanitize_text(value, max_length=300).lower() if value else ""
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    return normalized
+
+
+def _match_reply_rule_item(user_message: str, rules: list[dict[str, Any]]) -> dict[str, Any] | None:
+    normalized_message = _normalize_rule_trigger(user_message)
+    if not normalized_message:
+        return None
+    exact_matches: list[dict[str, Any]] = []
+    contains_matches: list[dict[str, Any]] = []
+    for rule in rules:
+        trigger_text = _normalize_rule_trigger(rule.get("trigger_text"))
+        if not trigger_text:
+            continue
+        match_type = sanitize_text(rule.get("match_type"), max_length=20).lower() or "contains"
+        if match_type == "exact" and normalized_message == trigger_text:
+            exact_matches.append(rule)
+        elif match_type != "exact" and trigger_text in normalized_message:
+            contains_matches.append(rule)
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int]:
+        try:
+            priority = int(item.get("priority") or 100)
+        except (TypeError, ValueError):
+            priority = 100
+        trigger_len = len(_normalize_rule_trigger(item.get("trigger_text")))
+        return (priority, trigger_len)
+    if exact_matches:
+        exact_matches.sort(key=_sort_key, reverse=True)
+        return exact_matches[0]
+    if not contains_matches:
+        return None
+    contains_matches.sort(key=_sort_key, reverse=True)
+    return contains_matches[0]
+
+
+def _pick_local_context_snippets(context_chunks: list[str], limit: int = 3) -> list[str]:
+    snippets: list[str] = []
+    seen: set[str] = set()
+    for chunk in context_chunks:
+        cleaned_chunk = _clean_local_context_text(chunk)
+        if not cleaned_chunk:
+            continue
+        parts = re.split(r"(?<=[.!?])\s+|\s*\n+\s*", cleaned_chunk)
+        for part in parts:
+            candidate = sanitize_text(part, max_length=260).strip(" -?\t")
+            if len(candidate) < 24:
+                continue
+            lowered = candidate.lower()
+            if lowered in seen:
+                continue
+            seen.add(lowered)
+            snippets.append(candidate)
+            if len(snippets) >= limit:
+                return snippets
+    return snippets
+
+
+def _build_local_missing_details_reply(memory: dict[str, Any], *, prefers_hindi: bool) -> str | None:
+    missing = _missing_lead_fields(memory)
+    if not missing:
+        return None
+    if prefers_hindi:
+        labels = {"name": "naam", "phone": "mobile number", "need": "kis kaam ke liye help chahiye"}
+        missing_text = ", ".join(labels[item] for item in missing)
+        return f"Aage badhne ke liye bas apna {missing_text} bhej dijiye."
+    labels = {"name": "name", "phone": "mobile number", "need": "what help you need"}
+    missing_text = ", ".join(labels[item] for item in missing)
+    return f"To continue, please share your {missing_text}."
+
+
+def _build_manual_no_match_reply(*, prefers_hindi: bool, fallback_reply: str | None = None, no_match_handover: bool = False) -> str:
+    custom_reply = sanitize_text(fallback_reply, max_length=1000) or ""
+    if custom_reply:
+        base_reply = custom_reply
+    elif prefers_hindi:
+        base_reply = (
+            "Mujhe saved knowledge me is sawaal ka exact jawab nahi mila. "
+            "Aap sawaal thoda specific likh dijiye, ya chahein to human admin se baat karne ko bol dijiye."
+        )
+    else:
+        base_reply = (
+            "I could not find an exact answer for this in the saved knowledge yet. "
+            "Please send a more specific question, or ask to speak with a human admin."
+        )
+    if no_match_handover:
+        handover_line = "A human admin has been notified and will reply shortly." if not prefers_hindi else "Human admin ko notify kar diya gaya hai. Woh jaldi reply karega."
+        if handover_line.lower() not in base_reply.lower():
+            base_reply = f"{base_reply}\n\n{handover_line}"
+    return base_reply
+
+
+def _build_local_controlled_reply(
+    *,
+    user_message: str,
+    context_chunks: list[str],
+    merged_memory: dict[str, Any],
+    fallback_reply: str | None = None,
+    no_match_handover: bool = False,
+) -> tuple[str | None, bool]:
+    prefers_hindi = _prefers_hindi_style(user_message)
+    lead_follow_up = _build_local_missing_details_reply(merged_memory, prefers_hindi=prefers_hindi) if _looks_like_lead_signal(user_message) else None
+    snippets = _pick_local_context_snippets(context_chunks)
+    links = _extract_direct_action_links(context_chunks)
+
+    if snippets:
+        if prefers_hindi:
+            reply = "Aapke liye mujhe yahi relevant jankari mili hai:\n" + "\n".join(f"- {snippet}" for snippet in snippets)
+            if links:
+                reply += f"\n\nUseful link: [Yahan kholen]({links[0]})"
+        else:
+            reply = "Here is the most relevant information I found:\n" + "\n".join(f"- {snippet}" for snippet in snippets)
+            if links:
+                reply += f"\n\nUseful link: [Open]({links[0]})"
+        if lead_follow_up:
+            reply += "\n\n" + lead_follow_up
+        return reply, True
+
+    if lead_follow_up:
+        return lead_follow_up, True
+
+    return _build_manual_no_match_reply(prefers_hindi=prefers_hindi, fallback_reply=fallback_reply, no_match_handover=no_match_handover), False
 
 
 def _build_system_prompt(
@@ -647,7 +887,7 @@ async def _capture_lead_if_available(
     tool_payload: dict[str, Any],
     client_ip: str | None = None,
 ) -> bool:
-    phone = _normalize_phone(tool_payload.get("phone"))
+    phone = _normalize_phone(tool_payload.get("phone")) or _extract_phone_from_history(history)
     sanitized_name = sanitize_text(tool_payload.get("name"), max_length=200) or None
     sanitized_summary = sanitize_text(tool_payload.get("intent_summary"), max_length=500) or "Intent not provided."
     await update_session_memory(
@@ -670,7 +910,8 @@ async def _capture_lead_if_available(
         visitor_phone=phone,
         intent_summary=sanitized_summary if sanitized_summary != "Intent not provided." else None,
     )
-    if not _lead_is_complete(sanitized_name, phone, sanitized_summary):
+    has_any_lead_value = bool(sanitized_name or phone or sanitized_summary != "Intent not provided.")
+    if not has_any_lead_value:
         return False
 
     previous_lead = await get_lead_by_session(client["client_id"], session_id)
@@ -681,12 +922,22 @@ async def _capture_lead_if_available(
         session_id=session_id,
         user_name=sanitized_name,
         user_phone=phone,
-        intent_summary=sanitized_summary,
+        intent_summary=None if sanitized_summary == "Intent not provided." else sanitized_summary,
         chat_history_dump=history,
         visitor_journey=visitor_journey,
         session_metadata=session_summary,
     )
     if not saved_lead:
+        return False
+
+    await delete_cache_values(_admin_cache_keys(client["client_id"]))
+
+    lead_is_complete = _lead_is_complete(
+        saved_lead.get("user_name"),
+        saved_lead.get("user_phone"),
+        saved_lead.get("intent_summary"),
+    )
+    if not lead_is_complete:
         return False
 
     previous_was_complete = _lead_is_complete(
@@ -696,8 +947,6 @@ async def _capture_lead_if_available(
     )
     if previous_was_complete:
         return False
-
-    await delete_cache_values(_client_cache_keys(client["client_id"]))
 
     await send_telegram_message(
         "\n".join(
@@ -769,15 +1018,7 @@ def _extract_usage_totals(response: Any) -> dict[str, int]:
 
 
 async def _enforce_ai_usage_limit(client_id: str) -> dict[str, Any]:
-    snapshot = await get_client_ai_message_snapshot(client_id)
-    remaining = int(snapshot.get("ai_message_remaining") or 0)
-    if remaining <= 0:
-        plan_code = sanitize_text(snapshot.get("plan_code"), max_length=40) or "trial"
-        limit_value = int(snapshot.get("ai_message_limit") or 0)
-        raise AiUsageLimitReachedError(
-            f"AI message limit reached for the {plan_code.upper()} plan ({limit_value} / month). Please upgrade to continue."
-        )
-    return snapshot
+    return await get_client_ai_message_snapshot(client_id)
 
 
 async def _consume_ai_usage(client_id: str) -> dict[str, Any]:
@@ -1020,7 +1261,7 @@ async def _safe_query_knowledge(client_id: str, user_message: str) -> list[str]:
             await set_json_cache(cache_key, cleaned_chunks, READ_CACHE_TTL_SECONDS)
         return cleaned_chunks
     except asyncio.TimeoutError:
-        logger.warning("Knowledge query timed out for client %s.", client_id)
+        logger.warning("Knowledge query timed out for admin %s.", client_id)
         return []
 
 
@@ -1044,9 +1285,9 @@ async def _background_lead_enrichment(
                 client_ip=client_ip,
             )
     except Exception:  # noqa: BLE001
-        logger.exception("Background lead enrichment failed for client %s session %s.", client_id, session_id)
+        logger.exception("Background lead enrichment failed for admin %s session %s.", client_id, session_id)
     except Exception:  # noqa: BLE001
-        logger.exception("Knowledge query failed for client %s.", client_id)
+        logger.exception("Knowledge query failed for admin %s.", client_id)
         return []
 
 
@@ -1152,7 +1393,7 @@ async def _handle_commerce_flow(
         )
         if order:
             await append_message(session_id, "system", f"Order created: {order['id']}", {"channel": "system"})
-            invoice_link = f"{PUBLIC_BACKEND_URL}/api/client/orders/{order['id']}/invoice/public?client_id={client['client_id']}"
+            invoice_link = f"{PUBLIC_BACKEND_URL}/api/admin/orders/{order['id']}/invoice/public?client_id={client['client_id']}"
             return {
                 "reply": (
                     f"Your order has been created successfully.\n\n"
@@ -1176,16 +1417,13 @@ async def generate_ai_reply(
 ) -> dict[str, Any]:
     sanitized_user_message = sanitize_text(user_message)
     handover_reason = _detect_handover_need(sanitized_user_message)
-    client = await get_client_by_id(client_id)
+    client = await get_admin_by_id(client_id)
     if not client:
         return {"reply": "This assistant is not configured yet.", "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason}
-
-    if openai_client is None:
-        fallback_reply = "The AI service is not configured yet. Please add OPENAI_API_KEY to enable live responses."
-        await append_message(session_id, "user", sanitized_user_message, {"page_url": page_url})
-        await _emit_reply_stream(fallback_reply, emit_stream)
-        await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
-        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
+    reply_preferences = await _get_reply_preferences(client_id)
+    reply_mode = sanitize_text(reply_preferences.get("reply_mode"), max_length=20).lower() or "smart"
+    manual_fallback_reply = sanitize_text(reply_preferences.get("manual_fallback_reply"), max_length=1000) or None
+    manual_no_match_handover = bool(reply_preferences.get("manual_no_match_handover"))
 
     if page_url:
         await set_current_page(session_id, page_url)
@@ -1212,12 +1450,13 @@ async def generate_ai_reply(
     ip_memory_result = await get_ip_memory(client_id, client_ip)
     ip_memory = ip_memory_result if isinstance(ip_memory_result, dict) else {}
     remembered_phone = _normalize_phone(session_memory.get("visitor_phone")) or _normalize_phone(ip_memory.get("visitor_phone"))
-    history_result, context_result, prompt_result, contact_memory_result, recent_uploads_result = await gather(
+    history_result, context_result, prompt_result, contact_memory_result, recent_uploads_result, reply_rules_result = await gather(
         get_recent_messages(session_id),
         _safe_query_knowledge(client_id, sanitized_user_message),
         _get_cached_system_prompt(client_id, client),
         get_contact_memory(client_id, remembered_phone),
         list_recent_widget_uploads(client_id, session_id),
+        list_active_reply_rules(client_id),
         return_exceptions=True,
     )
 
@@ -1226,6 +1465,7 @@ async def generate_ai_reply(
     system_prompt = prompt_result if isinstance(prompt_result, str) and prompt_result else "You are a helpful AI assistant."
     contact_memory = contact_memory_result if isinstance(contact_memory_result, dict) else {}
     recent_uploads = recent_uploads_result if isinstance(recent_uploads_result, list) else []
+    reply_rules = reply_rules_result if isinstance(reply_rules_result, list) else []
     merged_name = _pick_memory_value(
         session_memory.get("visitor_name"),
         contact_memory.get("visitor_name"),
@@ -1268,14 +1508,14 @@ async def generate_ai_reply(
             "Do not mention being an AI or bot."
         )
 
-    reply_cache_key = _reply_cache_key(client_id, current_page, sanitized_user_message)
+    reply_cache_key = _reply_cache_key(client_id, current_page, sanitized_user_message, reply_mode)
     if _is_fast_path_candidate(sanitized_user_message):
         cached_reply = await get_cache_value(reply_cache_key)
         if cached_reply:
             await _emit_reply_stream(cached_reply, emit_stream)
             await append_message(session_id, "assistant", cached_reply, {"status": "cached-fast-reply"})
             return {"reply": cached_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
-        semantic_cached_reply = await _get_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message)
+        semantic_cached_reply = await _get_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply_mode)
         if semantic_cached_reply:
             await _emit_reply_stream(semantic_cached_reply, emit_stream)
             await append_message(session_id, "assistant", semantic_cached_reply, {"status": "cached-semantic-reply"})
@@ -1298,6 +1538,59 @@ async def generate_ai_reply(
         return commerce_result
 
     use_lead_tools = _should_use_lead_tools(sanitized_user_message, merged_memory)
+
+    local_lead_payload = _build_local_lead_payload(sanitized_user_message, merged_memory)
+    effective_memory = {
+        "visitor_name": local_lead_payload.get("name") or merged_memory.get("visitor_name"),
+        "visitor_phone": local_lead_payload.get("phone") or merged_memory.get("visitor_phone"),
+        "intent_summary": local_lead_payload.get("intent_summary") or merged_memory.get("intent_summary"),
+    }
+    local_reply, local_reply_confident = _build_local_controlled_reply(
+        user_message=sanitized_user_message,
+        context_chunks=context_chunks,
+        merged_memory=effective_memory,
+        fallback_reply=manual_fallback_reply,
+        no_match_handover=manual_no_match_handover and reply_mode == "manual",
+    )
+    matched_rule = _match_reply_rule_item(sanitized_user_message, reply_rules)
+    if matched_rule is not None:
+        local_reply = sanitize_text(matched_rule.get("reply_text"), max_length=6000) or local_reply
+        local_reply_confident = bool(local_reply)
+
+    if reply_mode == "manual" and manual_no_match_handover and matched_rule is None and not local_reply_confident:
+        handover_reason = handover_reason or "No confident local reply matched. Escalating to human admin."
+
+    if reply_mode == "manual" or (reply_mode == "hybrid" and local_reply_confident):
+        lead_captured = False
+        if any(local_lead_payload.values()):
+            local_history = history[-10:]
+            lead_captured = await _capture_lead_if_available(
+                client,
+                session_id,
+                current_page,
+                local_history,
+                local_lead_payload,
+                client_ip=client_ip,
+            )
+        final_local_reply = local_reply or _build_manual_no_match_reply(prefers_hindi=_prefers_hindi_style(sanitized_user_message))
+        await _emit_reply_stream(final_local_reply, emit_stream)
+        await append_message(session_id, "assistant", final_local_reply, {"status": f"local-{reply_mode}-reply"})
+        if _is_fast_path_candidate(sanitized_user_message) and len(final_local_reply) <= 1800:
+            await set_cache_value(reply_cache_key, final_local_reply, FAST_REPLY_CACHE_TTL_SECONDS)
+            await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, final_local_reply, reply_mode)
+        return {
+            "reply": final_local_reply,
+            "lead_captured": lead_captured,
+            "handover_requested": bool(handover_reason),
+            "handover_reason": handover_reason,
+            "streamed": bool(emit_stream),
+        }
+
+    if openai_client is None:
+        fallback_reply = local_reply or "The AI service is not configured yet. Please add OPENAI_API_KEY to enable live responses."
+        await _emit_reply_stream(fallback_reply, emit_stream)
+        await append_message(session_id, "assistant", fallback_reply, {"status": "config-missing"})
+        return {"reply": fallback_reply, "lead_captured": False, "handover_requested": bool(handover_reason), "handover_reason": handover_reason, "streamed": bool(emit_stream)}
 
     messages: list[dict[str, Any]] = [
         {
@@ -1328,7 +1621,7 @@ async def generate_ai_reply(
                 emit_stream=emit_stream,
             )
         except asyncio.TimeoutError:
-            logger.warning("Primary AI stream timed out for client %s session %s.", client_id, session_id)
+            logger.warning("Primary AI stream timed out for admin %s session %s.", client_id, session_id)
             fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
             if not fallback_reply:
                 fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
@@ -1341,7 +1634,7 @@ async def generate_ai_reply(
             await append_message(session_id, "assistant", limit_reply, {"status": "ai-limit-reached"})
             return {"reply": limit_reply, "lead_captured": False, "handover_requested": False, "handover_reason": None, "streamed": True}
         except Exception:  # noqa: BLE001
-            logger.exception("Primary AI stream failed for client %s session %s.", client_id, session_id)
+            logger.exception("Primary AI stream failed for admin %s session %s.", client_id, session_id)
             fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
             if not fallback_reply:
                 fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
@@ -1356,7 +1649,7 @@ async def generate_ai_reply(
         await append_message(session_id, "assistant", reply)
         if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
             await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
-            await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply)
+            await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply, reply_mode)
         if not _lead_is_complete(merged_memory.get("visitor_name"), merged_memory.get("visitor_phone"), merged_memory.get("intent_summary")) and _looks_like_lead_signal(sanitized_user_message):
             asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
         return {
@@ -1380,7 +1673,7 @@ async def generate_ai_reply(
         first_completion = await _create_chat_completion(**completion_kwargs)
         await _consume_ai_usage(client_id)
     except asyncio.TimeoutError:
-        logger.warning("Primary AI completion timed out for client %s session %s.", client_id, session_id)
+        logger.warning("Primary AI completion timed out for admin %s session %s.", client_id, session_id)
         fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "The AI is taking too long to respond right now. Please try again in a moment."
@@ -1393,7 +1686,7 @@ async def generate_ai_reply(
         await append_message(session_id, "assistant", limit_reply, {"status": "ai-limit-reached"})
         return {"reply": limit_reply, "lead_captured": False, "handover_requested": False, "handover_reason": None, "streamed": bool(emit_stream)}
     except Exception:  # noqa: BLE001
-        logger.exception("Primary AI completion failed for client %s session %s.", client_id, session_id)
+        logger.exception("Primary AI completion failed for admin %s session %s.", client_id, session_id)
         fallback_reply = await _fallback_chat_reply(client_id, client, sanitized_user_message, current_page)
         if not fallback_reply:
             fallback_reply = "I'm having trouble responding right now. Please try again in a moment."
@@ -1457,12 +1750,12 @@ async def generate_ai_reply(
             await _consume_ai_usage(client_id)
             reply = (final_completion.choices[0].message.content or assistant_message.content or "").strip()
         except asyncio.TimeoutError:
-            logger.warning("Final AI completion timed out for client %s session %s.", client_id, session_id)
+            logger.warning("Final AI completion timed out for admin %s session %s.", client_id, session_id)
             reply = (assistant_message.content or "").strip()
         except (AiUsageLimitReachedError, AiDailyTokenLimitReachedError, AiSystemMaintenanceError) as exc:
             reply = str(exc)
         except Exception:  # noqa: BLE001
-            logger.exception("Final AI completion failed for client %s session %s.", client_id, session_id)
+            logger.exception("Final AI completion failed for admin %s session %s.", client_id, session_id)
             reply = (assistant_message.content or "").strip()
     else:
         reply = (assistant_message.content or "").strip()
@@ -1477,7 +1770,7 @@ async def generate_ai_reply(
     await append_message(session_id, "assistant", reply)
     if _is_fast_path_candidate(sanitized_user_message) and len(reply) <= 1800:
         await set_cache_value(reply_cache_key, reply, FAST_REPLY_CACHE_TTL_SECONDS)
-        await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply)
+        await _store_semantic_reply_cache_entry(client_id, current_page, sanitized_user_message, reply, reply_mode)
     if not lead_captured and _looks_like_lead_signal(sanitized_user_message):
         asyncio.create_task(_background_lead_enrichment(client, client_id, session_id, current_page, client_ip))
 
@@ -1499,7 +1792,7 @@ async def generate_persona_preview(
     guardrails: str | None,
 ) -> str:
     sanitized_user_message = sanitize_text(user_message)
-    client = await get_client_by_id(client_id)
+    client = await get_admin_by_id(client_id)
     if not client:
         return "This assistant is not configured yet."
     if openai_client is None:
@@ -1513,7 +1806,7 @@ async def generate_persona_preview(
     compiled_system_prompt = _build_system_prompt(
         sanitize_text(system_prompt, max_length=4000) or "You are a helpful AI assistant.",
         preview_client,
-        "Persona preview workspace",
+        "Persona preview admin panel",
         context_chunks,
         {},
         {},
@@ -1541,3 +1834,4 @@ async def generate_persona_preview(
     )
     await _consume_ai_usage(client_id)
     return sanitize_text(completion.choices[0].message.content or "", max_length=4000) or "No preview reply generated."
+

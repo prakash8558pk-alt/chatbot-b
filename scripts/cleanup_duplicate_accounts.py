@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
 
 from database import (  # noqa: E402
     close_database_resources,
-    ensure_client_uniqueness_constraints,
+    ensure_admin_uniqueness_constraints,
     execute,
     fetch_all,
     fetch_one,
@@ -28,7 +28,6 @@ SIMPLE_REASSIGN_TABLES = [
     "activity_logs",
     "scheduled_tasks",
     "orders",
-    "cashfree_payments",
     "settings_audit_logs",
 ]
 
@@ -36,7 +35,7 @@ SINGLETON_TABLES = [
     "business_profile",
     "widget_preferences",
     "whatsapp_accounts",
-    "client_billing",
+    "admin_usage_state",
 ]
 
 
@@ -201,11 +200,11 @@ async def _merge_whatsapp_chat_settings(survivor_id: str, loser_id: str) -> int:
     return merged
 
 
-async def _delete_client(client_id: str) -> None:
+async def _delete_admin_account(client_id: str) -> None:
     await execute("DELETE FROM clients WHERE client_id = ?", (client_id,))
 
 
-async def _load_clients() -> list[dict[str, Any]]:
+async def _load_admin_accounts() -> list[dict[str, Any]]:
     columns = await _table_columns("clients")
     select_columns = [
         "rowid AS _rowid",
@@ -222,7 +221,7 @@ async def _load_clients() -> list[dict[str, Any]]:
     return await fetch_all(f"SELECT {', '.join(select_columns)} FROM clients")
 
 
-def _build_duplicate_clusters(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+def _build_duplicate_admin_clusters(rows: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     key_to_ids: dict[str, set[str]] = defaultdict(set)
     rows_by_id = {str(row["client_id"]): row for row in rows}
     for row in rows:
@@ -264,7 +263,7 @@ def _build_duplicate_clusters(rows: list[dict[str, Any]]) -> list[list[dict[str,
     return clusters
 
 
-async def _merge_duplicate_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
+async def _merge_duplicate_admin_cluster(cluster: list[dict[str, Any]]) -> dict[str, Any]:
     survivor = cluster[0]
     losers = cluster[1:]
     survivor_id = str(survivor["client_id"])
@@ -279,30 +278,30 @@ async def _merge_duplicate_cluster(cluster: list[dict[str, Any]]) -> dict[str, A
         merged_rows += await _merge_leads(survivor_id, loser_id)
         merged_rows += await _merge_unique_by_key_table("knowledge_base", "url", survivor_id, loser_id)
         merged_rows += await _merge_whatsapp_chat_settings(survivor_id, loser_id)
-        await _delete_client(loser_id)
+        await _delete_admin_account(loser_id)
 
     return {
-        "survivor_client_id": survivor_id,
-        "removed_client_ids": [str(row["client_id"]) for row in losers],
+        "survivor_admin_id": survivor_id,
+        "removed_admin_ids": [str(row["client_id"]) for row in losers],
         "merged_rows": merged_rows,
     }
 
 
 async def main() -> None:
     await init_db()
-    client_rows = await _load_clients()
-    clusters = _build_duplicate_clusters(client_rows)
+    admin_rows = await _load_admin_accounts()
+    clusters = _build_duplicate_admin_clusters(admin_rows)
     results = []
     for cluster in clusters:
-        results.append(await _merge_duplicate_cluster(cluster))
-    await ensure_client_uniqueness_constraints()
-    print(f"Duplicate cleanup complete. Clusters merged: {len(results)}")
+        results.append(await _merge_duplicate_admin_cluster(cluster))
+    await ensure_admin_uniqueness_constraints()
+    print(f"Admin duplicate cleanup complete. Clusters merged: {len(results)}")
     for item in results:
         print(
             "Merged",
-            item["removed_client_ids"],
+            item["removed_admin_ids"],
             "into",
-            item["survivor_client_id"],
+            item["survivor_admin_id"],
             f"(rows moved: {item['merged_rows']})",
         )
     await close_database_resources()

@@ -12,3 +12,15 @@ app.db
 .backend.err.log
 whatsapp-gateway/.session-store/
 whatsapp-gateway/node_modules/
+*.log
+*.err.log
+*.out.log
+.codex-*.log
+.local-backend*.log
+.run-backend*.log
+backend-*.log
+theek-backend-*.log
+.local/
+whatsapp-gateway/.gateway*.log
+whatsapp-gateway/.local/
+whatsapp-gateway/.tmp-*

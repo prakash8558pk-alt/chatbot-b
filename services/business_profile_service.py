@@ -36,7 +36,14 @@ def sanitize_brand_display_name(value: str | None) -> str | None:
 
 
 def build_masked_business_profile(profile: dict[str, Any] | None, client_id: str) -> dict[str, Any]:
-    base = dict(profile or {"client_id": client_id})
+    legacy_client_id = sanitize_text((profile or {}).get("client_id") or client_id, max_length=100) or ""
+    admin_id = sanitize_text((profile or {}).get("admin_id") or client_id or legacy_client_id, max_length=100) or legacy_client_id
+    base = dict(profile or {"client_id": legacy_client_id, "admin_id": admin_id})
+    if admin_id:
+        base["admin_id"] = admin_id
+    if legacy_client_id:
+        base["legacy_client_id"] = legacy_client_id
+        base["client_id"] = legacy_client_id
     base["support_email_masked"] = mask_email(base.get("support_email"))
     base["bank_account_number_masked"] = mask_secret(base.get("bank_account_number"), keep_last=4)
     base["upi_id_masked"] = mask_upi_id(base.get("upi_id"))
@@ -66,11 +73,11 @@ def serialize_business_profile_asset(asset: dict[str, Any]) -> dict[str, Any]:
 
 
 def build_business_profile_memory(
-    current_client: dict[str, Any],
+    current_admin: dict[str, Any],
     profile: dict[str, Any],
     assets: list[dict[str, Any]] | None = None,
 ) -> str:
-    lines = [f"Business name: {sanitize_text(current_client.get('business_name'), max_length=200) or 'Business'}"]
+    lines = [f"Business name: {sanitize_text(current_admin.get('business_name'), max_length=200) or 'Business'}"]
     for label, value in (
         ("Owner/admin name", profile.get("admin_name")),
         (PRIMARY_CHAT_LABEL, mask_secret(profile.get(PRIMARY_CHAT_FIELD), keep_last=4)),

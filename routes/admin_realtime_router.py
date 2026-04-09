@@ -7,24 +7,19 @@ from routes.live_chat_actions_router import build_live_chat_actions_router
 from routes.live_chat_sessions_router import build_live_chat_sessions_router
 
 
-def build_client_realtime_router(
+def build_admin_realtime_router(
     *,
     live_chat_payload_model: type,
     session_payload_model: type,
-    transfer_payload_model: type,
-    ensure_client_access: Callable[[dict[str, Any]], Any],
+    ensure_admin_access: Callable[[dict[str, Any]], Any],
     check_plan_entitlement: Callable[..., Any],
     validate_admin_text: Callable[..., str | None],
     live_actor_identity: Callable[[dict[str, Any]], tuple[str, str]],
     load_live_chat_sessions_snapshot: Callable[..., Any],
-    filter_sessions_for_current_client: Callable[..., Any],
-    ensure_staff_feature_access: Callable[[dict[str, Any], str], None],
-    list_live_chat_online_staff: Callable[..., Any],
+    filter_sessions_for_current_admin: Callable[..., Any],
     ensure_live_chat_session_access: Callable[..., Any],
-    ensure_staff_live_chat_assignment: Callable[..., Any],
     get_recent_messages: Callable[[str], Any],
     send_live_chat_admin_message: Callable[..., Any],
-    assign_live_chat_session: Callable[..., Any],
     ensure_human_owner_access: Callable[..., Any],
     set_human_mode: Callable[..., Any],
     set_handover_request: Callable[..., Any],
@@ -36,20 +31,16 @@ def build_client_realtime_router(
     notify_visitor: Callable[..., Any],
     broadcast_to_admins: Callable[..., Any],
     broadcast_session_delta: Callable[..., Any],
-    notify_specific_staff: Callable[..., Any],
     live_chat_admin_pause_seconds: int,
 ) -> APIRouter:
     router = APIRouter()
     router.include_router(
         build_live_chat_sessions_router(
-            ensure_client_access=ensure_client_access,
+            ensure_admin_access=ensure_admin_access,
             live_actor_identity=live_actor_identity,
             load_live_chat_sessions_snapshot=load_live_chat_sessions_snapshot,
-            filter_sessions_for_current_client=filter_sessions_for_current_client,
-            ensure_staff_feature_access=ensure_staff_feature_access,
-            list_live_chat_online_staff=list_live_chat_online_staff,
+            filter_sessions_for_current_admin=filter_sessions_for_current_admin,
             ensure_live_chat_session_access=ensure_live_chat_session_access,
-            ensure_staff_live_chat_assignment=ensure_staff_live_chat_assignment,
             get_recent_messages=get_recent_messages,
         )
     )
@@ -57,14 +48,10 @@ def build_client_realtime_router(
         build_live_chat_actions_router(
             live_chat_payload_model=live_chat_payload_model,
             session_payload_model=session_payload_model,
-            transfer_payload_model=transfer_payload_model,
-            ensure_client_access=ensure_client_access,
-            check_plan_entitlement=check_plan_entitlement,
+            ensure_admin_access=ensure_admin_access,
             ensure_live_chat_session_access=ensure_live_chat_session_access,
-            ensure_staff_live_chat_assignment=ensure_staff_live_chat_assignment,
             live_actor_identity=live_actor_identity,
             send_live_chat_admin_message=send_live_chat_admin_message,
-            assign_live_chat_session=assign_live_chat_session,
             ensure_human_owner_access=ensure_human_owner_access,
             set_human_mode=set_human_mode,
             set_handover_request=set_handover_request,
@@ -76,9 +63,8 @@ def build_client_realtime_router(
             notify_visitor=notify_visitor,
             broadcast_to_admins=broadcast_to_admins,
             broadcast_session_delta=broadcast_session_delta,
-            list_live_chat_online_staff=list_live_chat_online_staff,
-            notify_specific_staff=notify_specific_staff,
             live_chat_admin_pause_seconds=live_chat_admin_pause_seconds,
         )
     )
     return router
+

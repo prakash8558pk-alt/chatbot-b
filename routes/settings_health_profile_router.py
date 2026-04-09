@@ -5,9 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 def build_settings_health_profile_router(
     *,
-    get_current_client,
+    get_current_admin,
     rate_limit_request,
-    ensure_client_access,
+    ensure_admin_access,
     startup_ready,
     get_startup_error,
     chat_memory_redis,
@@ -24,16 +24,16 @@ def build_settings_health_profile_router(
     update_client_profile,
     invalidate_client_read_caches,
     create_settings_audit_entry,
-    serialize_client,
+    serialize_admin_profile,
     cache_key_client_me,
     get_or_set_json_cache_distributed,
-    apply_client_account_settings,
-    revoke_client_auth_access,
+    apply_admin_account_settings,
+    revoke_admin_auth_access,
 ):
     router = APIRouter()
 
-    async def build_settings_health_item(current_client: dict) -> dict:
-        whatsapp_account = await get_whatsapp_account(current_client["client_id"])
+    async def build_settings_health_item(current_admin: dict) -> dict:
+        whatsapp_account = await get_whatsapp_account(current_admin["client_id"])
         return {
             "startup_ready": startup_ready.is_set(),
             "startup_error": validate_admin_text(get_startup_error(), field_name="Startup error", max_length=300) or None,
@@ -49,15 +49,15 @@ def build_settings_health_profile_router(
             "checked_at": datetime.now(timezone.utc).isoformat(),
         }
 
-    @router.get("/api/client/settings/bootstrap", dependencies=[Depends(rate_limit_request)])
+    @router.get("/api/admin/settings/bootstrap", dependencies=[Depends(rate_limit_request)])
     async def get_settings_bootstrap(
         include_health: bool = Query(False),
-        current_client: dict = Depends(get_current_client),
+        current_admin: dict = Depends(get_current_admin),
     ) -> dict:
-        client_id = current_client["client_id"]
+        client_id = current_admin["client_id"]
 
         async def load_client() -> dict:
-            return await serialize_client(current_client)
+            return await serialize_admin_profile(current_admin)
 
         client_payload = await get_or_set_json_cache_distributed(
             cache_key_client_me(client_id),
@@ -67,19 +67,19 @@ def build_settings_health_profile_router(
         )
         item = {"client": client_payload}
         if include_health:
-            item["health"] = await build_settings_health_item(current_client)
+            item["health"] = await build_settings_health_item(current_admin)
         return item
 
-    @router.get("/api/client/settings/health", dependencies=[Depends(rate_limit_request)])
-    async def get_settings_health(current_client: dict = Depends(get_current_client)) -> dict:
-        return {"item": await build_settings_health_item(current_client)}
+    @router.get("/api/admin/settings/health", dependencies=[Depends(rate_limit_request)])
+    async def get_settings_health(current_admin: dict = Depends(get_current_admin)) -> dict:
+        return {"item": await build_settings_health_item(current_admin)}
 
-    @router.put("/api/client/settings", dependencies=[Depends(rate_limit_request)])
-    async def save_settings(payload: SettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
-        ensure_revision_match(payload.revision, client_settings_revision(current_client), section_name="Profile settings")
+    @router.put("/api/admin/settings", dependencies=[Depends(rate_limit_request)])
+    async def save_settings(payload: SettingsPayload, current_admin: dict = Depends(get_current_admin)) -> dict:
+        ensure_revision_match(payload.revision, client_settings_revision(current_admin), section_name="Profile settings")
         updated_client = await update_client_profile(
-            client_id=current_client["client_id"],
-            business_name=validate_admin_text(payload.business_name, field_name="Business name", max_length=200) or current_client["business_name"],
+            client_id=current_admin["client_id"],
+            business_name=validate_admin_text(payload.business_name, field_name="Business name", max_length=200) or current_admin["business_name"],
             phone=validate_admin_text(payload.phone, field_name="Phone", max_length=40),
             telegram_chat_id=validate_admin_text(payload.telegram_chat_id, field_name="Telegram chat ID", max_length=100),
         )
@@ -91,22 +91,22 @@ def build_settings_health_profile_router(
             changed_fields.append("phone")
         if payload.telegram_chat_id is not None:
             changed_fields.append("telegram_chat_id")
-        await create_settings_audit_entry(current_client, "settings.profile.updated", f"Updated fields: {', '.join(changed_fields)}")
-        return await serialize_client(updated_client)
+        await create_settings_audit_entry(current_admin, "settings.profile.updated", f"Updated fields: {', '.join(changed_fields)}")
+        return await serialize_admin_profile(updated_client)
 
-    @router.put("/api/client/settings/account", dependencies=[Depends(rate_limit_request)])
-    async def save_account_settings(payload: AccountSettingsPayload, current_client: dict = Depends(get_current_client)) -> dict:
-        await ensure_client_access(current_client)
-        updated_client, changed_fields = await apply_client_account_settings(payload, current_client)
+    @router.put("/api/admin/settings/account", dependencies=[Depends(rate_limit_request)])
+    async def save_account_settings(payload: AccountSettingsPayload, current_admin: dict = Depends(get_current_admin)) -> dict:
+        await ensure_admin_access(current_admin)
+        updated_client, changed_fields = await apply_admin_account_settings(payload, current_admin)
         reauth_required = False
         if changed_fields:
-            revoked_client = await revoke_client_auth_access(updated_client["client_id"], revoke_reason="credentials_updated")
+            revoked_client = await revoke_admin_auth_access(updated_client["client_id"], revoke_reason="credentials_updated")
             if revoked_client:
                 updated_client = revoked_client
             reauth_required = True
             await invalidate_client_read_caches(updated_client["client_id"], phone_number=updated_client.get("phone_number"), include_widget=True)
-            await create_settings_audit_entry(current_client, "settings.account.updated", f"Updated account access fields: {', '.join(changed_fields)}")
-        serialized_client = await serialize_client(updated_client)
+            await create_settings_audit_entry(current_admin, "settings.account.updated", f"Updated account access fields: {', '.join(changed_fields)}")
+        serialized_client = await serialize_admin_profile(updated_client)
         serialized_client["reauth_required"] = reauth_required
         return serialized_client
 

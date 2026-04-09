@@ -1,14 +1,50 @@
-import asyncio
+﻿import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, HTTPException, Query, WebSocket, WebSocketDisconnect
 
 
+DIRECT_HANDOVER_PHRASES = (
+    "talk to human",
+    "talk to a human",
+    "talk to agent",
+    "talk to admin",
+    "human please",
+    "need human",
+    "want human",
+    "real person",
+    "speak to human",
+    "speak to agent",
+    "speak to admin",
+    "connect me to human",
+    "human se baat",
+    "admin se baat",
+    "agent se baat",
+    "insan se baat",
+    "insaan se baat",
+    "aadmi se baat",
+    "support se baat",
+    "operator se baat",
+    "kisi insan se baat",
+    "kisi se baat karna",
+    "live person",
+)
+
+
+def _detect_direct_handover_request(message: str) -> str | None:
+    normalized = " ".join((message or "").strip().lower().split())
+    if not normalized:
+        return None
+    if any(phrase in normalized for phrase in DIRECT_HANDOVER_PHRASES):
+        return "Visitor explicitly asked to speak with a human admin."
+    return None
+
+
 def build_live_chat_ws_router(
     *,
-    get_client_by_id,
-    ensure_client_access,
+    get_admin_by_id,
+    ensure_admin_access,
     safe_send,
     require_widget_session,
     sanitize_page_url,
@@ -54,34 +90,25 @@ def build_live_chat_ws_router(
     record_background_failure,
     extract_live_chat_ws_ticket,
     decode_live_chat_ws_ticket,
-    extract_staff_user_id_from_actor,
-    mark_staff_online,
-    cache_key_live_chat_online_staff,
-    delete_cache_value,
     send_session_snapshot,
-    mark_staff_activity,
-    ensure_staff_actor_live_chat_assignment,
     check_plan_entitlement,
     ensure_live_chat_session_access,
-    assign_live_chat_session,
     ensure_human_owner_access,
     mark_human_activity,
     claim_human_owner,
     live_chat_admin_pause_seconds: int,
-    staff_socket_key,
-    mark_staff_offline,
     send_live_chat_admin_message,
 ):
     router = APIRouter()
 
     @router.websocket("/ws/chat/{client_id}/{session_id}")
     async def chat_socket(websocket: WebSocket, client_id: str, session_id: str, token: str = Query(default="")) -> None:
-        current_client = await get_client_by_id(client_id)
-        if not current_client:
+        current_admin = await get_admin_by_id(client_id)
+        if not current_admin:
             await websocket.close(code=1008)
             return
         try:
-            await ensure_client_access(current_client)
+            await ensure_admin_access(current_admin)
         except HTTPException:
             await websocket.close(code=1008)
             return
@@ -123,13 +150,13 @@ def build_live_chat_ws_router(
                 await set_visitor_journey(safe_session_id, initial_visitor_journey)
             elif initial_page_url:
                 await set_current_page(safe_session_id, initial_page_url)
+            await safe_send(websocket, {"type": "auth_ok", "sessionId": safe_session_id})
             try:
                 await recompute_dashboard_summary_row(client_id)
             except Exception:
                 pass
             await delete_cache_values([cache_key_client_dashboard(client_id)])
             await broadcast_session_delta(client_id, safe_session_id)
-            await safe_send(websocket, {"type": "auth_ok", "sessionId": safe_session_id})
         except Exception:
             await safe_send(websocket, {"type": "auth_error", "content": "Widget session setup failed."})
             await websocket.close(code=1011)
@@ -185,11 +212,26 @@ def build_live_chat_ws_router(
                     if not rate_limited_ok:
                         await notify_visitor(safe_session_id, {"type": "assistant", "content": "You are sending messages too fast. Please wait a moment."}, client_id=client_id)
                         continue
+                    page_url = sanitize_page_url(payload.get("pageUrl"))
                     try:
-                        await broadcast_to_admins(client_id, {"type": "visitor_message", "sessionId": safe_session_id, "content": user_message, "pageUrl": sanitize_page_url(payload.get("pageUrl")), "clientIp": client_ip, "createdAt": event_timestamp})
-                        await broadcast_session_delta(client_id, safe_session_id)
+                        await broadcast_to_admins(client_id, {"type": "visitor_message", "sessionId": safe_session_id, "content": user_message, "pageUrl": page_url, "clientIp": client_ip, "createdAt": event_timestamp})
                     except Exception:
                         pass
+                    direct_handover_reason = _detect_direct_handover_request(user_message)
+                    if direct_handover_reason:
+                        wait_message = "A human admin has been notified and will reply shortly."
+                        try:
+                            await append_message(safe_session_id, "user", user_message, {"page_url": page_url, "channel": "widget"})
+                            await set_handover_request(safe_session_id, True, direct_handover_reason)
+                            await auto_assign_human_handoff(client_id, safe_session_id, direct_handover_reason)
+                            await append_message(safe_session_id, "system", wait_message, {"channel": "system"})
+                            await notify_visitor(safe_session_id, {"type": "assistant", "content": wait_message, "createdAt": event_timestamp}, client_id=client_id)
+                            await broadcast_to_admins(client_id, {"type": "handover_alert", "sessionId": safe_session_id, "content": direct_handover_reason, "createdAt": event_timestamp})
+                            await broadcast_to_admins(client_id, {"type": "system", "sessionId": safe_session_id, "content": wait_message, "createdAt": event_timestamp})
+                            await broadcast_session_delta(client_id, safe_session_id)
+                        except Exception:
+                            pass
+                        continue
                     try:
                         human_mode = await get_human_mode(safe_session_id)
                         ai_pause_until = await get_ai_pause_until(safe_session_id)
@@ -214,7 +256,7 @@ def build_live_chat_ws_router(
                         except Exception:
                             pass
                         try:
-                            await append_message(safe_session_id, "user", user_message, {"page_url": sanitize_page_url(payload.get("pageUrl")), "channel": "human"})
+                            await append_message(safe_session_id, "user", user_message, {"page_url": page_url, "channel": "human"})
                             seen_message_id = await consume_pending_seen_admin_message(safe_session_id)
                             if seen_message_id:
                                 await broadcast_to_admins(client_id, {"type": "message_status", "sessionId": safe_session_id, "clientMessageId": seen_message_id, "status": "seen", "createdAt": event_timestamp})
@@ -257,7 +299,7 @@ def build_live_chat_ws_router(
                             await notify_visitor(safe_session_id, stream_payload, client_id=client_id)
                             await broadcast_to_admins(client_id, {**stream_payload, "sessionId": safe_session_id})
 
-                        result = await generate_ai_reply(client_id=client_id, session_id=safe_session_id, user_message=user_message, page_url=sanitize_page_url(payload.get("pageUrl")), client_ip=client_ip, emit_stream=_emit_ai_stream)
+                        result = await generate_ai_reply(client_id=client_id, session_id=safe_session_id, user_message=user_message, page_url=page_url, client_ip=client_ip, emit_stream=_emit_ai_stream)
                     except Exception:
                         result = {"reply": "I'm having trouble responding right now. Please try again in a moment.", "lead_captured": False, "streamed": False}
                     finally:
@@ -320,15 +362,13 @@ def build_live_chat_ws_router(
             await websocket.close(code=1013)
             return
         await websocket.accept(subprotocol="rf-admin-v1")
-        auth_role = "staff" if extract_staff_user_id_from_actor(ticket_payload.get("actor_id")) else "client"
-        staff_user_id = extract_staff_user_id_from_actor(ticket_payload.get("actor_id"))
-        socket_meta = {"auth_role": auth_role, "staff_user_id": staff_user_id, "actor_id": sanitize_text(ticket_payload.get("actor_id"), max_length=160) or "", "actor_label": sanitize_text(ticket_payload.get("actor_label"), max_length=160) or ""}
+        socket_meta = {
+            "auth_role": "admin",
+            "actor_id": sanitize_text(ticket_payload.get("actor_id"), max_length=160) or "",
+            "actor_label": sanitize_text(ticket_payload.get("actor_label"), max_length=160) or "",
+        }
         socket_registry.register_admin(client_id, websocket, socket_meta)
         record_websocket_event("admin", "connect")
-        if staff_user_id:
-            socket_registry.register_staff_socket(staff_socket_key(client_id, staff_user_id), websocket)
-            await mark_staff_online(client_id, staff_user_id, sanitize_text(ticket_payload.get("actor_label"), max_length=160) or "Staff", role="staff")
-            await delete_cache_value(cache_key_live_chat_online_staff(client_id))
         try:
             await send_session_snapshot(client_id, immediate=True)
             await websocket.send_json({"type": "system", "content": "Admin live chat connected."})
@@ -357,14 +397,9 @@ def build_live_chat_ws_router(
                     message_type = payload.get("type")
                     session_id = payload.get("sessionId")
                     if message_type == "ping":
-                        if staff_user_id:
-                            await mark_staff_activity(client_id, staff_user_id)
                         await websocket.send_json({"type": "pong", "createdAt": datetime.now(timezone.utc).isoformat()})
                         continue
                     if message_type == "admin_typing" and session_id:
-                        if staff_user_id:
-                            await ensure_staff_actor_live_chat_assignment(session_id, ticket_payload.get("actor_id"))
-                            await mark_staff_activity(client_id, staff_user_id)
                         await broadcast_to_admins(client_id, {"type": "admin_typing", "sessionId": session_id, "active": bool(payload.get("active", True)), "actorId": ticket_payload["actor_id"], "actorLabel": ticket_payload.get("actor_label"), "createdAt": datetime.now(timezone.utc).isoformat()})
                         continue
                     if message_type not in {"takeover", "release", "admin_message"}:
@@ -373,12 +408,8 @@ def build_live_chat_ws_router(
                     if message_type == "takeover" and session_id:
                         await check_plan_entitlement(client_id, "live_chat.takeover")
                         await ensure_live_chat_session_access(client_id, session_id)
-                        await ensure_staff_actor_live_chat_assignment(session_id, ticket_payload.get("actor_id"))
                         system_message = "An agent has joined the chat."
                         event_timestamp = datetime.now(timezone.utc).isoformat()
-                        if staff_user_id:
-                            await assign_live_chat_session(client_id, session_id, staff_user_id=staff_user_id, staff_name=sanitize_text(ticket_payload.get("actor_label"), max_length=160) or "Staff", assigned_by_actor_id=sanitize_text(ticket_payload.get("actor_id"), max_length=160) or None)
-                            await mark_staff_activity(client_id, staff_user_id)
                         await ensure_human_owner_access(session_id, ticket_payload["actor_id"], ticket_payload.get("actor_label"), allow_claim=True)
                         pause_until = (datetime.now(timezone.utc) + timedelta(seconds=live_chat_admin_pause_seconds)).isoformat()
                         await set_human_mode(session_id, True)
@@ -392,11 +423,8 @@ def build_live_chat_ws_router(
                         await broadcast_session_delta(client_id, session_id)
                     elif message_type == "release" and session_id:
                         await ensure_live_chat_session_access(client_id, session_id)
-                        await ensure_staff_actor_live_chat_assignment(session_id, ticket_payload.get("actor_id"))
                         system_message = "The AI assistant has resumed the chat."
                         event_timestamp = datetime.now(timezone.utc).isoformat()
-                        if staff_user_id:
-                            await mark_staff_activity(client_id, staff_user_id)
                         await ensure_human_owner_access(session_id, ticket_payload["actor_id"], ticket_payload.get("actor_label"), allow_claim=False)
                         await set_human_mode(session_id, False)
                         await set_handover_request(session_id, False)
@@ -413,9 +441,6 @@ def build_live_chat_ws_router(
                         if not message:
                             continue
                         await ensure_live_chat_session_access(client_id, session_id)
-                        await ensure_staff_actor_live_chat_assignment(session_id, ticket_payload.get("actor_id"))
-                        if staff_user_id:
-                            await mark_staff_activity(client_id, staff_user_id)
                         await send_live_chat_admin_message(client_id, session_id, message, client_message_id=client_message_id, actor_id=ticket_payload["actor_id"], actor_label=ticket_payload.get("actor_label"))
                 except Exception:
                     await safe_send(websocket, {"type": "system", "content": "Live chat hit a temporary error. Please retry."})
@@ -424,12 +449,7 @@ def build_live_chat_ws_router(
         except Exception:
             record_background_failure("admin-websocket")
         finally:
-            socket_meta = socket_registry.unregister_admin(client_id, websocket)
-            disconnected_staff_user_id = sanitize_text(socket_meta.get("staff_user_id"), max_length=100) or ""
-            if disconnected_staff_user_id:
-                socket_registry.unregister_staff_socket(staff_socket_key(client_id, disconnected_staff_user_id), websocket)
-                await mark_staff_offline(client_id, disconnected_staff_user_id)
-                await delete_cache_value(cache_key_live_chat_online_staff(client_id))
+            socket_registry.unregister_admin(client_id, websocket)
             await release_websocket_slot("admin-client", client_id)
             try:
                 await send_session_snapshot(client_id)
@@ -437,3 +457,5 @@ def build_live_chat_ws_router(
                 pass
 
     return router
+
+

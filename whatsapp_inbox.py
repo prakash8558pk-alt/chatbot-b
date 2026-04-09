@@ -8,7 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from ai_engine import generate_ai_reply
-from auth import get_current_client
+from auth import get_current_admin
 from chat_memory import (
     append_whatsapp_message,
     claim_whatsapp_incoming_processing,
@@ -102,6 +102,18 @@ def _serialize_message(item: dict[str, Any]) -> dict[str, Any]:
         "delivery_status": delivery_status or None,
         "client_message_id": sanitize_text(metadata.get("client_message_id"), max_length=120) or None,
     }
+
+
+def _attach_admin_identifiers(item: dict[str, Any], *, admin_id: str) -> dict[str, Any]:
+    normalized = dict(item or {})
+    legacy_client_id = sanitize_text(normalized.get("client_id") or admin_id, max_length=100) or ""
+    resolved_admin_id = sanitize_text(normalized.get("admin_id") or admin_id or legacy_client_id, max_length=100) or legacy_client_id
+    if resolved_admin_id:
+        normalized["admin_id"] = resolved_admin_id
+    if legacy_client_id:
+        normalized["legacy_client_id"] = legacy_client_id
+        normalized["client_id"] = legacy_client_id
+    return normalized
 
 
 async def _trigger_whatsapp_typing(client_id: str, phone_number: str, duration_ms: int = 30000) -> None:
@@ -379,23 +391,23 @@ async def _handle_whatsapp_chat_preview(payload: WhatsAppChatPreviewPayload) -> 
         last_direction=direction if direction in {"incoming", "outgoing"} else "incoming",
         unread_increment=bool(payload.unread_increment),
     )
-    return {"status": "upserted", "item": item}
+    return {"status": "upserted", "item": _attach_admin_identifiers(item, admin_id=client_id)}
 
 
-@router.get("/api/client/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("120/minute")
+@router.get("/api/admin/whatsapp/chats")
 async def get_client_whatsapp_chats(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    current_client: dict = Depends(get_current_client),
+    current_admin: dict = Depends(get_current_admin),
 ) -> dict:
     safe_limit, safe_offset = _normalize_pagination(limit, offset)
-    total = await count_whatsapp_chats(current_client["client_id"])
+    total = await count_whatsapp_chats(current_admin["client_id"])
     items = await _hydrate_chat_bot_modes(
-        current_client["client_id"],
-        await list_whatsapp_chats(current_client["client_id"], limit=safe_limit, offset=safe_offset),
+        current_admin["client_id"],
+        await list_whatsapp_chats(current_admin["client_id"], limit=safe_limit, offset=safe_offset),
     )
+    items = [_attach_admin_identifiers(item, admin_id=current_admin["client_id"]) for item in items]
     return {
         "items": items,
         "pagination": {
@@ -408,20 +420,20 @@ async def get_client_whatsapp_chats(
     }
 
 
-@router.get("/api/whatsapp/chats", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("120/minute")
+@router.get("/api/whatsapp/chats")
 async def get_whatsapp_chats(
     request: Request,
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-    current_client: dict = Depends(get_current_client),
+    current_admin: dict = Depends(get_current_admin),
 ) -> dict:
     safe_limit, safe_offset = _normalize_pagination(limit, offset)
-    total = await count_whatsapp_chats(current_client["client_id"])
+    total = await count_whatsapp_chats(current_admin["client_id"])
     items = await _hydrate_chat_bot_modes(
-        current_client["client_id"],
-        await list_whatsapp_chats(current_client["client_id"], limit=safe_limit, offset=safe_offset),
+        current_admin["client_id"],
+        await list_whatsapp_chats(current_admin["client_id"], limit=safe_limit, offset=safe_offset),
     )
+    items = [_attach_admin_identifiers(item, admin_id=current_admin["client_id"]) for item in items]
     return {
         "items": items,
         "pagination": {
@@ -434,27 +446,25 @@ async def get_whatsapp_chats(
     }
 
 
-@router.get("/api/client/whatsapp/chats/{phone_number}/messages", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("180/minute")
+@router.get("/api/admin/whatsapp/chats/{phone_number}/messages")
 async def get_client_whatsapp_chat_messages(
     request: Request,
     phone_number: str,
-    current_client: dict = Depends(get_current_client),
+    current_admin: dict = Depends(get_current_admin),
 ) -> dict:
     normalized_phone = _normalize_phone(phone_number)
     if not normalized_phone:
         raise HTTPException(status_code=400, detail="Phone number is required.")
-    items = await list_whatsapp_messages(current_client["client_id"], normalized_phone)
-    await mark_whatsapp_chat_read(current_client["client_id"], normalized_phone)
+    items = await list_whatsapp_messages(current_admin["client_id"], normalized_phone)
+    await mark_whatsapp_chat_read(current_admin["client_id"], normalized_phone)
     return {"items": [_serialize_message(item) for item in items]}
 
 
-@router.post("/api/client/whatsapp/send-manual-message", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("24/minute")
+@router.post("/api/admin/whatsapp/send-manual-message")
 async def send_client_whatsapp_manual_message(
     request: Request,
     payload: WhatsAppManualSendPayload,
-    current_client: dict = Depends(get_current_client),
+    current_admin: dict = Depends(get_current_admin),
 ) -> dict:
     normalized_phone = _normalize_phone(payload.phone_number)
     if not normalized_phone:
@@ -465,7 +475,7 @@ async def send_client_whatsapp_manual_message(
         "POST",
         "/api/whatsapp/manual-send",
         json_body={
-            "clientId": current_client["client_id"],
+            "clientId": current_admin["client_id"],
             "phoneNumber": normalized_phone,
             "message": safe_message,
             "kind": "manual_reply",
@@ -483,11 +493,11 @@ async def send_client_whatsapp_manual_message(
         "metadata": {"sender_type": "human"},
     }
     takeover_until = created_at
-    bot_enabled = await _get_effective_whatsapp_bot_mode(current_client["client_id"], normalized_phone)
+    bot_enabled = await _get_effective_whatsapp_bot_mode(current_admin["client_id"], normalized_phone)
 
     try:
         message_item = await append_whatsapp_message(
-            current_client["client_id"],
+            current_admin["client_id"],
             normalized_phone,
             direction="outgoing",
             content=safe_message,
@@ -499,11 +509,11 @@ async def send_client_whatsapp_manual_message(
             },
         )
         if bot_enabled:
-            await clear_whatsapp_human_takeover(current_client["client_id"], normalized_phone)
+            await clear_whatsapp_human_takeover(current_admin["client_id"], normalized_phone)
             takeover_until = created_at
         else:
             takeover_until = await set_whatsapp_human_takeover(
-                current_client["client_id"],
+                current_admin["client_id"],
                 normalized_phone,
                 ttl_seconds=HUMAN_TAKEOVER_SECONDS,
             )
@@ -513,7 +523,7 @@ async def send_client_whatsapp_manual_message(
         print(
             "[WHATSAPP MANUAL SEND PERSISTENCE FAILED]",
             {
-                "client_id": current_client["client_id"],
+                "client_id": current_admin["client_id"],
                 "phone_number": normalized_phone,
                 "error": persistence_warning,
             },
@@ -530,41 +540,37 @@ async def send_client_whatsapp_manual_message(
     }
 
 
-@router.post("/api/client/whatsapp/bot-mode", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("30/minute")
+@router.post("/api/admin/whatsapp/bot-mode")
 async def update_client_whatsapp_bot_mode(
     request: Request,
     payload: WhatsAppBotModePayload,
-    current_client: dict = Depends(get_current_client),
+    current_admin: dict = Depends(get_current_admin),
 ) -> dict:
     normalized_phone = _normalize_phone(payload.phone_number)
     if not normalized_phone:
         raise HTTPException(status_code=400, detail="Phone number is required.")
-    await upsert_whatsapp_chat_setting(current_client["client_id"], normalized_phone, payload.enabled)
-    await set_whatsapp_bot_mode(current_client["client_id"], normalized_phone, payload.enabled)
+    await upsert_whatsapp_chat_setting(current_admin["client_id"], normalized_phone, payload.enabled)
+    await set_whatsapp_bot_mode(current_admin["client_id"], normalized_phone, payload.enabled)
     if payload.enabled:
-        await clear_whatsapp_human_takeover(current_client["client_id"], normalized_phone)
+        await clear_whatsapp_human_takeover(current_admin["client_id"], normalized_phone)
     return {"phone_number": normalized_phone, "bot_enabled": payload.enabled, "is_ai_active": payload.enabled}
 
 
-@router.post("/api/internal/whatsapp/incoming", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("240/minute")
+@router.post("/api/internal/whatsapp/incoming")
 async def receive_internal_whatsapp_incoming(request: Request) -> dict:
     require_internal_whatsapp_key(request)
     payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_incoming_whatsapp_message(payload)
 
 
-@router.post("/api/internal/whatsapp/chat-preview", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("360/minute")
+@router.post("/api/internal/whatsapp/chat-preview")
 async def receive_internal_whatsapp_chat_preview(request: Request) -> dict:
     require_internal_whatsapp_key(request)
     payload = WhatsAppChatPreviewPayload(**decrypt_whatsapp_payload(await request.json()))
     return await _handle_whatsapp_chat_preview(payload)
 
 
-@router.post("/api/whatsapp/webhook", dependencies=[Depends(rate_limit_request)])
-@slowapi_limiter.limit("240/minute")
+@router.post("/api/whatsapp/webhook")
 async def receive_whatsapp_webhook(request: Request) -> dict:
     payload = WhatsAppIncomingPayload(**decrypt_whatsapp_payload(await request.json()))
     print(

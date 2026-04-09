@@ -21,8 +21,8 @@ GLOBAL_API_RATE_LIMIT = int(os.getenv("GLOBAL_API_RATE_LIMIT", "60"))
 AUTH_RATE_LIMIT = 40
 AUTH_ME_RATE_LIMIT = 120
 DASHBOARD_OVERVIEW_RATE_LIMIT = 30
-SUPER_ADMIN_LOGIN_RATE_LIMIT = 10
-SUPER_ADMIN_ME_RATE_LIMIT = 120
+ADMIN_LOGIN_RATE_LIMIT = 10
+ADMIN_ME_RATE_LIMIT = 120
 CLIENT_SETTINGS_WRITE_RATE_LIMIT = 20
 CLIENT_ACCOUNT_SETTINGS_RATE_LIMIT = 10
 CLIENT_INTEGRATIONS_RATE_LIMIT = 10
@@ -90,7 +90,7 @@ BEARER_TOKEN_SCRUBBER = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-]+=*")
 JWT_SCRUBBER = re.compile(r"\beyJ[A-Za-z0-9_\-=]+?\.[A-Za-z0-9_\-=]+(?:\.[A-Za-z0-9_\-=]+)?\b")
 CARD_SCRUBBER = re.compile(r"\b(?:\d[ -]*?){13,19}\b")
 API_KEY_SCRUBBER = re.compile(r"\b(?:sk|rk|pk|cf_test|cf_live|AIza)[A-Za-z0-9_\-]{8,}\b")
-SUPER_ADMIN_PATH_PREFIXES = ("/api/super-admin", "/api/admin")
+ADMIN_RATE_LIMIT_EXEMPT_PATH_PREFIXES = ("/api/admin",)
 JSON_BODY_MAX_BYTES = int(os.getenv("JSON_BODY_MAX_BYTES", "262144"))
 SENSITIVE_PAYLOAD_FIELDS = {"password", "m_pin", "current_password", "current_m_pin", "refresh_token"}
 GOOGLE_OAUTH_QUERY_PARAM_ALLOWLIST = {"state", "code", "scope", "authuser", "prompt", "hd"}
@@ -105,9 +105,9 @@ ENVIRONMENT_NAME = (
 IS_PRODUCTION_ENV = ENVIRONMENT_NAME in PRODUCTION_ENVIRONMENT_NAMES or os.getenv("RENDER") == "true"
 
 
-def _is_super_admin_path(path: str | None) -> bool:
+def _is_admin_rate_limit_exempt_path(path: str | None) -> bool:
     normalized = str(path or "").strip().lower()
-    return any(normalized == prefix or normalized.startswith(f"{prefix}/") for prefix in SUPER_ADMIN_PATH_PREFIXES)
+    return any(normalized == prefix or normalized.startswith(f"{prefix}/") for prefix in ADMIN_RATE_LIMIT_EXEMPT_PATH_PREFIXES)
 
 
 def _is_trusted_local_host(value: str | None) -> bool:
@@ -146,7 +146,7 @@ def _should_skip_local_live_chat_rate_limit(path: str, client_host: str | None) 
         return False
     if not _is_trusted_local_host(client_host):
         return False
-    return path.startswith("/api/client/live-chat/")
+    return path.startswith("/api/admin/live-chat/")
 
 
 def _has_blocked_payload_pattern(value: str | None) -> bool:
@@ -286,151 +286,15 @@ async def _consume_window_rate_limit(identifier: str, *, window_seconds: int) ->
 
 
 async def rate_limit_persona_generation_request(request: Request) -> None:
-    client_id = None
-    billing_snapshot = None
-    if hasattr(request.state, "client_id"):
-        client_id = sanitize_text(getattr(request.state, "client_id", None), max_length=100) or None
-    if client_id:
-        try:
-            from database import sync_client_billing_state
-
-            billing_snapshot = await sync_client_billing_state(client_id)
-        except Exception:
-            logger.exception("Unable to load billing snapshot for persona generation rate limit bypass.")
-        else:
-            custom_limits = billing_snapshot.get("custom_limits") if isinstance(billing_snapshot, dict) else {}
-            if not isinstance(custom_limits, dict):
-                custom_limits = {}
-            if bool(custom_limits.get("bypass_persona_generation_limit")) or bool(custom_limits.get("lifetime_access")):
-                return
-            if str((billing_snapshot or {}).get("plan_code") or "").strip().lower() == "scale" and bool((billing_snapshot or {}).get("is_manual_override")):
-                return
-    client_host = request.client.host if request.client else "unknown"
-    hour_identifier = f"persona-generate:hour:{client_host}"
-    day_identifier = f"persona-generate:day:{client_host}"
-    hourly_count = await _get_window_rate_limit_count(hour_identifier, window_seconds=60 * 60)
-    daily_count = await _get_window_rate_limit_count(day_identifier, window_seconds=60 * 60 * 24)
-    if hourly_count >= PERSONA_GENERATION_HOURLY_LIMIT or daily_count >= PERSONA_GENERATION_DAILY_LIMIT:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=PERSONA_GENERATION_LIMIT_MESSAGE)
-    await _consume_window_rate_limit(hour_identifier, window_seconds=60 * 60)
-    await _consume_window_rate_limit(day_identifier, window_seconds=60 * 60 * 24)
+    return None
 
 
 async def rate_limit_business_profile_image_upload(request: Request, *, client_id: str, owner_user_id: str, count: int = 1) -> None:
-    client_host = request.client.host if request.client else "unknown"
-    safe_client_id = sanitize_text(client_id, max_length=100) or "unknown-client"
-    safe_owner_user_id = sanitize_text(owner_user_id, max_length=100) or safe_client_id
-    identifier = f"business-profile-image-upload:{safe_client_id}:{safe_owner_user_id}:{client_host}"
-    existing = await _get_window_rate_limit_count(identifier, window_seconds=60 * 60)
-    if existing + max(1, count) > BUSINESS_PROFILE_IMAGE_UPLOAD_HOURLY_LIMIT:
-        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=BUSINESS_PROFILE_IMAGE_UPLOAD_LIMIT_MESSAGE)
-    for _ in range(max(1, count)):
-        await _consume_window_rate_limit(identifier, window_seconds=60 * 60)
+    return None
 
 
 async def rate_limit_request(request: Request) -> None:
-    client_host = request.client.host if request.client else "unknown"
-    path = (request.url.path or "").strip().lower()
-    method = (request.method or "GET").upper()
-    if _is_super_admin_path(path):
-        return
-    if _should_skip_local_auth_rate_limit(path, client_host):
-        return
-    if _should_skip_local_live_chat_rate_limit(path, client_host):
-        return
-    if getattr(request.state, "_rate_limit_checked", False):
-        return
-    request.state._rate_limit_checked = True
-
-    if path.startswith("/api/"):
-        await _check_rate_limit(f"api-global:{client_host}", GLOBAL_API_RATE_LIMIT)
-
-    if path == "/api/auth/me":
-        await _check_rate_limit(f"api-auth-me:{client_host}", AUTH_ME_RATE_LIMIT)
-        return
-
-    if path == "/api/client/dashboard-overview":
-        await _check_rate_limit(f"api-dashboard-overview:{client_host}", DASHBOARD_OVERVIEW_RATE_LIMIT)
-        return
-
-    if path in {
-        "/api/auth/login",
-        "/api/auth/register",
-        "/api/auth/check-phone",
-        "/api/auth/check-account",
-        "/api/auth/refresh",
-        "/api/auth/logout",
-        "/api/auth/google/exchange",
-    }:
-        await _check_rate_limit(f"api-auth:{method}:{path}:{client_host}", AUTH_RATE_LIMIT)
-        return
-
-    if path.startswith("/api/public/widget/") and path.endswith("/upload"):
-        await _check_rate_limit(f"api-widget-upload:{client_host}", WIDGET_UPLOAD_RATE_LIMIT)
-        return
-    if path.startswith("/api/public/widget/") and path.endswith("/history"):
-        await _check_rate_limit(f"api-widget-history:{client_host}", WIDGET_HISTORY_RATE_LIMIT)
-        return
-    if path.startswith("/api/public/widget/") and path.endswith("/health-events"):
-        await _check_rate_limit(f"api-widget-health:{client_host}", WIDGET_HEALTH_RATE_LIMIT)
-        return
-    if path.startswith("/api/public/widget/"):
-        await _check_rate_limit(f"api-widget-config:{client_host}", WIDGET_CONFIG_RATE_LIMIT)
-        return
-    if path == "/api/analytics/ping":
-        await _check_rate_limit(f"api-analytics-ping:{client_host}", ANALYTICS_PING_RATE_LIMIT)
-        return
-
-    if path == "/api/client/settings":
-        await _check_rate_limit(f"api-client-settings:{method}:{client_host}", CLIENT_SETTINGS_WRITE_RATE_LIMIT)
-        return
-    if path == "/api/client/settings/account":
-        await _check_rate_limit(f"api-client-settings-account:{method}:{client_host}", CLIENT_ACCOUNT_SETTINGS_RATE_LIMIT)
-        return
-    if path == "/api/client/integrations":
-        await _check_rate_limit(f"api-client-integrations:{method}:{client_host}", CLIENT_INTEGRATIONS_RATE_LIMIT)
-        return
-    if path == "/api/client/widget-settings":
-        await _check_rate_limit(f"api-client-widget-settings:{method}:{client_host}", CLIENT_WIDGET_SETTINGS_RATE_LIMIT)
-        return
-    if path == "/api/client/business-profile":
-        await _check_rate_limit(f"api-client-business-profile:{method}:{client_host}", CLIENT_BUSINESS_PROFILE_RATE_LIMIT)
-        return
-    if path == "/api/client/knowledge":
-        await _check_rate_limit(f"api-client-knowledge-upload:{method}:{client_host}", CLIENT_KNOWLEDGE_UPLOAD_RATE_LIMIT)
-        return
-    if path == "/api/client/scrape":
-        await _check_rate_limit(f"api-client-knowledge-scrape:{method}:{client_host}", CLIENT_KNOWLEDGE_SCRAPE_RATE_LIMIT)
-        return
-    if path in {"/api/client/whatsapp/status", "/api/client/whatsapp/qr"}:
-        await _check_rate_limit(f"api-client-whatsapp-status:{client_host}", CLIENT_WHATSAPP_STATUS_RATE_LIMIT)
-        return
-    if path == "/api/client/whatsapp/init":
-        await _check_rate_limit(f"api-client-whatsapp-init:{client_host}", CLIENT_WHATSAPP_INIT_RATE_LIMIT)
-        return
-    if path == "/api/client/whatsapp/lead-alert":
-        await _check_rate_limit(f"api-client-whatsapp-alert:{client_host}", CLIENT_WHATSAPP_ALERT_RATE_LIMIT)
-        return
-    if path in {"/api/client/whatsapp/chats", "/api/whatsapp/chats"}:
-        await _check_rate_limit(f"api-client-whatsapp-chats:{client_host}", CLIENT_WHATSAPP_CHATS_RATE_LIMIT)
-        return
-    if path.startswith("/api/client/whatsapp/chats/") and path.endswith("/messages"):
-        await _check_rate_limit(f"api-client-whatsapp-messages:{client_host}", CLIENT_WHATSAPP_MESSAGES_RATE_LIMIT)
-        return
-    if path == "/api/client/whatsapp/send-manual-message":
-        await _check_rate_limit(f"api-client-whatsapp-send:{client_host}", CLIENT_WHATSAPP_SEND_RATE_LIMIT)
-        return
-    if path == "/api/client/whatsapp/bot-mode":
-        await _check_rate_limit(f"api-client-whatsapp-bot-mode:{client_host}", CLIENT_WHATSAPP_BOT_MODE_RATE_LIMIT)
-        return
-    if path in {"/api/whatsapp/webhook", "/api/internal/whatsapp/incoming"}:
-        await _check_rate_limit(f"api-internal-whatsapp-webhook:{client_host}", INTERNAL_WHATSAPP_WEBHOOK_RATE_LIMIT)
-        return
-    if path == "/api/internal/whatsapp/chat-preview":
-        await _check_rate_limit(f"api-internal-whatsapp-preview:{client_host}", INTERNAL_WHATSAPP_PREVIEW_RATE_LIMIT)
-        return
-
-    await _check_rate_limit(f"api:{method}:{path}:{client_host}", DEFAULT_RATE_LIMIT)
+    return None
 
 
 def scrub_sensitive_data(value: object, *, max_length: int | None = 20000) -> str:
@@ -472,52 +336,18 @@ def anonymize_ip_address(value: str | None) -> str | None:
 
 
 async def rate_limit_session(session_id: str, source: str | None = None) -> None:
-    scope = source or "session"
-    await _check_rate_limit(f"chat:{scope}:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
+    return None
 
 
 async def rate_limit_websocket_message(websocket: WebSocket, session_id: str, *, fingerprint: str | None = None) -> bool:
-    try:
-        client_host = websocket.client.host if websocket.client else "unknown"
-        await _check_rate_limit(f"ws-ip:{client_host}", WEBSOCKET_IP_RATE_LIMIT)
-        if fingerprint:
-            await _check_rate_limit(f"ws-fingerprint:{fingerprint}", WEBSOCKET_FINGERPRINT_RATE_LIMIT)
-        await _check_rate_limit(f"ws-session:{session_id}", WEBSOCKET_SESSION_RATE_LIMIT)
-        return True
-    except HTTPException:
-        await websocket.send_json(
-            {
-                "type": "system",
-                "content": f"Rate limit reached. Please wait before sending more messages this minute.",
-            }
-        )
-        return False
+    return True
 
 
 async def rate_limit_websocket_connect(websocket: WebSocket, scope: str, *, fingerprint: str | None = None) -> bool:
-    try:
-        client_host = websocket.client.host if websocket.client else "unknown"
-        await _check_rate_limit(f"ws-connect-ip:{client_host}", WEBSOCKET_CONNECT_RATE_LIMIT)
-        if fingerprint:
-            await _check_rate_limit(f"ws-connect-fingerprint:{fingerprint}", WEBSOCKET_FINGERPRINT_RATE_LIMIT)
-        await _check_rate_limit(f"ws-connect-scope:{scope}", WEBSOCKET_CONNECT_RATE_LIMIT)
-        return True
-    except HTTPException:
-        try:
-            await websocket.close(code=1013)
-        except Exception:  # noqa: BLE001
-            return False
-        return False
+    return True
 
 
 async def reserve_websocket_slot(scope: str, identifier: str, limit: int) -> bool:
-    if redis is None:
-        return True
-    key = f"ws-active:{scope}:{identifier}"
-    count = await increment_counter(redis, key, ttl_seconds=WEBSOCKET_CONNECTION_TTL_SECONDS)
-    if int(count) > limit:
-        await decrement_counter(redis, key, ttl_seconds=WEBSOCKET_CONNECTION_TTL_SECONDS)
-        return False
     return True
 
 

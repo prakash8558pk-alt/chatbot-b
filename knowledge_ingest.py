@@ -459,7 +459,7 @@ async def extract_pdf_training_payload(
     if ocr_used:
         warnings.append("Smart OCR used on scanned PDF pages.")
     if skipped_text_pages or skipped_ocr_pages:
-        warnings.append(f"Quota reached. Only {text_used + ocr_used} pages were processed. Upgrade to process more.")
+        warnings.append(f"Only {text_used + ocr_used} pages were processed from this file.")
     return {
         "filename": inspection["filename"],
         "source_label": inspection["source_label"],
